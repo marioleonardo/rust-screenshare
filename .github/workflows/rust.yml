@@ -39,6 +39,23 @@ jobs:
       - run: docker build -f deploy/Dockerfile -t relay .
       - run: docker run -d -p 7878:7878 relay && curl --retry 10 --retry-all-errors --retry-delay 1 -fsS localhost:7878 | grep -q '<title>'
 
+  rete:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p relay --bins --features relay/native
+      - run: sudo modprobe sch_netem || (sudo apt-get update && sudo apt-get install -y linux-modules-extra-$(uname -r) && sudo modprobe sch_netem)
+      - name: Ritardo con rete buona e con pacchetti persi
+        run: |
+          LISTEN=127.0.0.1:7878 target/release/relay & sleep 1
+          try() { echo "== $1"; target/release/loadtest 127.0.0.1:7878 50 15 30 ${2:-500}; sleep 1; }
+          try "rete buona"
+          sudo tc qdisc add dev lo root netem delay 20ms 5ms loss 1%; try "20 ms a tratta, 1% perso"; try "come sopra, 2 Mbps" 2000
+          sudo tc qdisc change dev lo root netem delay 40ms 10ms loss 3%; try "40 ms a tratta, 3% perso"
+          sudo tc qdisc del dev lo root
+
   app:
     needs: web
     strategy:
@@ -70,6 +87,10 @@ jobs:
         run: cargo test --workspace --exclude web --locked
       - if: runner.os == 'Linux'
         run: xvfb-run -s "-screen 0 1280x720x24" cargo test --locked --test capture -- --ignored
+      # Lo schermo vero della macchina di prova. Sul Mac può mancare il permesso: non blocca.
+      - if: runner.os == 'Windows' || matrix.name == 'macos-arm64'
+        continue-on-error: ${{ runner.os == 'macOS' }}
+        run: cargo test --locked --test capture -- --ignored --nocapture
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
