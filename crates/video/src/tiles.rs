@@ -55,7 +55,7 @@ struct Scroll {
 }
 
 fn hash_row(r: &[u8]) -> u64 {
-    r.chunks_exact(4).fold(0xcbf2_9ce4_8422_2325, |h, p| {
+    r.as_chunks::<4>().0.iter().fold(0xcbf2_9ce4_8422_2325, |h, p| {
         (h ^ u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23)
     })
 }
@@ -159,7 +159,7 @@ fn write_tile(f: &[u8], stride: usize, r: (usize, usize, usize, usize), out: &mu
     let mut index = [0u8; T * T];
     let mut last = (u32::MAX, 0u8);
     for j in 0..h {
-        for (i, p) in row(f, stride, x, y + j, w).chunks_exact(4).enumerate() {
+        for (i, p) in row(f, stride, x, y + j, w).as_chunks::<4>().0.iter().enumerate() {
             let c = u32::from_le_bytes([p[0], p[1], p[2], 0]);
             if c != last.0 {
                 let mut k = (c.wrapping_mul(0x9E37_79B1) >> 22) as usize;
@@ -201,7 +201,7 @@ fn write_raw(f: &[u8], stride: usize, (x, y, w, h): (usize, usize, usize, usize)
     for c in 0..3 {
         for j in 0..h {
             let mut left = 0u8;
-            for p in row(f, stride, x, y + j, w).chunks_exact(4) {
+            for p in row(f, stride, x, y + j, w).as_chunks::<4>().0 {
                 out.push(p[c].wrapping_sub(left));
                 left = p[c];
             }
@@ -457,7 +457,7 @@ fn read_tile(
         SOLID => {
             let c = r.take(3)?;
             for j in 0..h {
-                for p in out[at(j)..][..w * 4].chunks_exact_mut(4) {
+                for p in out[at(j)..][..w * 4].as_chunks_mut::<4>().0 {
                     p[..3].copy_from_slice(c);
                 }
             }
@@ -470,7 +470,7 @@ fn read_tile(
             let mask = (255u16 >> (8 - bits)) as u8;
             for j in 0..h {
                 let packed = r.take(w.div_ceil(per))?;
-                for (i, p) in out[at(j)..][..w * 4].chunks_exact_mut(4).enumerate() {
+                for (i, p) in out[at(j)..][..w * 4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let c = (packed[i / per] >> (i % per * bits) & mask) as usize;
                     p[..3].copy_from_slice(colors.get(c * 3..c * 3 + 3).ok_or("colore inesistente")?);
                 }
@@ -481,7 +481,7 @@ fn read_tile(
                 for j in 0..h {
                     let mut left = 0u8;
                     let src = r.take(w)?;
-                    for (p, v) in out[at(j)..][..w * 4].chunks_exact_mut(4).zip(src) {
+                    for (p, v) in out[at(j)..][..w * 4].as_chunks_mut::<4>().0.iter_mut().zip(src) {
                         left = left.wrapping_add(*v);
                         p[c] = left;
                     }

@@ -29,7 +29,7 @@ pub struct Frame {
 impl Frame {
     pub fn new(width: u32, height: u32) -> Self {
         let mut rgba = vec![0; width as usize * height as usize * 4];
-        rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         Self { width, height, rgba }
     }
 
@@ -78,7 +78,7 @@ impl Frame {
                 let mut sum = [0u32; 3];
                 for row in y[0]..y[1] {
                     let at = row * self.width as usize * 4;
-                    for p in self.rgba[at + x[0] * 4..at + x[1] * 4].chunks_exact(4) {
+                    for p in self.rgba[at + x[0] * 4..at + x[1] * 4].as_chunks::<4>().0 {
                         (0..3).for_each(|c| sum[c] += p[c] as u32);
                     }
                 }
@@ -164,8 +164,10 @@ pub fn psnr(a: &Frame, b: &Frame) -> f64 {
     }
     let sum: u64 = a
         .rgba
-        .chunks_exact(4)
-        .zip(b.rgba.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0)
         .map(|(p, q)| (0..3).map(|i| (p[i] as i64 - q[i] as i64).pow(2) as u64).sum::<u64>())
         .sum();
     let mse = sum as f64 / (a.width as f64 * a.height as f64 * 3.0);

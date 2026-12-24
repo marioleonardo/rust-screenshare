@@ -118,7 +118,7 @@ fn rumore_e_misure_minime() {
             let mut enc = encoder(&Params { quality, ..params(Codec::Tiles) }).unwrap();
             let mut dec = decoder(Codec::Tiles).unwrap();
             let mut f = Frame::new(w, h);
-            f.rgba.chunks_exact_mut(4).for_each(|p| p[..3].copy_from_slice(&rng.random::<[u8; 3]>()));
+            f.rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&rng.random::<[u8; 3]>()));
             let mut out = Frame::default();
             let e = enc.encode(&f, false).unwrap().remove(0);
             dec.decode(&e.data, w, h, &mut out).unwrap();

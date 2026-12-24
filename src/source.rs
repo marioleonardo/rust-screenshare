@@ -167,7 +167,7 @@ impl Source {
         if let Some(mut f) = fresh {
             f.check()?;
             // Alcuni sistemi lasciano l'alfa a zero.
-            f.rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            f.rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
             self.clean = f;
         }
         if self.clean.rgba.is_empty() {
@@ -286,7 +286,7 @@ mod x11 {
             if !bgr || setup.image_byte_order != ImageOrder::LSB_FIRST || rgba.len() != w as usize * h as usize * 4 {
                 return None;
             }
-            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
             Some(video::Frame { width: w, height: h, rgba })
         })
     }

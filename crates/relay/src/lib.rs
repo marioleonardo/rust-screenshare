@@ -166,7 +166,11 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
         // Un buffer enorme nasconderebbe il ritardo degli spettatori lenti.
-        let _ = socket2::SockRef::from(&*tcp).set_send_buffer_size(512 * 1024);
+        let s = socket2::SockRef::from(&*tcp);
+        let _ = s.set_send_buffer_size(512 * 1024);
+        // Nel kernel resta poco da spedire: chi è lento salta fotogrammi invece di vederli tardi.
+        #[cfg(target_os = "linux")]
+        let _ = s.set_tcp_notsent_lowat(32 * 1024);
     });
     let service = router(cfg).into_make_service_with_connect_info::<SocketAddr>();
     tokio::select! {

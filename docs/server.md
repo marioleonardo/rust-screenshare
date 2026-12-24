@@ -22,6 +22,8 @@ Misure nostre, su 4 core condivisi con il generatore di carico e senza TLS, 30 f
 | 1.000 | 2 | 2 Gbit/s | 14 / 40 ms | 164 MB |
 | 3.000 | 0,2 | 0,6 Gbit/s | 34 / 82 ms | 417 MB |
 
+Con metà dei 200 spettatori a 1 Mbps su una trasmissione da 2, chi ha la rete buona non se ne accorge (p99 7 ms). Chi è lento vede circa 11 fotogrammi al secondo, in ritardo di 0,7 secondi.
+
 Sono su loopback: con una rete vera e TLS vanno rifatte (`loadtest`, sotto) prima di fidarsi. Per confronto, LiveKit dichiara [3.000 spettatori a 720p su 16 core](https://docs.livekit.io/transport/self-hosting/benchmark/) e mediasoup circa [500 flussi per core](https://mediasoup.org/documentation/v3/scalability/).
 
 ## Quale server
@@ -56,10 +58,9 @@ Sul sistema, per molte connessioni:
 net.core.somaxconn = 4096
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.ipv4.tcp_notsent_lowat = 131072
 ```
 
-`tcp_notsent_lowat` tiene corte le code: chi ha una rete lenta salta fotogrammi invece di accumulare ritardo. Sopra qualche Gbit/s il primo a cedere è il TLS del proxy: a quel punto più relay dietro un bilanciatore, con gli spettatori divisi tra loro.
+Le code per chi ha una rete lenta le tiene corte il server da sé. Se davanti c'è un proxy, i suoi buffer si aggiungono. Sopra qualche Gbit/s il primo a cedere è il TLS del proxy: a quel punto più relay dietro un bilanciatore, con gli spettatori divisi tra loro.
 
 Da tenere d'occhio, su `/metrics` (solo interno): `relay_viewers`, `relay_bytes_out`, `relay_frames_skipped`. Se i salti crescono per tutti insieme, la banda è finita.
 
