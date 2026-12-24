@@ -1,0 +1,28 @@
+# DOMAIN=schermo.esempio.it PUBLISH_KEY=... docker compose -f deploy/compose.yml up -d
+services:
+  relay:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits: { nofile: 262144 }
+    environment:
+      PUBLISH_KEY: ${PUBLISH_KEY:?serve una chiave per trasmettere}
+      MAX_VIEWERS: ${MAX_VIEWERS:-5000}
+      TRUST_PROXY: "true"
+      # Team con Zitadel, facoltativo: vedi docs/server.md
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_WEB_CLIENT_ID: ${OIDC_WEB_CLIENT_ID:-}
+      OIDC_ROLE: ${OIDC_ROLE:-}
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    ulimits: { nofile: 262144 }
+    environment:
+      DOMAIN: ${DOMAIN:?serve un dominio}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+volumes:
+  caddy:

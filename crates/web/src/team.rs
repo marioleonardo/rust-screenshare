@@ -1,0 +1,553 @@
+//! Il team nel browser: accesso con Zitadel, schermi dei colleghi, voce, puntatore, controllo.
+
+use crate::dom::window;
+use crate::dom::*;
+use crate::{caster, home::read, viewer, voice};
+use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use video::team::*;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::*;
+
+#[derive(Default)]
+struct Team {
+    login: Option<Login>,
+    socket: Option<Socket>,
+    me: u32,
+    people: Vec<Person>,
+    shares: Vec<Share>,
+    seen: HashSet<String>,
+    /// Trasmissione aperta adesso, mia o di altri.
+    now: Option<u32>,
+    mine: bool,
+    mic: bool,
+    /// Lo stesso finché la pagina è aperta: il PIN del video dipende da questo.
+    device: String,
+    listen: bool,
+    seq: u16,
+    asked: Option<u32>,
+    pointers: HashMap<u32, ([f32; 2], f64)>,
+    last: f64,
+    scroll: (f64, f64),
+}
+
+thread_local! {
+    static TEAM: RefCell<Team> = RefCell::default();
+}
+
+fn with<T>(f: impl FnOnce(&mut Team) -> T) -> T {
+    TEAM.with_borrow_mut(f)
+}
+
+/// Il refresh token resta in questa scheda e sparisce con lei.
+fn store() -> Storage {
+    window().session_storage().ok().flatten().expect("sessionStorage")
+}
+
+fn saved(k: &str) -> Option<String> {
+    store().get_item(k).ok().flatten().filter(|v| !v.is_empty())
+}
+
+fn field(v: &JsValue, k: &str) -> Option<String> {
+    js_sys::Reflect::get(v, &k.into()).ok()?.as_string()
+}
+
+async fn fetch(url: &str, form: Option<String>) -> Result<JsValue, String> {
+    let js = |e: JsValue| explain(&e);
+    let init = RequestInit::new();
+    if let Some(b) = form {
+        init.set_method("POST");
+        init.set_body(&b.into());
+        let h = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&h, &"Content-Type".into(), &"application/x-www-form-urlencoded".into());
+        init.set_headers(&h);
+    }
+    let r: Response = JsFuture::from(window().fetch_with_str_and_init(url, &init)).await.map_err(js)?.unchecked_into();
+    if !r.ok() {
+        return Err(format!("errore {}", r.status()));
+    }
+    JsFuture::from(r.json().map_err(js)?).await.map_err(js)
+}
+
+fn form(all: &[(&str, &str)]) -> String {
+    let p = UrlSearchParams::new().expect("parametri");
+    all.iter().for_each(|(k, v)| p.append(k, v));
+    String::from(p.to_string())
+}
+
+fn state(s: &str) {
+    text("tstate", s);
+}
+
+pub fn setup() {
+    on("signin", "click", || {
+        spawn_local(async {
+            if let Err(e) = sign_in().await {
+                state(&format!("Accesso non riuscito: {e}"));
+            }
+        })
+    });
+    on("signout", "click", || {
+        let _ = store().clear();
+        with(|t| *t = Team { login: t.login.take(), ..Team::default() });
+        show("inside", false);
+        show("signin", true);
+        state("Sei uscito dal team.");
+    });
+    on("tshare", "click", || ask(Ask::Share { title: "Schermo dal browser".into(), only: Vec::new() }));
+    on("auto", "change", || {
+        let on = get::<HtmlInputElement>("auto").checked();
+        let _ = window().local_storage().map(|s| s.map(|s| s.set_item("auto", if on { "1" } else { "0" })));
+        update();
+    });
+    let auto = window().local_storage().ok().flatten().and_then(|s| s.get_item("auto").ok().flatten());
+    get::<HtmlInputElement>("auto").set_checked(auto.as_deref() != Some("0"));
+    on("mic", "click", || set_mic(!with(|t| t.mic)));
+    on("yes", "click", || {
+        show("ask", false);
+        set_mic(true);
+    });
+    on("no", "click", || show("ask", false));
+    on("listen", "click", || {
+        let on = with(|t| {
+            t.listen = !t.listen;
+            t.listen
+        });
+        pressed("listen", on);
+    });
+    on("control", "click", || {
+        let Some(share) = with(|t| t.now) else { return };
+        if driving() {
+            ask(Ask::LetControl { share, person: None });
+        } else {
+            ask(Ask::AskControl { share });
+            text("control", "Controllo richiesto…");
+            later(10_000, update);
+        }
+    });
+    input();
+    spawn_local(async {
+        // Senza team la pagina resta quella semplice.
+        let c = match fetch("/team/config", None).await {
+            Ok(c) if c.is_object() => c,
+            _ => return,
+        };
+        let get = |k: &str| field(&c, k).unwrap_or_default();
+        let login = Login { issuer: get("issuer"), client_id: get("client_id"), web_client_id: get("web_client_id") };
+        with(|t| t.login = Some(login));
+        show("team", true);
+        let q = UrlSearchParams::new_with_str(&window().location().search().unwrap_or_default());
+        let q = |k: &str| q.as_ref().ok().and_then(|q| q.get(k));
+        if q("state").is_some() {
+            let back = finish(q("code"), q("state")).await;
+            let h = window().history().expect("cronologia");
+            let _ = h.replace_state_with_url(&JsValue::NULL, "", Some("/"));
+            if let Err(e) = back {
+                return state(&format!("Accesso non riuscito: {e}"));
+            }
+        }
+        if saved("refresh").is_some() {
+            connect().await;
+        }
+    });
+}
+
+async fn endpoints() -> Result<(Login, JsValue), String> {
+    let l = with(|t| t.login.clone()).ok_or("server senza team")?;
+    let d = fetch(&format!("{}/.well-known/openid-configuration", l.issuer.trim_end_matches('/')), None).await?;
+    Ok((l, d))
+}
+
+fn origin() -> String {
+    format!("{}/", window().location().origin().unwrap_or_default())
+}
+
+async fn sign_in() -> Result<(), String> {
+    let (l, d) = endpoints().await?;
+    let crypto = window().crypto().map_err(|e| explain(&e))?;
+    let (check, verifier) = (crypto.random_uuid(), crypto.random_uuid() + &crypto.random_uuid());
+    let hash = crypto.subtle().digest_with_str_and_u8_array("SHA-256", verifier.as_bytes());
+    let hash = JsFuture::from(hash.map_err(|e| explain(&e))?).await.map_err(|e| explain(&e))?;
+    let proof = BASE64_URL_SAFE_NO_PAD.encode(js_sys::Uint8Array::new(&hash).to_vec());
+    let _ = store().set_item("state", &check);
+    let _ = store().set_item("verifier", &verifier);
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", &l.web_client_id),
+        ("redirect_uri", &origin()),
+        ("scope", SCOPES),
+        ("state", &check),
+        ("code_challenge", &proof),
+        ("code_challenge_method", "S256"),
+    ]);
+    let to = field(&d, "authorization_endpoint").ok_or("configurazione incompleta")?;
+    window().location().set_href(&format!("{to}?{q}")).map_err(|e| explain(&e))
+}
+
+async fn finish(code: Option<String>, state: Option<String>) -> Result<(), String> {
+    let (expected, verifier) = (saved("state"), saved("verifier"));
+    let _ = store().remove_item("state");
+    let _ = store().remove_item("verifier");
+    if state.is_none() || state != expected {
+        return Err("riprova".into());
+    }
+    let code = code.ok_or("annullato")?;
+    tokens(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", &origin()),
+        ("code_verifier", &verifier.unwrap_or_default()),
+    ])
+    .await
+    .map(|_| ())
+}
+
+async fn tokens(what: &[(&str, &str)]) -> Result<(String, String), String> {
+    let (l, d) = endpoints().await?;
+    let to = field(&d, "token_endpoint").ok_or("configurazione incompleta")?;
+    let mut all = what.to_vec();
+    all.push(("client_id", &l.web_client_id));
+    let r = fetch(&to, Some(form(&all))).await?;
+    if let Some(t) = field(&r, "refresh_token") {
+        let _ = store().set_item("refresh", &t);
+    }
+    Ok((field(&r, "id_token").ok_or("risposta incompleta")?, field(&r, "access_token").ok_or("risposta incompleta")?))
+}
+
+async fn connect() {
+    let Some(refresh) = saved("refresh") else { return };
+    state("Collegamento…");
+    let t = tokens(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("scope", SCOPES)]).await;
+    let (id_token, access_token) = match t {
+        Ok(t) => t,
+        Err(e) if e.contains("400") || e.contains("401") => {
+            let _ = store().remove_item("refresh");
+            set_mic(false);
+            show("inside", false);
+            show("signin", true);
+            return state("L'accesso è scaduto: rifallo per tornare nel team.");
+        }
+        Err(_) => {
+            state("Non collegato, riprovo…");
+            return later(5000, || spawn_local(connect()));
+        }
+    };
+    let new = window().crypto().map(|c| c.random_uuid()).unwrap_or_default();
+    let device = with(|t| {
+        if t.device.is_empty() {
+            t.device = new;
+        }
+        t.device.clone()
+    });
+    let hello = Ask::Hello { version: TEAM_VERSION, id_token, access_token, device, kind: Kind::Window };
+    let s = Socket::raw("/team", json(&hello), event);
+    with(|t| (t.socket, t.listen) = (Some(s), true));
+}
+
+fn ask(a: Ask) {
+    with(|t| {
+        if let Some(s) = &t.socket {
+            let _ = s.ws.send_with_str(&json(&a));
+        }
+    });
+}
+
+fn event(r: Raw) {
+    let m = match r {
+        Raw::Closed => {
+            // Il messaggio può arrivare mentre qualcun altro usa lo stato.
+            return later(0, || {
+                with(|t| (t.socket, t.people, t.shares) = (None, Vec::new(), Vec::new()));
+                if saved("refresh").is_some() {
+                    state("Connessione persa, riprovo…");
+                    later(2000 + (js_sys::Math::random() * 3000.0) as i32, || spawn_local(connect()));
+                }
+            });
+        }
+        Raw::Binary(b) => {
+            if let Ok((v, opus)) = unpack_voice(&b) {
+                if with(|t| t.listen && t.now == Some(v.share)) {
+                    voice::play(v.by, v.seq, opus);
+                }
+            }
+            return;
+        }
+        Raw::Text(t) => match parse::<Tell>(&t) {
+            Ok(m) => m,
+            Err(_) => return,
+        },
+    };
+    match m {
+        Tell::Welcome { me, team } => {
+            text("tname", if team.is_empty() { "Team" } else { &team });
+            state(&format!("Collegato come {}", me.name));
+            show("signin", false);
+            show("inside", true);
+            with(|t| t.me = me.id);
+            // Dopo una caduta si rientra dove si era.
+            if let Some(share) = with(|t| t.now) {
+                ask(Ask::Join { share });
+                if with(|t| t.mic) {
+                    ask(Ask::Mic { share, on: true });
+                }
+            }
+        }
+        Tell::Error { message, again } => {
+            if !again {
+                let _ = store().remove_item("refresh");
+                set_mic(false);
+            }
+            state(&message);
+        }
+        Tell::People { people } => {
+            let me = with(|t| t.me);
+            let names: Vec<_> = people.iter().filter(|p| p.id != me).map(|p| p.name.as_str()).collect();
+            let list = if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") };
+            text("people", &list);
+            with(|t| t.people = people);
+        }
+        Tell::Shares { shares } => {
+            with(|t| {
+                t.seen.retain(|r| shares.iter().any(|s| s.room == *r));
+                t.shares = shares;
+            });
+            update();
+        }
+        Tell::Granted { share, room, pin, key } => {
+            with(|t| (t.asked, t.mine) = (Some(share), true));
+            caster::start(room, pin, key, read(), false);
+        }
+        Tell::Refused { message } => state(&format!("Impossibile trasmettere: {message}")),
+        Tell::VoiceAsked { by, .. } => {
+            text("question", &format!("{} ti invita a parlare. Aprire il microfono?", by.name));
+            show("ask", true);
+        }
+        Tell::Pointed { by, at, .. } => {
+            with(|t| t.pointers.insert(by, (at, now())));
+            pointers();
+            later(3100, pointers);
+        }
+        // Un browser non può comandare il computer: la richiesta cade.
+        _ => {}
+    }
+}
+
+fn driving() -> bool {
+    with(|t| t.now.and_then(|n| t.shares.iter().find(|s| s.id == n)).is_some_and(|s| s.control == Some(t.me)))
+}
+
+/// Allinea la pagina a chi trasmette adesso, e apre gli schermi nuovi se si vuole così.
+fn update() {
+    let auto = get::<HtmlInputElement>("auto").checked();
+    let (open, own) = with(|t| {
+        let mut open = None;
+        for s in &t.shares {
+            let mine = s.by.id == t.me;
+            if t.seen.insert(s.room.clone()) && !mine && auto && t.now.is_none() && !t.mine {
+                open.get_or_insert(s.id);
+            }
+        }
+        // Appena la mia trasmissione è in onda ci entro anch'io, per la voce.
+        let own = t.asked.filter(|a| t.now.is_none() && t.shares.iter().any(|s| s.id == *a));
+        (open, own)
+    });
+    // Lo schermo su cui si parlava non c'è più: il microfono non può restare aperto.
+    if with(|t| t.mic && t.now.is_some_and(|n| !t.shares.iter().any(|s| s.id == n))) {
+        set_mic(false);
+    }
+    if let Some(id) = own {
+        with(|t| (t.now, t.asked) = (Some(id), None));
+        ask(Ask::Join { share: id });
+        tools(true);
+    }
+    if let Some(id) = open {
+        watch(id);
+    }
+    let list: HtmlElement = get("live");
+    list.set_text_content(None);
+    let all: Vec<(u32, String)> = with(|t| {
+        let others = t.shares.iter().filter(|s| s.by.id != t.me);
+        others.map(|s| (s.id, format!("Guarda {}: {}", s.by.name, s.title))).collect()
+    });
+    for (id, label) in all {
+        let (Ok(li), Ok(b)) = (document().create_element("li"), document().create_element("button")) else { return };
+        b.set_text_content(Some(&label));
+        let click = Closure::once_into_js(move || watch(id));
+        b.unchecked_ref::<HtmlElement>().set_onclick(Some(click.unchecked_ref()));
+        let _ = li.append_child(&b);
+        let _ = list.append_child(&li);
+    }
+    let on = driving();
+    text("control", if on { "Restituisci il controllo" } else { "Chiedi il controllo" });
+    let _ = get::<HtmlElement>("stage").class_list().toggle_with_force("driving", on);
+}
+
+fn watch(id: u32) {
+    let Some(s) = with(|t| t.shares.iter().find(|s| s.id == id).cloned()) else { return update() };
+    with(|t| t.now = Some(id));
+    ask(Ask::Join { share: id });
+    viewer::start(&s.room, &s.pin, false);
+    tools(true);
+}
+
+fn tools(on: bool) {
+    let mine = with(|t| t.mine);
+    show("mic", on && voice::supported());
+    show("listen", on && voice::supported());
+    show("control", on && !mine);
+}
+
+/// Si è tornati alla pagina iniziale: fuori dalla trasmissione, microfono chiuso.
+pub fn left() {
+    let Some(share) = with(|t| {
+        (t.mine, t.asked) = (false, None);
+        t.now.take()
+    }) else {
+        return tools(false);
+    };
+    set_mic(false);
+    ask(Ask::Leave { share });
+    with(|t| t.pointers.clear());
+    pointers();
+    voice::silence();
+    show("ask", false);
+    tools(false);
+    update();
+}
+
+fn set_mic(on: bool) {
+    let Some(share) = with(|t| t.now).or(with(|t| t.mic.then_some(0))) else { return };
+    let label = |on: bool| {
+        with(|t| t.mic = on);
+        text("mic", if on { "Microfono aperto" } else { "Microfono chiuso" });
+        pressed("mic", on);
+    };
+    if !on {
+        voice::mute();
+        if with(|t| t.mic) {
+            ask(Ask::Mic { share, on: false });
+        }
+        return label(false);
+    }
+    let send = move |opus: Vec<u8>| {
+        with(|t| {
+            t.seq = t.seq.wrapping_add(1);
+            if let (true, Some(s)) = (t.mic, &t.socket) {
+                let _ = s.ws.send_with_u8_array(&pack_voice(Voice { seq: t.seq, share, by: 0 }, &opus));
+            }
+        })
+    };
+    voice::speak(send, move |r| match r {
+        // Intanto si è usciti: niente microfono.
+        Ok(()) if with(|t| t.now) != Some(share) => voice::mute(),
+        Ok(()) => {
+            ask(Ask::Mic { share, on: true });
+            label(true);
+        }
+        Err(e) => text("message", &format!("Il microfono non si apre: {e}")),
+    });
+}
+
+/// Etichette col nome, sopra l'immagine.
+fn pointers() {
+    let area = get::<HtmlCanvasElement>("screen").get_bounding_client_rect();
+    let list: HtmlElement = get("pointers");
+    list.set_text_content(None);
+    with(|t| {
+        t.pointers.retain(|_, (_, since)| now() - *since < 3000.0);
+        for (by, (at, _)) in &t.pointers {
+            let Ok(e) = document().create_element("span") else { return };
+            let name = t.people.iter().find(|p| p.id == *by).map_or("Qualcuno", |p| &p.name);
+            e.set_text_content(Some(name));
+            let (x, y) = (area.left() + at[0] as f64 * area.width(), area.top() + at[1] as f64 * area.height());
+            let _ = e.set_attribute("style", &format!("left:{x:.0}px;top:{y:.0}px"));
+            let _ = list.append_child(&e);
+        }
+    });
+}
+
+fn listen<E: JsCast + 'static>(target: &web_sys::EventTarget, name: &str, f: impl FnMut(E) + 'static) {
+    let mut f = f;
+    let c = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into()));
+    let o = AddEventListenerOptions::new();
+    o.set_passive(false);
+    let _ =
+        target.add_event_listener_with_callback_and_add_event_listener_options(name, c.as_ref().unchecked_ref(), &o);
+    c.forget();
+}
+
+/// Puntatore per gli altri, oppure mouse e tastiera se il controllo è concesso.
+fn input() {
+    let screen: HtmlCanvasElement = get("screen");
+    let place = |e: &MouseEvent| {
+        let r = get::<HtmlCanvasElement>("screen").get_bounding_client_rect();
+        let v = |p: f64, from: f64, size: f64| ((p - from) / size.max(1.0)).clamp(0.0, 1.0) as f32;
+        [v(e.client_x(), r.left(), r.width()), v(e.client_y(), r.top(), r.height())]
+    };
+    let send = |input: Input| {
+        if let Some(share) = with(|t| t.now) {
+            ask(Ask::Input { share, input });
+        }
+    };
+    listen(&screen, "pointermove", move |e: MouseEvent| {
+        let Some(share) = with(|t| t.now.filter(|_| now() - t.last > 33.0)) else { return };
+        with(|t| t.last = now());
+        let at = place(&e);
+        ask(if driving() { Ask::Input { share, input: Input::Move { at } } } else { Ask::Point { share, at } });
+    });
+    for (name, down) in [("pointerdown", true), ("pointerup", false)] {
+        listen(&screen, name, move |e: MouseEvent| {
+            if !driving() {
+                return;
+            }
+            e.prevent_default();
+            let button = match e.button() {
+                1 => Button::Middle,
+                2 => Button::Right,
+                _ => Button::Left,
+            };
+            send(Input::Button { at: place(&e), button, down });
+        });
+    }
+    listen(&screen, "contextmenu", |e: MouseEvent| {
+        if driving() {
+            e.prevent_default();
+        }
+    });
+    listen(&screen, "wheel", move |e: WheelEvent| {
+        if !driving() {
+            return;
+        }
+        e.prevent_default();
+        let (x, y) = with(|t| {
+            t.scroll = (t.scroll.0 + e.delta_x(), t.scroll.1 + e.delta_y());
+            let lines = ((t.scroll.0 / 40.0).trunc(), (t.scroll.1 / 40.0).trunc());
+            t.scroll = (t.scroll.0 - lines.0 * 40.0, t.scroll.1 - lines.1 * 40.0);
+            lines
+        });
+        if (x, y) != (0.0, 0.0) {
+            send(Input::Scroll { x: x as i32, y: y as i32 });
+        }
+    });
+    listen(&window(), "keydown", move |e: KeyboardEvent| {
+        // Con un pulsante o un campo selezionato la tastiera resta a questa pagina.
+        let busy = document().active_element().is_some_and(|a| a.tag_name() != "BODY");
+        if !driving() || busy {
+            return;
+        }
+        let key = e.key();
+        if matches!(key.as_str(), "Control" | "Shift" | "Alt" | "Meta" | "Dead") {
+            return;
+        }
+        e.prevent_default();
+        let ctrl = e.ctrl_key() || e.meta_key();
+        send(if key.chars().count() == 1 && !ctrl {
+            Input::Text { text: key }
+        } else {
+            Input::Key { key, ctrl, alt: e.alt_key(), shift: e.shift_key(), meta: false }
+        });
+    });
+}

@@ -1,0 +1,227 @@
+//! Voce nel browser: Opus con i codec del browser, eco e rumore tolti dal browser stesso.
+
+use crate::dom::window;
+use crate::dom::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use video::team::{RATE, SAMPLES};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::*;
+
+/// Oltre questo ritardo accumulato si salta, invece di restare indietro.
+const MAX_LATE: f64 = 0.25;
+
+struct Speaker {
+    dec: AudioDecoder,
+    _keep: (Callback<AudioData>, Callback<JsValue>),
+}
+
+struct Mic {
+    stream: MediaStream,
+    node: AudioWorkletNode,
+    enc: AudioEncoder,
+    _keep: (Callback<EncodedAudioChunk>, Callback<JsValue>, Callback<MessageEvent>),
+}
+
+impl Drop for Mic {
+    fn drop(&mut self) {
+        // Spegne anche la spia del browser.
+        for t in self.stream.get_tracks() {
+            t.unchecked_into::<MediaStreamTrack>().stop();
+        }
+        if let Ok(p) = self.node.port() {
+            p.set_onmessage(None);
+            let _ = p.post_message(&JsValue::NULL);
+        }
+        let _ = self.node.disconnect();
+        let _ = self.enc.close();
+    }
+}
+
+#[derive(Default)]
+struct Audio {
+    ctx: Option<AudioContext>,
+    speakers: HashMap<u32, Speaker>,
+    next: HashMap<u32, f64>,
+    mic: Option<Mic>,
+    /// Cambia a ogni apertura o chiusura: un permesso arrivato tardi non apre nulla.
+    turn: u32,
+}
+
+thread_local! {
+    static AUDIO: RefCell<Audio> = RefCell::default();
+}
+
+fn context(a: &mut Audio) -> Result<AudioContext, JsValue> {
+    if a.ctx.is_none() {
+        let o = AudioContextOptions::new();
+        o.set_sample_rate(RATE as f32);
+        a.ctx = Some(AudioContext::new_with_context_options(&o)?);
+    }
+    let c = a.ctx.clone().unwrap();
+    let _ = c.resume();
+    Ok(c)
+}
+
+pub fn supported() -> bool {
+    ["AudioDecoder", "AudioEncoder"].iter().all(|k| js_sys::Reflect::has(&window(), &(*k).into()).unwrap_or(false))
+}
+
+pub fn play(by: u32, seq: u16, opus: &[u8]) {
+    AUDIO.with_borrow_mut(|a| {
+        if context(a).is_err() {
+            return;
+        }
+        if a.speakers.get(&by).is_none_or(|s| s.dec.state() == CodecState::Closed) {
+            let Ok(s) = speaker(by) else { return };
+            a.speakers.insert(by, s);
+        }
+        let data = js_sys::Uint8Array::from(opus);
+        let init = EncodedAudioChunkInit::new_with_u8_array(&data, seq as i32 * 20_000, EncodedAudioChunkType::Key);
+        if let Ok(c) = EncodedAudioChunk::new(&init) {
+            let _ = a.speakers[&by].dec.decode(&c);
+        }
+    });
+}
+
+fn speaker(by: u32) -> Result<Speaker, JsValue> {
+    let output = Closure::<dyn FnMut(AudioData)>::new(move |d: AudioData| {
+        let _ = AUDIO.with(|a| a.try_borrow_mut().map(|mut a| sound(&mut a, by, &d)));
+        d.close();
+    });
+    let error = Closure::<dyn FnMut(JsValue)>::new(|_| {});
+    let dec =
+        AudioDecoder::new(&AudioDecoderInit::new(error.as_ref().unchecked_ref(), output.as_ref().unchecked_ref()))?;
+    dec.configure(&AudioDecoderConfig::new("opus", 1, RATE))?;
+    Ok(Speaker { dec, _keep: (output, error) })
+}
+
+fn sound(a: &mut Audio, by: u32, d: &AudioData) -> Result<(), JsValue> {
+    let ctx = context(a)?;
+    let n = d.number_of_frames();
+    let o = AudioDataCopyToOptions::new(0);
+    o.set_format(AudioSampleFormat::F32Planar);
+    let raw = js_sys::Float32Array::new_with_length(n);
+    d.copy_to_with_buffer_source(&raw, &o)?;
+    let b = ctx.create_buffer(1, n, d.sample_rate())?;
+    b.copy_to_channel(&raw.to_vec(), 0)?;
+    let now = ctx.current_time();
+    let next = a.next.entry(by).or_insert(0.0);
+    if *next < now {
+        *next = now + 0.04;
+    } else if *next > now + MAX_LATE {
+        return Ok(());
+    }
+    let s = ctx.create_buffer_source()?;
+    s.set_buffer(Some(&b));
+    s.connect_with_audio_node(&ctx.destination())?;
+    s.start_with_when(*next)?;
+    *next += n as f64 / d.sample_rate() as f64;
+    Ok(())
+}
+
+/// Chiude tutto: voci e microfono.
+pub fn silence() {
+    AUDIO.with_borrow_mut(|a| {
+        for s in a.speakers.values() {
+            let _ = s.dec.close();
+        }
+        if let Some(c) = a.ctx.take() {
+            let _ = c.close();
+        }
+        *a = Audio { turn: a.turn + 1, ..Audio::default() };
+    });
+}
+
+pub fn mute() {
+    AUDIO.with_borrow_mut(|a| {
+        a.mic = None;
+        a.turn += 1;
+    });
+}
+
+/// Apre il microfono. Va chiamata solo su un gesto della persona.
+pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), String>) + 'static) {
+    let turn = AUDIO.with_borrow_mut(|a| {
+        a.turn += 1;
+        a.turn
+    });
+    spawn_local(async move {
+        let r = open(send).await;
+        let kept = AUDIO.with_borrow_mut(|a| match r {
+            Ok(m) if a.turn == turn => {
+                a.mic = Some(m);
+                Some(Ok(()))
+            }
+            Ok(_) => None,
+            Err(e) => Some(Err(explain(&e))),
+        });
+        if let Some(r) = kept {
+            done(r);
+        }
+    });
+}
+
+async fn open(send: impl Fn(Vec<u8>) + 'static) -> Result<Mic, JsValue> {
+    let ctx = AUDIO.with_borrow_mut(context)?;
+    let ask = MediaStreamConstraints::new();
+    let audio = js_sys::Object::new();
+    for k in ["echoCancellation", "noiseSuppression", "autoGainControl"] {
+        js_sys::Reflect::set(&audio, &k.into(), &JsValue::TRUE)?;
+    }
+    ask.set_audio(&audio);
+    let media = window().navigator().media_devices()?;
+    let stream: MediaStream = JsFuture::from(media.get_user_media_with_constraints(&ask)?).await?.unchecked_into();
+    // I campioni escono dal thread audio a blocchi di 20 ms.
+    let code = format!(
+        "registerProcessor('mic',class extends AudioWorkletProcessor{{constructor(){{super();this.b=new Float32Array({SAMPLES});this.n=0;this.port.onmessage=()=>this.end=1}}process(i){{const c=i[0][0];if(c)for(const v of c){{this.b[this.n++]=v;if(this.n=={SAMPLES}){{this.port.postMessage(this.b);this.b=new Float32Array({SAMPLES});this.n=0}}}}return !this.end}}}})"
+    );
+    let bag = BlobPropertyBag::new();
+    bag.set_type("text/javascript");
+    let blob = Blob::new_with_str_sequence_and_options(&js_sys::Array::of1(&code.into()), &bag)?;
+    let url = Url::create_object_url_with_blob(&blob)?;
+    JsFuture::from(ctx.audio_worklet()?.add_module(&url)?).await?;
+    let _ = Url::revoke_object_url(&url);
+
+    let output = Closure::<dyn FnMut(EncodedAudioChunk)>::new(move |c: EncodedAudioChunk| {
+        let mut b = vec![0; c.byte_length() as usize];
+        if c.copy_to_with_u8_slice(&mut b).is_ok() {
+            send(b);
+        }
+    });
+    let error = Closure::<dyn FnMut(JsValue)>::new(|_| {});
+    let enc =
+        AudioEncoder::new(&AudioEncoderInit::new(error.as_ref().unchecked_ref(), output.as_ref().unchecked_ref()))?;
+    let cfg = AudioEncoderConfig::new("opus", 1, RATE);
+    cfg.set_bitrate(24_000);
+    enc.configure(&cfg)?;
+
+    let e = enc.clone();
+    let (mut at, mut hang, mut floor) = (0i32, 0u32, 0.001f32);
+    let take = Closure::<dyn FnMut(MessageEvent)>::new(move |m: MessageEvent| {
+        let mut f = js_sys::Float32Array::new(&m.data()).to_vec();
+        at = at.wrapping_add(20_000);
+        // Come nell'app: se si tace non parte nulla.
+        let level = (f.iter().map(|v| v * v).sum::<f32>() / f.len().max(1) as f32).sqrt();
+        floor = if level < floor { level } else { floor * 1.005 + 1e-7 }.clamp(1e-5, 0.02);
+        hang = if level > (floor * 3.0).max(0.003) { 15 } else { hang.saturating_sub(1) };
+        if hang == 0 {
+            return;
+        }
+        let bytes: Vec<u8> = f.drain(..).flat_map(f32::to_le_bytes).collect();
+        let data = js_sys::Uint8Array::from(&bytes[..]);
+        let init = AudioDataInit::new_with_u8_array(&data, AudioSampleFormat::F32, 1, SAMPLES as u32, RATE as f32, at);
+        if let Ok(d) = AudioData::new(&init) {
+            let _ = e.encode(&d);
+            d.close();
+        }
+    });
+    let node = AudioWorkletNode::new(&ctx, "mic")?;
+    node.port()?.set_onmessage(Some(take.as_ref().unchecked_ref()));
+    ctx.create_media_stream_source(&stream)?.connect_with_audio_node(&node)?;
+    // Il nodo non emette suono, ma senza uscita alcuni browser non lo fanno girare.
+    node.connect_with_audio_node(&ctx.destination())?;
+    Ok(Mic { stream, node, enc, _keep: (output, error, take) })
+}

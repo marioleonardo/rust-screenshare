@@ -1,0 +1,56 @@
+use relay::Config;
+use std::str::FromStr;
+
+/// Configurazione da variabili d'ambiente, comoda con Docker e systemd.
+fn var<T: FromStr>(name: &str) -> Option<T> {
+    let v = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+    match v.parse() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eprintln!("{name}: valore non valido");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let base = Config::default();
+    let cfg = Config {
+        publish_key: var("PUBLISH_KEY"),
+        max_viewers: var("MAX_VIEWERS").unwrap_or(base.max_viewers),
+        max_rooms: var("MAX_ROOMS").unwrap_or(base.max_rooms),
+        upstream: var("UPSTREAM"),
+        oidc: var::<String>("OIDC_ISSUER").map(|issuer| {
+            let Some(client_id) = var::<String>("OIDC_CLIENT_ID") else {
+                eprintln!("OIDC_ISSUER richiede OIDC_CLIENT_ID");
+                std::process::exit(2);
+            };
+            if !relay::oidc::secure(&issuer) {
+                eprintln!("OIDC_ISSUER deve essere https");
+                std::process::exit(2);
+            }
+            let web_client_id = var("OIDC_WEB_CLIENT_ID").unwrap_or(client_id.clone());
+            relay::oidc::Oidc { issuer, client_id, web_client_id, role: var("OIDC_ROLE") }
+        }),
+        trust_proxy: var("TRUST_PROXY").unwrap_or(false),
+        ..base
+    };
+    if cfg.publish_key.is_none() && cfg.oidc.is_none() && cfg.upstream.is_none() {
+        eprintln!("Attenzione: senza PUBLISH_KEY chiunque può trasmettere.");
+    }
+    let addr: String = var("LISTEN").unwrap_or("0.0.0.0:7878".into());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("Relay in ascolto su http://{}", listener.local_addr()?);
+    relay::serve(listener, cfg, stop()).await
+}
+
+async fn stop() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}

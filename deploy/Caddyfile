@@ -1,0 +1,5 @@
+{$DOMAIN} {
+	# Le metriche restano interne.
+	respond /metrics 404
+	reverse_proxy relay:7878
+}

@@ -1,0 +1,26 @@
+[package]
+name = "video"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["native"]
+# Codec che richiedono codice C o processi esterni: esclusi da WebAssembly.
+native = ["dep:openh264"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lz4_flex = "0.14"
+miniz_oxide = "0.9"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+zune-jpeg = "0.5"
+zune-core = "0.5"
+openh264 = { version = "0.9.10", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rand = "0.9"
+
+[[bin]]
+name = "bench"
+required-features = ["native"]

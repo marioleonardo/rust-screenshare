@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Condivisione schermo</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="home">
+  <h1>Condivisione schermo</h1>
+  <p id="notice" role="status" aria-live="polite" hidden></p>
+  <section id="team" class="card" hidden>
+    <h2 id="tname">Team</h2>
+    <p id="tstate" role="status" aria-live="polite">Gli schermi dei colleghi, senza link né PIN.</p>
+    <button id="signin" class="primary">Accedi con Zitadel</button>
+    <div id="inside" hidden>
+      <ul id="live"></ul>
+      <p id="people" class="hint"></p>
+      <label class="check"><input id="auto" type="checkbox"> Apri subito gli schermi di chi trasmette</label>
+      <button id="tshare">Trasmetti al team</button>
+      <button id="signout">Esci dal team</button>
+    </div>
+  </section>
+  <div class="cards">
+    <form id="join" class="card">
+      <h2>Guarda</h2>
+      <label>Stanza <input id="room" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off" value="schermo"></label>
+      <label>PIN <input id="pin" maxlength="64" autocomplete="off" inputmode="numeric" placeholder="Lo trovi da chi trasmette"></label>
+      <button class="primary">Entra</button>
+    </form>
+    <form id="share" class="card">
+      <h2>Trasmetti</h2>
+      <label>Stanza <input id="croom" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off"></label>
+      <label>PIN <input id="cpin" maxlength="64" autocomplete="off"></label>
+      <label>Ottimizza per
+        <select id="preset"></select>
+      </label>
+      <details>
+        <summary>Regolazioni</summary>
+        <label>Modulo <select id="codec"></select></label>
+        <p id="hint" class="hint"></p>
+        <label>Fotogrammi al secondo <input id="fps" type="number" min="1" max="60"></label>
+        <label id="lbitrate">Banda (kbps) <input id="bitrate" type="number" min="100" max="50000" step="100"></label>
+        <label id="lquality">Qualità foto <input id="quality" type="number" min="1" max="100"></label>
+        <label>Altezza massima (0 = originale) <input id="height" type="number" min="0" max="4320"></label>
+        <label>Chiave del server <input id="key" type="password" autocomplete="off" placeholder="Solo se richiesta"></label>
+      </details>
+      <button id="start" class="primary">Scegli lo schermo</button>
+    </form>
+  </div>
+</main>
+<section id="stage" hidden>
+  <p id="ask" role="alertdialog" aria-live="assertive" hidden><span id="question"></span>
+    <button id="yes" class="primary">Apri il microfono</button> <button id="no">No</button></p>
+  <div id="view">
+    <canvas id="screen" width="2" height="2"></canvas>
+    <canvas id="overlay" width="2" height="2"></canvas>
+    <div id="pointers" aria-hidden="true"></div>
+    <p id="message" role="status" aria-live="polite"></p>
+  </div>
+  <nav id="bar">
+    <span id="stats"></span>
+    <button id="pause" aria-pressed="false">Pausa</button>
+    <button id="blank" aria-pressed="false">Oscura</button>
+    <button id="mic" aria-pressed="false" hidden>Microfono chiuso</button>
+    <button id="control" hidden>Chiedi il controllo</button>
+    <button id="listen" aria-pressed="true" hidden>Audio</button>
+    <button id="copy">Copia link</button>
+    <button id="zoom" aria-pressed="false">Dimensione reale</button>
+    <button id="full">Schermo intero</button>
+    <button id="leave" class="danger">Esci</button>
+  </nav>
+</section>
+<script type="module">
+  import init from "./web.js";
+  init().catch((e) => {
+    const n = document.getElementById("notice");
+    n.hidden = false;
+    n.textContent = "Questo browser non riesce ad avviare la pagina: " + e;
+  });
+</script>
+</body>
+</html>

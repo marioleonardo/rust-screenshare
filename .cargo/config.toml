@@ -1,0 +1,3 @@
+[target.wasm32-unknown-unknown]
+# WebCodecs in web-sys è ancora dietro questa opzione.
+rustflags = ["--cfg=web_sys_unstable_apis"]
