@@ -63,7 +63,7 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 
 ## Limiti noti
 
-- Provato dal vivo solo su Linux e nel browser. Per Windows e macOS il codice compila, ma cattura, voce e icona vanno provate su macchine vere.
+- Provato dal vivo solo su Linux e nel browser. Su Windows e macOS la CI prova test e cattura dello schermo; voce, icona e controllo remoto vanno provati su macchine vere.
 - L'accesso è provato con uno Zitadel finto, non con quello vero.
 - Il server vede immagini e voce: la cifratura è fino al server, non da un capo all'altro.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.

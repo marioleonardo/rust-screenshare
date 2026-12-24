@@ -24,6 +24,13 @@ Misure nostre, su 4 core condivisi con il generatore di carico e senza TLS, 30 f
 
 Con metà dei 200 spettatori a 1 Mbps su una trasmissione da 2, chi ha la rete buona non se ne accorge (p99 7 ms). Chi è lento vede circa 11 fotogrammi al secondo, in ritardo di 0,7 secondi.
 
+Con una rete simulata che perde pacchetti, 50 spettatori e 30 fps sempre pieni:
+
+| Ritardo aggiunto per tratta | Pacchetti persi | Ritardo p50 / p99 |
+|---|---|---|
+| 20 ms | 1% | 41 / 119 ms |
+| 40 ms | 3% | 87 / 283 ms |
+
 Sono su loopback: con una rete vera e TLS vanno rifatte (`loadtest`, sotto) prima di fidarsi. Per confronto, LiveKit dichiara [3.000 spettatori a 720p su 16 core](https://docs.livekit.io/transport/self-hosting/benchmark/) e mediasoup circa [500 flussi per core](https://mediasoup.org/documentation/v3/scalability/).
 
 ## Quale server
