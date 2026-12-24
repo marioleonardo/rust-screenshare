@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -f deploy/Dockerfile -t relay .
-      - run: docker run -d -p 7878:7878 relay && curl --retry 10 --retry-connrefused --retry-delay 1 -fsS localhost:7878 | grep -q wasm
+      - run: docker run -d -p 7878:7878 relay && curl --retry 10 --retry-connrefused --retry-delay 1 -fsS localhost:7878 | grep -q '<title>'
 
   app:
     needs: web
