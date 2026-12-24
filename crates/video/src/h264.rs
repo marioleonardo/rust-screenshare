@@ -70,6 +70,10 @@ impl Encoder for SessionEncoder {
         let size = (f.width as usize, f.height as usize);
         let resized = self.yuv.dimensions() != size;
         if resized {
+            // Il controllo della banda ricorda la misura vecchia e salterebbe fotogrammi per secondi.
+            if self.frames > 0 {
+                *self = Self::new(self.params.clone())?;
+            }
             self.yuv = YUVBuffer::new(size.0, size.1);
         } else if force_key && self.frames > 0 {
             self.enc.force_intra_frame();

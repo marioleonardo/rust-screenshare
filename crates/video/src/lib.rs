@@ -62,6 +62,20 @@ impl Frame {
         Frame { width: w, height: h, rgba }
     }
 
+    /// Aggiunge nero a destra e sotto: gli encoder H.264 rifiutano le immagini troppo piccole.
+    pub fn at_least(self, min_width: u32, min_height: u32) -> Frame {
+        let (w, h) = (self.width.max(min_width), self.height.max(min_height));
+        if (w, h) == (self.width, self.height) || self.rgba.is_empty() {
+            return self;
+        }
+        let mut f = Frame::new(w, h);
+        let (from, to) = (self.width as usize * 4, w as usize * 4);
+        for (a, b) in self.rgba.chunks_exact(from).zip(f.rgba.chunks_exact_mut(to)) {
+            b[..from].copy_from_slice(a);
+        }
+        f
+    }
+
     /// Riduce mediando i pixel, finché l'altezza rientra in `max_height`.
     pub fn fit_height(self, max_height: u32) -> Frame {
         if max_height == 0 || self.height <= max_height {

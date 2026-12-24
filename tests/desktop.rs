@@ -201,7 +201,11 @@ fn ritaglio_e_annotazioni() {
     wait("ritaglio", || (r.status().frame.width == 640 && r.status().frame.height == 360).then_some(()));
     // Anche un ritaglio assurdo non deve far cadere la trasmissione.
     c.set_crop([0.999, 0.999, 0.0, 5.0]);
-    wait("ritaglio minimo", || (c.status().preview.width == 2).then_some(()));
+    wait("ritaglio minimo", || (c.status().preview.width == 160).then_some(()));
+    // E deve reggere nel tempo, non solo per un attimo.
+    wait("ritaglio minimo ricevuto", || (r.status().frame.width == 160).then_some(()));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(c.status().phase, caster::Phase::Live);
     c.set_crop(caster::FULL);
     wait("intero", || (r.status().frame.width == 1280).then_some(()));
 

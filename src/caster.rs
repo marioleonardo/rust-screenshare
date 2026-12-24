@@ -143,6 +143,9 @@ pub struct Caster {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// Sotto, gli encoder delle schede video non partono.
+const MIN_SIZE: (u32, u32) = (160, 64);
+
 pub const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl Caster {
@@ -294,6 +297,7 @@ fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<
             let px = |v: f32, n: u32| (v.clamp(0.0, 1.0) * n as f32).round() as u32;
             let (w, h) = (raw.width, raw.height);
             let f = raw.crop(px(crop[0], w), px(crop[1], h), px(crop[2], w), px(crop[3], h)).fit_height(p.max_height);
+            let f = f.at_least(MIN_SIZE.0, MIN_SIZE.1);
             fresh = f != *current;
             if fresh {
                 current = Arc::new(f);

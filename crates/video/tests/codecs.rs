@@ -266,3 +266,26 @@ fn parametri_assurdi_vengono_corretti() {
     let p: Params = serde_json::from_str("{\"codec\":\"mjpeg\",\"campo_nuovo\":1}").unwrap();
     assert_eq!(p.codec, Codec::Mjpeg);
 }
+
+#[test]
+fn immagine_minuscola_allargata_col_nero() {
+    let f = Frame { width: 2, height: 2, rgba: vec![9; 16] }.at_least(4, 3);
+    assert_eq!((f.width, f.height, f.rgba.len()), (4, 3, 48));
+    assert_eq!((f.rgba[0], f.rgba[7], &f.rgba[8..11], f.rgba[16 + 4]), (9, 9, &[0, 0, 0][..], 9));
+    f.check().unwrap();
+}
+
+#[test]
+fn h264_riparte_subito_quando_cambia_misura() {
+    let mut enc = encoder(&Params { codec: Codec::H264, ..Params::default() }).unwrap();
+    let mut worst = 0;
+    for (w, h) in [(1280, 720), (640, 360), (160, 64), (1280, 720), (160, 64), (1920, 1080)] {
+        // Quanti fotogrammi prima che ne parta uno completo della misura nuova.
+        let late = (0..200u32).position(|i| {
+            let f = Frame { width: w, height: h, rgba: (0..w * h * 4).map(|p| (p * 7 + i * 13) as u8).collect() };
+            enc.encode(&f, i == 0).unwrap().iter().any(|e| e.key && e.width == w)
+        });
+        worst = worst.max(late.unwrap_or(200));
+    }
+    assert!(worst <= 2, "{worst} fotogrammi persi");
+}
