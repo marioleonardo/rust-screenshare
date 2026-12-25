@@ -32,14 +32,18 @@ Dal browser ci sono chat, file fino a 20 MB, chiamate e riunioni già in calenda
 
 **Registra** salva sul tuo computer lo schermo con le voci di tutti, solo il video o solo l'audio. Gli altri vedono sempre chi sta registrando.
 
-La trascrizione la fa il tuo computer con whisper.cpp: riconosce la lingua, sa chi parla e scrive testo e sottotitoli accanto al video. Il modello si scarica una volta da Hugging Face; l'audio non esce da qui.
+La trascrizione la fa il tuo computer: riconosce la lingua, sa chi parla e scrive testo e sottotitoli accanto al video. Il modello si scarica una volta da Hugging Face; l'audio non esce da qui.
 
-| Modello | Peso | Parole sbagliate | Tempo rispetto al parlato | Memoria |
-|---|---|---|---|---|
-| Leggero | 60 MB | 42% | 0,21 | 244 MB |
-| **Normale** | 190 MB | 13% | 0,65 | 483 MB |
+| Modello | Peso | Parole sbagliate | In italiano | Tempo rispetto al parlato | Memoria |
+|---|---|---|---|---|---|
+| **Consigliato** (Parakeet Ultra) | 550 MB | 4,1% | 3,1% | 0,12 | 1,1 GB |
+| Tutte le lingue (Whisper small) | 190 MB | 9,3% | 11,0% | 0,64 | 350 MB |
+| Leggero (Whisper base) | 60 MB | 18,6% | 22,5% | 0,18 | 170 MB |
+| Preciso (Whisper large-v3-turbo) | 574 MB | 4,2%* | 4,5%* | 2,01 | 700 MB |
 
-Misurato su 4 core con frasi brevi in cinque lingue e una voce sintetica, più difficile di una vera. Il modello Preciso (574 MB) è per computer veloci e qui non è misurato. Si rifà con `scripts/speech.py`.
+Misurato su 4 core, senza scheda video, con 200 frasi lette da persone in italiano, inglese, francese, tedesco e spagnolo ([FLEURS](https://huggingface.co/datasets/google/fleurs)); *solo 30 frasi. Si rifà con `scripts/speech.py`. Il consigliato conosce 25 lingue europee; cinese e arabo li fanno gli altri, e lì non è misurato nessuno. Con Whisper le frasi brevissime costano quanto quelle lunghe.
+
+[Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) è di Moondream, da [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) di NVIDIA, [convertito](https://huggingface.co/handy-computer/parakeet-ultra-gguf) da handy-computer: licenza CC BY 4.0.
 
 ## In due, senza server in mezzo
 

@@ -205,7 +205,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     click(&mut h, "Registra");
     click(&mut h, "Trascrizione");
     sees(&mut h, "Tutti vedranno che stai registrando.");
-    sees(&mut h, "Scarica 190 MB");
+    sees(&mut h, "Scarica 550 MB");
     shot(&mut h, "registra");
     click(&mut h, "Trascrizione");
     click(&mut h, "Avvia");
