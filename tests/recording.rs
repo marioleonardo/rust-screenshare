@@ -15,8 +15,14 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn start(plan: Plan) -> (Recording, Sender<Packet>) {
+    start_slow(plan, Duration::ZERO)
+}
+
+/// `cost`: quanto ci mette ogni immagine, come su un computer carico.
+fn start_slow(plan: Plan, cost: Duration) -> (Recording, Sender<Packet>) {
     let began = Instant::now();
     let screen = move || {
+        std::thread::sleep(cost);
         let n = (began.elapsed().as_millis() / 100) as u32;
         // A metà lo schermo cambia misura.
         let (w, h) = if n < 8 { (640, 360) } else { (500, 400) };
@@ -32,8 +38,13 @@ fn say(to: &Sender<Packet>, from: Source, pcm: &[f32]) {
     let began = Instant::now();
     for (i, f) in pcm.as_chunks::<SAMPLES>().0.iter().enumerate() {
         std::thread::sleep(Duration::from_millis(i as u64 * 20).saturating_sub(began.elapsed()));
-        to.send(Packet { from, seq: (65_530 + i as u32) & 0xffff, opus: enc.encode_vec_float(f, 1000).unwrap() })
-            .unwrap();
+        to.send(Packet {
+            from,
+            seq: (65_530 + i as u32) & 0xffff,
+            opus: enc.encode_vec_float(f, 1000).unwrap(),
+            at: Instant::now(),
+        })
+        .unwrap();
     }
 }
 
@@ -71,7 +82,16 @@ fn plan(name: &str, video: bool, audio: bool) -> Plan {
 
 #[test]
 fn schermo_e_voci_di_tutti_in_un_file() {
-    let (r, to) = start(plan("tutto", true, true));
+    schermo_e_voci("tutto", Duration::ZERO);
+}
+
+#[test]
+fn a_computer_carico_le_voci_restano_intere() {
+    schermo_e_voci("carico", Duration::from_millis(300));
+}
+
+fn schermo_e_voci(name: &str, cost: Duration) {
+    let (r, to) = start_slow(plan(name, true, true), cost);
     let b = to.clone();
     let other = std::thread::spawn(move || say(&b, Source::Person(8), &tone(900.0, 1.5)));
     say(&to, Source::Me, &tone(400.0, 1.5));
@@ -105,7 +125,7 @@ fn schermo_e_voci_di_tutti_in_un_file() {
         println!("livelli {levels:?}");
         assert!(levels[0] > 0.2 && levels[1] > 0.2 && levels[2] < 0.03, "{levels:?}");
     }
-    std::fs::remove_dir_all(folder("tutto")).unwrap();
+    std::fs::remove_dir_all(folder(name)).unwrap();
 }
 
 #[test]

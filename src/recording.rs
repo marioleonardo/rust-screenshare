@@ -33,6 +33,8 @@ pub struct Packet {
     pub from: Source,
     pub seq: u32,
     pub opus: Vec<u8>,
+    /// Quando è arrivato: chi registra può essere in ritardo.
+    pub at: Instant,
 }
 
 /// Dove chi ha dei suoni li consegna, finché qualcuno registra.
@@ -56,7 +58,7 @@ impl Tap {
     pub fn push(&self, share: u32, from: Source, seq: u32, opus: &[u8]) {
         let mut t = self.0.lock().unwrap();
         let Some((_, to)) = t.as_ref().filter(|t| t.0 == share) else { return };
-        if to.send(Packet { from, seq, opus: opus.to_vec() }).is_err() {
+        if to.send(Packet { from, seq, opus: opus.to_vec(), at: Instant::now() }).is_err() {
             *t = None;
         }
     }
@@ -160,20 +162,27 @@ fn run(
     }
     let (mut peeked, mut seconds) = (start - PEEK, u64::MAX);
     loop {
-        let end = match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(p) => {
-                let now = samples(start);
-                let ear = match ears.entry(p.from) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(Ear::new(p.from)?),
-                };
-                ear.hear(&p, now, &mut tape);
-                false
+        // Il suono si scrive fino a qui: quello che è arrivato prima si legge tutto adesso, anche allo stop.
+        let mut end = stop.load(Relaxed);
+        let mut next = rx.recv_timeout(Duration::from_millis(if end { 0 } else { 20 }));
+        let heard = samples(start);
+        loop {
+            match next {
+                Ok(p) => {
+                    let now = samples_at(start, p.at);
+                    let ear = match ears.entry(p.from) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(Ear::new(p.from)?),
+                    };
+                    ear.hear(&p, now, &mut tape);
+                }
+                Err(e) => {
+                    end |= e == RecvTimeoutError::Disconnected;
+                    break;
+                }
             }
-            Err(RecvTimeoutError::Timeout) => false,
-            Err(RecvTimeoutError::Disconnected) => true,
-        };
-        let end = end || stop.load(Relaxed);
+            next = rx.recv_timeout(Duration::ZERO);
+        }
         if plan.video && (peeked.elapsed() >= PEEK || end) {
             peeked = Instant::now();
             if let Some((f, n)) = screen() {
@@ -186,7 +195,7 @@ fn run(
                 }
             }
         }
-        let ready = if end { samples(start) } else { samples(start).saturating_sub(SLACK) };
+        let ready = if end { heard } else { heard.saturating_sub(SLACK) };
         while let Some(pcm) = tape.pull(ready) {
             let Some(film) = film.as_mut().filter(|_| plan.audio) else { continue };
             let opus = enc.encode_vec_float(&pcm, MAX_SOUND).map_err(|e| e.to_string())?;
@@ -194,7 +203,7 @@ fn run(
         }
         if let Some(s) = &mut scribe {
             for (from, ear) in &mut ears {
-                let Some((at, pcm)) = ear.sentence(samples(start), end) else { continue };
+                let Some((at, pcm)) = ear.sentence(heard, end) else { continue };
                 let who = match from {
                     Source::Me => "Io".into(),
                     Source::Person(p) => names(*p),
@@ -253,7 +262,11 @@ fn run(
 }
 
 fn samples(start: Instant) -> u64 {
-    (start.elapsed().as_micros() as u64 * RATE as u64) / 1_000_000
+    samples_at(start, Instant::now())
+}
+
+fn samples_at(start: Instant, at: Instant) -> u64 {
+    (at.saturating_duration_since(start).as_micros() as u64 * RATE as u64) / 1_000_000
 }
 
 struct Film {
