@@ -29,14 +29,20 @@ const COSTLY_PER_SECOND: f32 = 10.0;
 const COSTLY_BURST: f32 = 30.0;
 const MAX_SESSIONS: usize = 8;
 
+#[derive(Clone, Copy, Default)]
+struct Here {
+    mic: bool,
+    recording: bool,
+}
+
 struct Session {
     org: String,
     me: Person,
     device: String,
     kind: Kind,
     tx: Sender<Message>,
-    /// Trasmissioni seguite, e se lì ha il microfono aperto.
-    joined: HashMap<u32, bool>,
+    /// Trasmissioni seguite, e cosa ci fa.
+    joined: HashMap<u32, Here>,
     /// Ultimo elenco mandato, per non ripeterlo uguale.
     sent: String,
     ticket: String,
@@ -142,11 +148,11 @@ impl Inner {
         // Il controllo decade se chi lo aveva se n'è andato.
         let mut guests: HashMap<u32, Vec<Guest>> = HashMap::new();
         for s in self.sessions.values() {
-            for (share, mic) in &s.joined {
+            for (share, here) in &s.joined {
                 let list = guests.entry(*share).or_default();
                 match list.iter_mut().find(|g| g.person == s.me.id) {
-                    Some(g) => g.mic |= mic,
-                    None => list.push(Guest { person: s.me.id, mic: *mic }),
+                    Some(g) => (g.mic, g.recording) = (g.mic | here.mic, g.recording | here.recording),
+                    None => list.push(Guest { person: s.me.id, mic: here.mic, recording: here.recording }),
                 }
             }
         }
@@ -157,7 +163,7 @@ impl Inner {
             // Anche chi guarda senza dirlo deve comparire.
             for p in l.watching.keys() {
                 if !g.iter().any(|g| g.person == *p) {
-                    g.push(Guest { person: *p, mic: false });
+                    g.push(Guest { person: *p, mic: false, recording: false });
                 }
             }
             g.sort_by_key(|g| g.person);
@@ -225,6 +231,7 @@ impl Inner {
             ask,
             Ask::Leave { .. }
                 | Ask::Mic { on: false, .. }
+                | Ask::Recording { .. }
                 | Ask::OpenLink { on: false, .. }
                 | Ask::LetControl { person: None, .. }
                 | Ask::Point { .. }
@@ -291,15 +298,19 @@ impl Inner {
                 }
             }
             Ask::Join { share } if visible(&share) && !joined(&share) => {
-                self.sessions.get_mut(&id).unwrap().joined.insert(share, false);
+                self.sessions.get_mut(&id).unwrap().joined.insert(share, Here::default());
                 self.refresh();
             }
             Ask::Leave { share } if joined(&share) => {
                 self.sessions.get_mut(&id).unwrap().joined.remove(&share);
                 self.refresh();
             }
-            Ask::Mic { share, on } if s.joined.get(&share).is_some_and(|m| *m != on) => {
-                self.sessions.get_mut(&id).unwrap().joined.insert(share, on);
+            Ask::Mic { share, on } if s.joined.get(&share).is_some_and(|h| h.mic != on) => {
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().mic = on;
+                self.refresh();
+            }
+            Ask::Recording { share, on } if s.joined.get(&share).is_some_and(|h| h.recording != on) => {
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().recording = on;
                 self.refresh();
             }
             Ask::AskVoice { share, person } if joined(&share) => {
@@ -355,7 +366,7 @@ impl Inner {
 
     fn voice(&self, id: u64, data: &[u8]) {
         let Ok((v, opus)) = unpack_voice(data) else { return };
-        let Some(s) = self.sessions.get(&id).filter(|s| s.joined.get(&v.share) == Some(&true)) else { return };
+        let Some(s) = self.sessions.get(&id).filter(|s| s.joined.get(&v.share).is_some_and(|h| h.mic)) else { return };
         let out = Bytes::from(pack_voice(Voice { by: s.me.id, ..v }, opus));
         for (to, o) in &self.sessions {
             if *to != id && o.joined.contains_key(&v.share) && o.tx.capacity() > QUEUE - VOICE_QUEUE {

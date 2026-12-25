@@ -2,6 +2,7 @@
 
 mod cast;
 mod home;
+mod record;
 mod shapes;
 mod shortcuts;
 mod team;
@@ -288,8 +289,10 @@ impl eframe::App for App {
                 self.show_home(ui, action);
                 None
             }
-            Page::Cast(v) => v.show(ui, action, &self.settings.shortcuts, self.squad.lobby.as_ref()),
-            Page::Watch(v) => v.show(ui, action),
+            Page::Cast(v) => {
+                v.show(ui, action, &self.settings.shortcuts, self.squad.lobby.as_ref(), &mut self.squad.record)
+            }
+            Page::Watch(v) => v.show(ui, action, &mut self.squad.record),
         };
         if let Some(notice) = leave {
             self.home(&ctx, notice);

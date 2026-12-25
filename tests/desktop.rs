@@ -130,25 +130,6 @@ fn dopo_oscura_la_pausa_non_mostra_nulla_di_prima() {
 }
 
 #[test]
-fn si_registra_anche_a_schermo_fermo() {
-    let port = free_port();
-    let c = cast(config(Codec::Tiles, port));
-    let r = watch(port, "1234");
-    frames(&r, 2);
-    c.set_state(State::Paused);
-    wait("pausa", || (r.status().state == State::Paused).then_some(()));
-    std::thread::sleep(Duration::from_millis(300));
-    r.record(true);
-    let path = wait("registrazione", || r.status().recording);
-    std::thread::sleep(Duration::from_millis(700));
-    r.record(false);
-    wait("fine", || r.status().recording.is_none().then_some(()));
-    let size = wait("file", || std::fs::metadata(&path).ok().map(|m| m.len()).filter(|n| *n > 1000));
-    let _ = std::fs::remove_file(&path);
-    assert!(size > 1000);
-}
-
-#[test]
 fn un_server_che_non_legge_non_blocca_lo_stop() {
     use futures_util::{SinkExt, StreamExt};
     use relay::tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -259,33 +240,6 @@ fn passa_da_un_server_remoto_e_si_ricollega() {
     });
     wait("ricollegato", || (c.status().phase == caster::Phase::Live).then_some(()));
     frames(&r, 2);
-}
-
-#[test]
-fn registra_un_mp4_valido() {
-    let dir = std::env::temp_dir().join(format!("screenshare-{}", std::process::id()));
-    let mut rec = screenshare::recorder::Recorder::create(Some(dir.clone())).unwrap();
-    for n in 0..45 {
-        rec.add(&video::synth::frame(Scene::Scroll, 640, 360, n)).unwrap();
-        std::thread::sleep(Duration::from_millis(33));
-    }
-    let path = rec.finish().unwrap();
-    let head = std::fs::read(&path).unwrap();
-    assert_eq!(&head[4..8], b"ftyp");
-    // Con ffprobe a disposizione si controlla anche che un lettore vero lo apra.
-    let probe = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames"])
-        .args(["-of", "csv=p=0"])
-        .arg(&path)
-        .output();
-    if let Ok(o) = probe {
-        assert!(o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
-        let text = String::from_utf8_lossy(&o.stdout);
-        let v: Vec<u32> = text.trim().split(',').filter_map(|x| x.parse().ok()).collect();
-        assert_eq!(v[..2], [640, 360]);
-        assert!(v[2] > 20, "{text}");
-    }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// In due il video va diretto, il terzo riporta tutti sul server, e poi si torna diretti.

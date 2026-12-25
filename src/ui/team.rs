@@ -19,6 +19,7 @@ pub struct Squad {
     pub prefs: Prefs,
     pub lobby: Option<Lobby>,
     wall: Wall,
+    pub record: super::record::Panel,
     /// Accesso in corso nel browser.
     signing: Option<mpsc::Receiver<Result<(), String>>>,
     /// Provider chiesto al server.
@@ -101,6 +102,7 @@ impl Squad {
             prefs,
             lobby: None,
             wall: Wall::default(),
+            record: Default::default(),
             signing: None,
             asking: None,
             error: None,
@@ -205,6 +207,7 @@ impl Squad {
                 l.join(id, true);
             }
         }
+        self.record.tidy(Some(l));
         let mut ended = self.wall.tidy(l, &s);
         let mut rooms = crate::agent::choose(&s, &self.prefs, false, &mut self.seen);
         if s.listed && !self.open.is_empty() {
@@ -318,7 +321,7 @@ impl Squad {
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         if let Some(l) = &self.lobby {
-            self.wall.show(ui, l);
+            self.wall.show(ui, l, &mut self.record);
             if self.wall.is_empty() {
                 // Chiusa a mano: la finestra resta, non è più dell'agente.
                 self.alone = false;

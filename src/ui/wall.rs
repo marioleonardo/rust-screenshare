@@ -112,6 +112,7 @@ pub fn sharing(ui: &mut egui::Ui, l: &Lobby, s: &State, id: u32) {
                 },
             );
         }
+        super::record::who(ui, s, id);
         if s.talking.iter().any(|(k, t)| k.0 == id && t.elapsed() < TALK) {
             ui.ctx().request_repaint_after(TALK);
         }
@@ -186,7 +187,7 @@ impl Wall {
         self.tiles.len() < before
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby) {
+    pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby, record: &mut super::record::Panel) {
         let ctx = ui.ctx().clone();
         let s = l.state();
         let focus = self.big.or_else(|| (self.tiles.len() == 1).then(|| self.tiles[0].share));
@@ -202,7 +203,8 @@ impl Wall {
         if !self.full {
             egui::Panel::bottom("squadra-barra").show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| self.bar(ui, l, &s, focus, control));
+                ui.horizontal_wrapped(|ui| self.bar(ui, l, &s, focus, control, record));
+                record.captions(ui);
                 ui.add_space(6.0);
             });
         }
@@ -219,7 +221,15 @@ impl Wall {
         });
     }
 
-    fn bar(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, focus: Option<u32>, control: bool) {
+    fn bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: &Lobby,
+        s: &State,
+        focus: Option<u32>,
+        control: bool,
+        record: &mut super::record::Panel,
+    ) {
         let Some(id) = focus else {
             ui.label("Scegli uno schermo per ingrandirlo");
             if ui.add(danger("Chiudi tutti")).clicked() {
@@ -256,10 +266,7 @@ impl Wall {
             }
         }
         if let Some(t) = self.tiles.iter().find(|t| t.share == id) {
-            let on = t.receiver.status().recording.is_some();
-            if ui.selectable_label(on, if on { "Ferma registrazione" } else { "Registra" }).clicked() {
-                t.receiver.record(!on);
-            }
+            record.bar(ui, Some((l, id)), t.receiver.screen(), |to| t.receiver.tap(to));
         }
         if ui.button("Schermo intero").on_hover_text("F11").clicked() {
             self.full = true;
@@ -274,10 +281,8 @@ impl Wall {
         if let Some(t) = self.tiles.iter().find(|t| t.share == id) {
             let r = t.receiver.status();
             ui.weak(format!("{} · {:.0} fps · {:.2} Mbps", t.title, r.rates.fps, r.rates.mbps));
-            if let Some(n) = r.notice {
-                ui.label(n);
-            }
         }
+        super::record::who(ui, s, id);
         for g in s.share(id).into_iter().flat_map(|s| &s.guests) {
             if talking(s, id, g.person) {
                 ui.colored_label(color(g.person), format!("Parla {}", s.name(g.person)));

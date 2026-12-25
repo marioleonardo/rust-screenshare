@@ -84,6 +84,7 @@ impl View {
         action: Option<Action>,
         keys: &Shortcuts,
         lobby: Option<&Lobby>,
+        record: &mut super::record::Panel,
     ) -> Option<Option<String>> {
         let ctx = ui.ctx().clone();
         let s = self.caster.status();
@@ -129,6 +130,8 @@ impl View {
                         self.caster.set_camera(now);
                     }
                 }
+                let team = lobby.zip(self.team);
+                record.bar(ui, team, self.caster.screen(), |to| self.caster.tap(to));
                 ui.label(match (&s.phase, state) {
                     (Phase::Connecting, _) => "Collegamento…".to_string(),
                     (Phase::Retrying(_), _) => "Connessione persa, riprovo…".to_string(),
@@ -144,6 +147,7 @@ impl View {
                     },
                 });
             });
+            record.captions(ui);
             ui.add_space(6.0);
         });
         if let Some(n) = &s.notice {

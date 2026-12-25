@@ -32,7 +32,12 @@ impl View {
     }
 
     /// Some quando si torna alla pagina iniziale, con un eventuale messaggio.
-    pub fn show(&mut self, ui: &mut egui::Ui, action: Option<Action>) -> Option<Option<String>> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        action: Option<Action>,
+        record: &mut super::record::Panel,
+    ) -> Option<Option<String>> {
         let ctx = ui.ctx().clone();
         let s = self.receiver.status();
         if let Some(e) = super::home::watch_error(&s.phase) {
@@ -49,16 +54,8 @@ impl View {
             egui::Panel::bottom("barra").show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let on = s.recording.is_some();
-                    let ready = s.version > 0;
-                    if ui
-                        .add_enabled(
-                            ready,
-                            egui::Button::selectable(on, if on { "Ferma registrazione" } else { "Registra" }),
-                        )
-                        .clicked()
-                    {
-                        self.receiver.record(!on);
+                    if s.version > 0 {
+                        record.bar(ui, None, self.receiver.screen(), |to| self.receiver.tap(to));
                     }
                     if s.sound {
                         let mut on = self.receiver.listening();
@@ -86,9 +83,7 @@ impl View {
                         }
                     }
                 });
-                if let Some(n) = &s.notice {
-                    ui.label(n);
-                }
+                record.captions(ui);
                 ui.add_space(6.0);
             });
         }

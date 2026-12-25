@@ -36,6 +36,9 @@ pub struct Person {
 pub struct Guest {
     pub person: u32,
     pub mic: bool,
+    /// Sta registrando o trascrivendo: lo devono sapere tutti.
+    #[serde(default)]
+    pub recording: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +129,10 @@ pub enum Ask {
         share: u32,
     },
     Mic {
+        share: u32,
+        on: bool,
+    },
+    Recording {
         share: u32,
         on: bool,
     },
