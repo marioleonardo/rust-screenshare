@@ -122,3 +122,31 @@ jobs:
         with:
           name: proj-${{ matrix.name }}
           path: target/${{ matrix.target }}/release/proj${{ matrix.exe }}
+
+  # Con un'etichetta "v…": pubblica solo se tutto il resto è passato.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [web, rete, docker, zitadel, app]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: proj-*
+      - run: |
+          mkdir out
+          for d in proj-*/; do
+            n=${d%/}
+            chmod +x "$n"/*
+            # Lo zip toglierebbe il permesso di esecuzione a Mac e Linux.
+            case $n in
+              proj-win-*) (cd "$n" && zip -q "../out/$n.zip" ./*) ;;
+              *) tar -czf "out/$n.tar.gz" -C "$n" . ;;
+            esac
+          done
+          cd out && test "$(ls | wc -l)" = 4 && sha256sum * > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --prerelease --title "$GITHUB_REF_NAME, di prova" --notes-file docs/release.md
