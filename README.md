@@ -116,7 +116,20 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 | [Slack](https://slack.com/help/articles/4402059015315-Use-huddles-in-Slack) | – | – | sì, app desktop | – |
 | [Teams](https://support.microsoft.com/en-us/office/present-content-in-microsoft-teams-meetings-fcc2bf59-aecd-4481-8f99-ce55dd836ce8) | – | su approvazione | [sì](https://support.microsoft.com/en-us/teams/meetings-events/use-annotation-while-sharing-your-screen-in-microsoft-teams) | – |
 
-"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Tuple ha in più la cifratura da un capo all'altro, che qui non c'è. Non abbiamo misurato velocità e consumi degli altri.
+"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Tuple ha in più la cifratura da un capo all'altro, che qui non c'è.
+
+Le loro app non le abbiamo misurate. Abbiamo però dato le stesse immagini al WebRTC di Chromium, la tecnica delle riunioni nel browser, sullo stesso computer a 1280×720 e 30 fps. Banda e nitidezza (PSNR, più alto è meglio):
+
+| | Si scrive | Testo che scorre | Video in un riquadro |
+|---|---|---|---|
+| **Riquadri** | 0,04 Mbps, senza perdita | 0,62 Mbps, senza perdita | 14,9 Mbps, 39 dB |
+| **H.264** | 0,01 Mbps, 32 dB | 0,61 Mbps, 31 dB | 0,40 Mbps, 33 dB |
+| WebRTC VP8 | 0,72 Mbps, 33 dB | 2,83 Mbps, 32 dB | 2,83 Mbps, 34 dB |
+| WebRTC VP9 | 0,03 Mbps, 33 dB | 1,80 Mbps, 31 dB | 3,53 Mbps, 34 dB |
+| WebRTC H.264 | 0,01 Mbps, 32 dB | 0,65 Mbps, 31 dB | 0,46 Mbps, 32 dB |
+| WebRTC AV1 | 0,02 Mbps, 33 dB | 0,81 Mbps, 32 dB | 5,41 Mbps, 34 dB |
+
+Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scorre. Sui video conviene H.264, che va come quello di WebRTC. Un'app di riunioni può regolare WebRTC in modo diverso. Si rifà con `node scripts/webrtc.mjs`.
 
 ## Limiti noti
 
