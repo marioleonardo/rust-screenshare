@@ -1,0 +1,115 @@
+# Un server per tanti spettatori
+
+**In breve:** il relay non ricomprime nulla, quindi il limite è quasi sempre la banda in uscita, non la CPU. Conviene un server dedicato con traffico incluso; quando non basta si aggiungono relay in cascata.
+
+## Quanti spettatori
+
+`spettatori ≈ banda in uscita × 0,7 ÷ Mbps della trasmissione`
+
+| Trasmissione | Mbps | 1 Gbit/s | 10 Gbit/s |
+|---|---|---|---|
+| Codice o slide (Riquadri) | 0,5 | 1.400 | 14.000 |
+| Video (H.264) | 4 | 175 | 1.750 |
+| Video pieno con Riquadri | 15 | 45 | 460 |
+
+La scelta del modulo conta più del server: da 15 a 0,5 Mbps gli spettatori diventano 30 volte tanti.
+
+Misure nostre, su 4 core condivisi con il generatore di carico e senza TLS, 30 fps, nessun errore:
+
+| Spettatori | Mbps l'uno | Totale | Ritardo p50 / p99 | Memoria |
+|---|---|---|---|---|
+| 200 | 2 | 0,4 Gbit/s | – / 9 ms | 9 MB |
+| 1.000 | 2 | 2 Gbit/s | 14 / 40 ms | 164 MB |
+| 3.000 | 0,2 | 0,6 Gbit/s | 34 / 82 ms | 417 MB |
+
+Con metà dei 200 spettatori a 1 Mbps su una trasmissione da 2, chi ha la rete buona non se ne accorge (p99 7 ms). Chi è lento vede circa 11 fotogrammi al secondo, in ritardo di 0,7 secondi.
+
+Con una rete simulata che perde pacchetti, 50 spettatori e 30 fps sempre pieni:
+
+| Ritardo aggiunto per tratta | Pacchetti persi | Ritardo p50 / p99 |
+|---|---|---|
+| 20 ms | 1% | 41 / 119 ms |
+| 40 ms | 3% | 87 / 283 ms |
+
+Sono su loopback: con una rete vera e TLS vanno rifatte (`loadtest`, sotto) prima di fidarsi. Per confronto, LiveKit dichiara [3.000 spettatori a 720p su 16 core](https://docs.livekit.io/transport/self-hosting/benchmark/) e mediasoup circa [500 flussi per core](https://mediasoup.org/documentation/v3/scalability/).
+
+## Quale server
+
+1. **Fino a 1.000 spettatori leggeri:** un dedicato da 1 Gbit/s, 4-8 core, 8 GB.
+2. **Oltre, o video pesante:** un dedicato da 10 Gbit/s, 8+ core veloci.
+3. **Tante migliaia o più continenti:** un relay principale che riceve, e relay `UPSTREAM` vicini a chi guarda. Il principale manda una copia per relay e per stanza, non una per spettatore.
+
+I cloud che fanno pagare il traffico in uscita sono la scelta peggiore: 1.000 persone a 2 Mbps per un'ora sono circa 900 GB. Vedi i prezzi di [AWS](https://aws.amazon.com/ec2/pricing/on-demand/) e il traffico incluso dei [dedicati Hetzner](https://docs.hetzner.com/robot/general/traffic/).
+
+## Avvio
+
+```sh
+DOMAIN=schermo.esempio.it PUBLISH_KEY=una-chiave-lunga docker compose -f deploy/compose.yml up -d
+```
+
+Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodificare H.264.
+
+| Variabile | A cosa serve |
+|---|---|
+| `PUBLISH_KEY` | Chiave per trasmettere. Senza, può farlo chiunque. |
+| `MAX_VIEWERS`, `MAX_ROOMS` | Limiti, per restare dentro la banda. |
+| `UPSTREAM` | Relay da cui prendere le stanze (`wss://…`). |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_WEB_CLIENT_ID` | Attivano il team, vedi sotto. |
+| `OIDC_ROLE` | Facoltativo: entra solo chi ha questo ruolo nel progetto. |
+| `OIDC_TEAM_CLAIM`, `OIDC_ROLE_CLAIM`, `OIDC_SCOPES` | Solo per provider diversi da Zitadel, vedi sotto. |
+| `DIRECT`, `STUN` | Collegamento diretto quando si è in due, vedi sotto. |
+| `DATA` | Cartella per riunioni e file di passaggio. Senza, si perdono al riavvio. |
+| `AMQP_URL` | Facoltativo: RabbitMQ per i messaggi in attesa. Senza, stanno in memoria. |
+| `SMTP_URL`, `SMTP_FROM`, `PUBLIC_URL` | Inviti per posta, vedi sotto. |
+| `MAX_FILE_MB` | Peso massimo di un file nella chat, di base 100. |
+| `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
+| `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
+
+Sul sistema, per molte connessioni:
+
+```
+net.core.somaxconn = 4096
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+```
+
+Le code per chi ha una rete lenta le tiene corte il server da sé. Se davanti c'è un proxy, i suoi buffer si aggiungono. Sopra qualche Gbit/s il primo a cedere è il TLS del proxy: a quel punto più relay dietro un bilanciatore, con gli spettatori divisi tra loro.
+
+Da tenere d'occhio, su `/metrics` (solo interno): `relay_viewers`, `relay_bytes_out`, `relay_frames_skipped`. Se i salti crescono per tutti insieme, la banda è finita.
+
+Prova di carico, mentre qualcuno trasmette o da sola:
+
+```sh
+cargo run --release -p relay --bin loadtest -- indirizzo:7878 1000 30 30 500
+```
+
+## Il team con Zitadel
+
+Nella console di Zitadel, in un progetto, due applicazioni con PKCE e senza segreto:
+
+1. **Native**, per l'app desktop. Redirect `http://127.0.0.1/callback`. Il suo id va in `OIDC_CLIENT_ID`.
+2. **User Agent**, per il browser. Redirect `https://schermo.esempio.it/`. Il suo id va in `OIDC_WEB_CLIENT_ID`.
+
+In tutte e due attiva **Refresh Token**, altrimenti l'accesso va rifatto ogni volta. In `OIDC_ISSUER` va l'indirizzo di Zitadel, con `https://`.
+
+Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazioni non si vedono. Nomi e ruoli arrivano dai [claim](https://zitadel.com/docs/apis/openidoauth/claims) e dagli [scope](https://zitadel.com/docs/apis/openidoauth/scopes) di Zitadel. Chi viene disattivato perde tutto, anche il video che sta guardando o trasmettendo, entro 12 minuti circa.
+
+**Con un altro provider OIDC** servono le stesse due applicazioni, senza segreto e con refresh token. In più:
+
+- `OIDC_TEAM_CLAIM`: il campo che dice di che team è una persona. Con `*` tutti quelli che riescono ad accedere vedono tutti: va bene solo per un provider aziendale, mai per uno pubblico.
+- `OIDC_ROLE_CLAIM`: dove stanno ruoli o gruppi, per esempio `groups`. Il campo deve arrivare da `userinfo`.
+- `OIDC_SCOPES`: di solito `openid profile offline_access`.
+
+**Messaggi e riunioni.** Il server tiene i messaggi solo finché ogni computer non li ha presi. Con `AMQP_URL` (`amqp://…`, o `amqps://…` fuori dalla rete interna) sopravvivono a un riavvio. Per gli inviti serve un server di posta: `SMTP_URL` è del tipo `smtps://utente:password@posta.esempio.it`, con i caratteri speciali della password scritti come negli indirizzi web, `SMTP_FROM` è il mittente e `PUBLIC_URL` l'indirizzo di questo server, che finisce nel link.
+
+**In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
+
+Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=false` spegne tutto, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.
+
+Il team vive nella memoria di un solo server: i relay in cascata servono per gli spettatori, non per l'accesso.
+
+## Perché WebSocket e non WebRTC
+
+WebSocket passa da ogni proxy, è semplice e in Rust sta in poche centinaia di righe. Il prezzo: su reti che perdono pacchetti TCP si ferma ad aspettare, dove WebRTC o QUIC proseguono. Per schermo e LAN va bene; se servono meno di 200 ms su reti mobili scadenti, il passo successivo è [Media over QUIC](https://doc.moq.dev/bin/relay/), che ha già un relay in Rust con lo stesso schema a cascata.
+
+Prima della produzione: revisione di sicurezza, prova in un ambiente di test e carico realistico.

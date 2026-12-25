@@ -1,0 +1,777 @@
+//! Collegamento al team: presenza, avvisi, voce, richieste. Uno per processo.
+
+use crate::chat::{self, Book, Content};
+use crate::login::{self, Failure, Tokens};
+use crate::recording::{Names, Packet, Source, Tap};
+use crate::voice::{self, Voice};
+use crate::Notify;
+use futures_util::{SinkExt, StreamExt};
+use relay::tokio_tungstenite::tungstenite::Message;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::time::timeout;
+use video::chat::{Body, Call, Contact, Meeting, Said, EVERYONE};
+use video::proto::Shape;
+use video::team::*;
+
+/// Il server si fa sentire ogni 50 secondi.
+const SILENCE: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Phase {
+    #[default]
+    Connecting,
+    Online,
+    Offline(String),
+    /// L'accesso è scaduto o revocato.
+    Login,
+    Denied(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wants {
+    /// Vogliono che parli io.
+    Voice,
+    /// Vogliono usare il mio mouse e la mia tastiera.
+    Control,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub share: u32,
+    pub by: Person,
+    pub wants: Wants,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Granted {
+    pub share: u32,
+    pub room: String,
+    pub pin: String,
+    pub key: String,
+}
+
+#[derive(Clone, Default)]
+pub struct State {
+    pub phase: Phase,
+    pub me: Option<Person>,
+    pub team: String,
+    pub people: Vec<Person>,
+    pub shares: Vec<Share>,
+    /// Vero dopo il primo elenco: prima, "nessuno trasmette" non vuol dire nulla.
+    pub listed: bool,
+    pub requests: Vec<Request>,
+    pub pointers: HashMap<(u32, u32), ([f32; 2], Instant)>,
+    /// Chi si è sentito da poco.
+    pub talking: HashMap<(u32, u32), Instant>,
+    pub granted: Option<Granted>,
+    pub refused: Option<String>,
+    /// PIN dei link aperti a tutti, per trasmissione.
+    pub links: HashMap<u32, String>,
+    /// Un'altra finestra è aperta su questo computer (solo per l'agente).
+    pub window: bool,
+    /// Trasmissione per cui il microfono è aperto.
+    pub mic: Option<u32>,
+    pub contacts: Vec<Contact>,
+    pub meetings: Vec<Meeting>,
+    pub calls: Vec<Call>,
+    /// La chiamata in cui sono.
+    pub call: Option<u32>,
+    /// La posta è aperta: PIN per i file, peso massimo, inviti per posta.
+    pub post: Option<(String, u64, bool)>,
+    /// Novità da notificare: titolo e testo.
+    pub notes: Vec<(String, String)>,
+    /// Com'è andata con l'ultima riunione salvata.
+    pub planned: Option<(String, bool)>,
+}
+
+impl State {
+    pub fn name(&self, person: u32) -> &str {
+        let known = self.people.iter().chain(self.shares.iter().map(|s| &s.by)).find(|p| p.id == person);
+        let caller = || self.calls.iter().flat_map(|c| &c.people).find(|p| p.person == person).map(|p| p.name.as_str());
+        known.map(|p| p.name.as_str()).or_else(caller).unwrap_or("Qualcuno")
+    }
+
+    pub fn in_call(&self) -> Option<&Call> {
+        self.calls.iter().find(|c| Some(c.id) == self.call)
+    }
+
+    pub fn share(&self, id: u32) -> Option<&Share> {
+        self.shares.iter().find(|s| s.id == id)
+    }
+}
+
+enum Cmd {
+    Ask(Ask),
+    Voice(Vec<u8>),
+    /// File da caricare, poi il messaggio: conversazione, id, percorso.
+    Upload(String, String, PathBuf),
+}
+
+/// Quello che gli altri fanno sulla mia trasmissione. Arriva dal thread di rete, così funziona
+/// anche con la finestra ridotta a icona.
+pub enum Remote {
+    Shape(Shape),
+    /// Chi, e cosa.
+    Input(u32, Input),
+}
+
+type Handler = Box<dyn FnMut(Remote) + Send>;
+
+struct Shared {
+    handler: Mutex<Option<(u32, Handler)>>,
+    /// Trasmissione e persone a cui ho concesso io il controllo: non basta che lo dica il server.
+    allowed: Mutex<Vec<(u32, u32)>>,
+    state: Mutex<State>,
+    /// Trasmissioni seguite: dopo una caduta ci si rientra.
+    joined: Mutex<HashSet<u32>>,
+    /// Quelle di cui si vuole sentire la voce.
+    muted: Mutex<HashSet<u32>>,
+    voice: Mutex<Option<Voice>>,
+    book: Mutex<Option<Book>>,
+    /// Chiamate già annunciate.
+    rung: Mutex<HashSet<u32>>,
+    server: String,
+    kind: Kind,
+    tap: Tap,
+    recording: Mutex<Option<u32>>,
+    stop: AtomicBool,
+    notify: Notify,
+}
+
+impl Shared {
+    fn update(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.state.lock().unwrap());
+        (self.notify)();
+    }
+}
+
+pub struct Lobby {
+    shared: Arc<Shared>,
+    tx: UnboundedSender<Cmd>,
+    thread: Option<JoinHandle<()>>,
+    pub server: String,
+}
+
+impl Lobby {
+    pub fn start(server: String, device: String, kind: Kind, notify: Notify) -> Lobby {
+        let shared = Arc::new(Shared {
+            handler: Mutex::default(),
+            allowed: Mutex::default(),
+            state: Mutex::default(),
+            joined: Mutex::default(),
+            muted: Mutex::default(),
+            voice: Mutex::default(),
+            book: Mutex::default(),
+            rung: Mutex::default(),
+            server: server.clone(),
+            kind,
+            tap: Tap::default(),
+            recording: Mutex::default(),
+            stop: AtomicBool::new(false),
+            notify,
+        });
+        let (tx, rx) = unbounded_channel();
+        let (s, address) = (shared.clone(), server.clone());
+        let thread = std::thread::spawn(move || {
+            match tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(2).build() {
+                Ok(rt) => rt.block_on(network(&s, &address, &device, kind, rx)),
+                Err(e) => s.update(|s| s.phase = Phase::Offline(e.to_string())),
+            }
+        });
+        Lobby { shared, tx, thread: Some(thread), server }
+    }
+
+    pub fn state(&self) -> State {
+        self.shared.state.lock().unwrap().clone()
+    }
+
+    pub fn ask(&self, a: Ask) {
+        let _ = self.tx.send(Cmd::Ask(a));
+    }
+
+    /// Per chiedere da un altro thread.
+    pub fn asker(&self) -> impl Fn(Ask) + Send + 'static {
+        let tx = self.tx.clone();
+        move |a| drop(tx.send(Cmd::Ask(a)))
+    }
+
+    pub fn join(&self, share: u32, listen: bool) {
+        self.shared.joined.lock().unwrap().insert(share);
+        self.listen(share, listen);
+        self.ask(Ask::Join { share });
+    }
+
+    pub fn leave(&self, share: u32) {
+        self.shared.joined.lock().unwrap().remove(&share);
+        self.shared.tap.close(share);
+        if self.state().mic == Some(share) {
+            self.mic(None);
+        }
+        if let Some(v) = &*self.shared.voice.lock().unwrap() {
+            v.forget(share);
+        }
+        self.ask(Ask::Leave { share });
+    }
+
+    /// Chiama qualcuno, tutto il team o una riunione. Il microfono si apre a parte.
+    pub fn call(&self, title: String, only: Vec<String>, meeting: Option<String>) {
+        self.ask(Ask::Call { title, only, meeting });
+    }
+
+    pub fn enter(&self, call: u32) {
+        self.hang_up();
+        self.join(call, true);
+        self.shared.update(|s| s.call = Some(call));
+    }
+
+    pub fn hang_up(&self) {
+        let old = self.shared.state.lock().unwrap().call.take();
+        if let Some(c) = old {
+            self.leave(c);
+        }
+        (self.shared.notify)();
+    }
+
+    pub fn take_notes(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.shared.state.lock().unwrap().notes)
+    }
+
+    /// I messaggi salvati qui. None finché non ci si è collegati almeno una volta.
+    pub fn book<T>(&self, f: impl FnOnce(&mut Book) -> T) -> Option<T> {
+        self.shared.book.lock().unwrap().as_mut().map(f)
+    }
+
+    /// Manda qualcosa: resta in lista anche a linea caduta, e parte appena torna.
+    pub fn say(&self, to: &str, body: Body) {
+        let id = chat::new_id();
+        let quiet = matches!(body, Body::Seen { .. } | Body::React { .. });
+        let sent = self.book(|b| {
+            let said = Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body: body.clone() };
+            b.add(said);
+        });
+        // Reazioni e "letto" a linea caduta si perdono: non vale la pena di inseguirli.
+        if sent.is_some() && (!quiet || self.state().post.is_some()) {
+            self.ask(Ask::Say { id, to: to.into(), body });
+        }
+    }
+
+    pub fn send_file(&self, to: &str, path: PathBuf) -> Result<(), String> {
+        let size = std::fs::metadata(&path).map_err(|e| format!("il file non si legge: {e}"))?;
+        if !size.is_file() {
+            return Err("si possono mandare solo file, non cartelle".into());
+        }
+        if let Some((_, max, _)) = self.state().post.filter(|p| size.len() > p.1) {
+            return Err(format!("il file supera i {} MB", max >> 20));
+        }
+        let name = chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy());
+        let id = chat::new_id();
+        self.book(|b| {
+            let body = Body::File { name, size: size.len(), file: String::new() };
+            b.add(Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body });
+            b.saved(to, &id, path.clone());
+        });
+        let _ = self.tx.send(Cmd::Upload(to.into(), id, path));
+        Ok(())
+    }
+
+    /// Rimanda un messaggio che non è partito.
+    pub fn retry(&self, to: &str, id: &str) {
+        let m = self.book(|b| b.pending(false).into_iter().find(|(w, m)| w == to && m.id == id)).flatten();
+        match m.map(|m| m.1.content) {
+            Some(Content::Text(text)) => self.ask(Ask::Say { id: id.into(), to: to.into(), body: Body::Text { text } }),
+            Some(Content::File { path: Some(p), .. }) => drop(self.tx.send(Cmd::Upload(to.into(), id.into(), p))),
+            _ => {}
+        }
+    }
+
+    /// Una conversazione è sotto gli occhi: chi ha scritto lo viene a sapere.
+    pub fn read(&self, with: &str) {
+        let ids = self.book(|b| b.read(with)).unwrap_or_default();
+        if !ids.is_empty() {
+            self.say(with, Body::Seen { ids, read: true });
+        }
+    }
+
+    pub fn listen(&self, share: u32, on: bool) {
+        let mut m = self.shared.muted.lock().unwrap();
+        if on {
+            m.remove(&share);
+        } else {
+            m.insert(share);
+        }
+    }
+
+    /// Le voci di una trasmissione, anche quelle che non si stanno ascoltando, più la mia.
+    pub fn tap(&self, share: u32, to: std::sync::mpsc::Sender<Packet>) {
+        self.shared.tap.open(share, to);
+    }
+
+    /// Dice a tutti che si sta registrando, o che si è smesso.
+    pub fn recording(&self, share: Option<u32>) {
+        let old = std::mem::replace(&mut *self.shared.recording.lock().unwrap(), share);
+        if let Some(share) = old.filter(|o| Some(*o) != share) {
+            self.shared.tap.close(share);
+            self.ask(Ask::Recording { share, on: false });
+        }
+        if let Some(share) = share {
+            self.ask(Ask::Recording { share, on: true });
+        }
+    }
+
+    /// Per dare un nome a chi parla, da un altro thread.
+    pub fn names(&self) -> Names {
+        let shared = Arc::downgrade(&self.shared);
+        Box::new(move |p| shared.upgrade().map_or("Qualcuno".into(), |s| s.state.lock().unwrap().name(p).to_string()))
+    }
+
+    pub fn listening(&self, share: u32) -> bool {
+        !self.shared.muted.lock().unwrap().contains(&share)
+    }
+
+    /// Apre il microfono verso una trasmissione, o lo chiude. Va chiamata solo su un gesto
+    /// di chi usa il computer: nessun messaggio dalla rete arriva fin qui.
+    pub fn mic(&self, share: Option<u32>) {
+        let old = std::mem::replace(&mut self.shared.state.lock().unwrap().mic, share);
+        if old == share {
+            return;
+        }
+        if let Some(o) = old {
+            self.voice(|v| v.mic(false));
+            self.ask(Ask::Mic { share: o, on: false });
+        }
+        if let Some(s) = share {
+            self.ask(Ask::Mic { share: s, on: true });
+            self.voice(|v| v.mic(true));
+        }
+        (self.shared.notify)();
+    }
+
+    /// Lascia usare mouse e tastiera a una persona, o glieli toglie. Possono averli in più di uno.
+    pub fn let_control(&self, share: u32, person: u32, on: bool) {
+        let mut allowed = self.shared.allowed.lock().unwrap();
+        allowed.retain(|a| *a != (share, person));
+        if on {
+            allowed.push((share, person));
+        }
+        self.ask(Ask::LetControl { share, people: people(&allowed, share) });
+    }
+
+    /// Vero finché questa persona può comandare questa trasmissione. Si controlla prima di ogni gesto.
+    pub fn control_open(&self, share: u32) -> impl Fn(u32) -> bool + Send + Clone + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move |person| {
+            shared.upgrade().is_some_and(|s| {
+                let given = s.allowed.lock().unwrap().contains(&(share, person));
+                given && s.state.lock().unwrap().phase == Phase::Online
+            })
+        }
+    }
+
+    /// Chi riceve disegni e comandi per la mia trasmissione.
+    pub fn handle(&self, share: Option<(u32, Handler)>) {
+        self.shared.allowed.lock().unwrap().clear();
+        *self.shared.handler.lock().unwrap() = share;
+    }
+
+    pub fn voice_status(&self) -> voice::Status {
+        self.shared.voice.lock().unwrap().as_ref().map(Voice::status).unwrap_or_default()
+    }
+
+    fn voice(&self, f: impl FnOnce(&Voice)) {
+        with_voice(&self.shared, &self.tx, f)
+    }
+
+    /// Toglie una richiesta dopo la risposta.
+    pub fn answered(&self, r: &Request) {
+        self.shared.update(|s| s.requests.retain(|x| x != r));
+    }
+
+    /// Permessi e rifiuti si leggono una volta sola.
+    pub fn take<T: Default>(&self, f: impl FnOnce(&mut State) -> &mut T) -> T {
+        std::mem::take(f(&mut self.shared.state.lock().unwrap()))
+    }
+}
+
+impl Drop for Lobby {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Relaxed);
+        // Sveglia il thread, che altrimenti dorme.
+        let _ = self.tx.send(Cmd::Voice(Vec::new()));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Il motore audio nasce alla prima voce: chi non ascolta non paga nulla.
+fn with_voice(shared: &Arc<Shared>, tx: &UnboundedSender<Cmd>, f: impl FnOnce(&Voice)) {
+    let mut v = shared.voice.lock().unwrap();
+    let v = v.get_or_insert_with(|| {
+        let (tx, weak) = (tx.clone(), Arc::downgrade(shared));
+        let mut seq = 0u16;
+        Voice::start(move |opus| {
+            let share = weak.upgrade().and_then(|s| s.state.lock().unwrap().mic);
+            if let (Some(share), Some(s)) = (share, weak.upgrade()) {
+                s.tap.push(share, Source::Me, seq.into(), &opus);
+                let _ = tx.send(Cmd::Voice(pack_voice(video::team::Voice { seq, share, by: 0 }, &opus)));
+                seq = seq.wrapping_add(1);
+            }
+        })
+    });
+    f(v);
+}
+
+async fn network(shared: &Arc<Shared>, server: &str, device: &str, kind: Kind, mut rx: UnboundedReceiver<Cmd>) {
+    let mut tokens: Option<Tokens> = None;
+    let mut wait = 1.0;
+    // Per i pacchetti in arrivo, che possono far nascere il motore audio.
+    let (back, mut own) = unbounded_channel();
+    while !shared.stop.load(Relaxed) {
+        let since = Instant::now();
+        let end = connected(shared, server, device, kind, &mut tokens, &mut rx, &back, &mut own).await;
+        if shared.stop.load(Relaxed) {
+            return;
+        }
+        shared.update(|s| {
+            let ended = matches!(end, Phase::Login | Phase::Denied(_));
+            if ended && s.mic.is_some() {
+                if let Some(v) = &*shared.voice.lock().unwrap() {
+                    v.mic(false);
+                }
+            }
+            let (mic, call) = (s.mic.filter(|_| !ended), s.call.filter(|_| !ended));
+            let notes = std::mem::take(&mut s.notes);
+            *s = State {
+                phase: end.clone(),
+                mic,
+                call,
+                notes,
+                me: s.me.clone(),
+                team: s.team.clone(),
+                ..State::default()
+            };
+        });
+        if matches!(end, Phase::Login | Phase::Denied(_)) {
+            return;
+        }
+        // Un collegamento durato un po' azzera l'attesa; il caso evita che rientrino tutti insieme.
+        wait = if since.elapsed() > Duration::from_secs(60) { 1.0 } else { f64::min(wait * 2.0, 60.0) };
+        let until = tokio::time::Instant::now() + Duration::from_secs_f64(wait * rand::random_range(0.5..1.0));
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => break,
+                c = rx.recv() => if c.is_none() || shared.stop.load(Relaxed) { return },
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connected(
+    shared: &Arc<Shared>,
+    server: &str,
+    device: &str,
+    kind: Kind,
+    tokens: &mut Option<Tokens>,
+    rx: &mut UnboundedReceiver<Cmd>,
+    back: &UnboundedSender<Cmd>,
+    own: &mut UnboundedReceiver<Cmd>,
+) -> Phase {
+    let offline = Phase::Offline;
+    if !tokens.as_ref().is_some_and(Tokens::fresh) {
+        *tokens = match login::refresh(server).await {
+            Ok(t) => Some(t),
+            Err(Failure::Login) => return Phase::Login,
+            Err(Failure::Retry(e)) => return offline(e),
+        };
+    }
+    let t = tokens.clone().unwrap();
+    let url = match login::base(server) {
+        Ok(b) => format!("ws{}/team", b.trim_start_matches("http")),
+        Err(e) => return offline(e),
+    };
+    let mut ws = match relay::client::dial(&url, 1 << 20).await {
+        Ok(ws) => ws,
+        Err(e) => return offline(e),
+    };
+    let hello =
+        Ask::Hello { version: TEAM_VERSION, id_token: t.id, access_token: t.access, device: device.into(), kind };
+    let inbox = Ask::Inbox { keeps: true };
+    let mut joined: Vec<Message> = vec![Message::text(json(&hello)), Message::text(json(&inbox))];
+    let (all, mic) = (shared.joined.lock().unwrap().clone(), shared.state.lock().unwrap().mic);
+    joined.extend(all.iter().map(|s| Message::text(json(&Ask::Join { share: *s }))));
+    joined.extend(mic.map(|share| Message::text(json(&Ask::Mic { share, on: true }))));
+    let recording = *shared.recording.lock().unwrap();
+    joined.extend(recording.map(|share| Message::text(json(&Ask::Recording { share, on: true }))));
+    // Quello che ho deciso a linea caduta vale più di quello che ricorda il server.
+    let mine = shared.handler.lock().unwrap().as_ref().map(|h| h.0);
+    let given = |share| people(&shared.allowed.lock().unwrap(), share);
+    joined.extend(mine.map(|share| Message::text(json(&Ask::LetControl { share, people: given(share) }))));
+    for m in joined {
+        if ws.send(m).await.is_err() {
+            return offline("connessione persa".into());
+        }
+    }
+    let mut heard = Instant::now();
+    loop {
+        let cmd = tokio::select! {
+            m = ws.next() => {
+                heard = Instant::now();
+                match m {
+                    Some(Ok(Message::Text(t))) => {
+                        let Ok(m) = parse::<Tell>(&t) else { continue };
+                        if let Tell::Error { message, again } = m {
+                            *tokens = None;
+                            return if again { offline(message) } else { Phase::Denied(message) };
+                        }
+                        match m {
+                            Tell::Said { n, said } => received(shared, back, n, said),
+                            Tell::Ready { boot, pass, max_file, mail } => {
+                                if shared.kind == Kind::Window {
+                                    // L'agente può averci scritto mentre ci si collegava.
+                                    let mut b = shared.book.lock().unwrap();
+                                    *b = b.take().map(|b| Book::open(&shared.server, b.me, false));
+                                }
+                                shared.update(|s| s.post = Some((pass, max_file, mail)));
+                                resend(shared, back, &boot);
+                            }
+                            m => tell(shared, m),
+                        }
+                    }
+                    Some(Ok(Message::Binary(b))) => if let Ok((v, opus)) = unpack_voice(&b) {
+                        shared.tap.push(v.share, Source::Person(v.by), v.seq.into(), opus);
+                        let listen = shared.joined.lock().unwrap().contains(&v.share)
+                            && !shared.muted.lock().unwrap().contains(&v.share);
+                        if listen {
+                            with_voice(shared, back, |s| s.play(v.share, v.by, v.seq, opus));
+                        }
+                        let new = {
+                            let mut s = shared.state.lock().unwrap();
+                            let old = s.talking.insert((v.share, v.by), Instant::now());
+                            old.is_none_or(|t| t.elapsed() > Duration::from_millis(400))
+                        };
+                        if new {
+                            (shared.notify)();
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return offline("connessione persa".into()),
+                    Some(Ok(_)) => {}
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until((heard + SILENCE).into()) => return offline("il server non risponde".into()),
+            c = rx.recv() => c,
+            c = own.recv() => c,
+        };
+        if shared.stop.load(Relaxed) {
+            let _ = timeout(Duration::from_millis(300), ws.close(None)).await;
+            return Phase::Connecting;
+        }
+        let m = match cmd {
+            Some(Cmd::Ask(a)) => Message::text(json(&a)),
+            Some(Cmd::Voice(v)) => Message::binary(v),
+            Some(Cmd::Upload(to, id, path)) => {
+                tokio::spawn(send_file(shared.clone(), back.clone(), to, id, path));
+                continue;
+            }
+            None => return Phase::Connecting,
+        };
+        if !matches!(timeout(Duration::from_secs(5), ws.send(m)).await, Ok(Ok(()))) {
+            return offline("connessione persa".into());
+        }
+    }
+}
+
+/// Il messaggio si conferma solo dopo averlo salvato, file compreso.
+fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Said) {
+    let mut book = shared.book.lock().unwrap();
+    let Some(b) = book.as_mut() else { return };
+    let (mine, with) = (said.from.tag == b.me.tag, said.with(&b.me.tag).to_string());
+    let new = b.add(said.clone());
+    if mine {
+        b.elsewhere(&with, &said.id, said.at);
+    }
+    let place = match &said.body {
+        Body::File { name, file, .. } => Some((b.place_for(&said.id, name), file.clone())),
+        _ => None,
+    };
+    drop(book);
+    let text = match &said.body {
+        Body::Text { text } => Some(text.clone()),
+        Body::File { name, .. } => Some(format!("Ti ha mandato {name}")),
+        _ => None,
+    };
+    if let Some(text) = text.filter(|_| new && !mine) {
+        let title = if with == EVERYONE { format!("{} al team", said.from.name) } else { said.from.name.clone() };
+        shared.update(|s| s.notes.push((title, text)));
+        if with != EVERYONE {
+            let body = Body::Seen { ids: vec![said.id.clone()], read: false };
+            let _ = back.send(Cmd::Ask(Ask::Say { id: chat::new_id(), to: with.clone(), body }));
+        }
+    } else {
+        (shared.notify)();
+    }
+    let got = Cmd::Ask(Ask::Got { n });
+    let Some((path, file)) = place else { return drop(back.send(got)) };
+    let (shared, back) = (shared.clone(), back.clone());
+    tokio::spawn(async move {
+        for wait in [0, 5, 30, 120] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let Some((pass, ..)) = shared.state.lock().unwrap().post.clone() else { return };
+            match chat::download(&shared.server, &pass, &file, &path).await {
+                Ok(found) => {
+                    if found.is_some() {
+                        if let Some(b) = shared.book.lock().unwrap().as_mut() {
+                            b.saved(&with, &said.id, path);
+                        }
+                    }
+                    let _ = back.send(got);
+                    return (shared.notify)();
+                }
+                Err(e) => log::warn!("file non scaricato: {e}"),
+            }
+        }
+        // Non confermato: al prossimo collegamento ritorna.
+    });
+}
+
+async fn send_file(shared: Arc<Shared>, back: UnboundedSender<Cmd>, to: String, id: String, path: PathBuf) {
+    let Some((pass, ..)) = shared.state.lock().unwrap().post.clone() else { return };
+    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let name = chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy());
+    match chat::upload(&shared.server, &pass, path).await {
+        Ok(file) => drop(back.send(Cmd::Ask(Ask::Say { id, to, body: Body::File { name, size, file } }))),
+        Err(e) => {
+            if let Some(b) = shared.book.lock().unwrap().as_mut() {
+                b.failed(&id, e);
+            }
+            (shared.notify)();
+        }
+    }
+}
+
+fn resend(shared: &Shared, back: &UnboundedSender<Cmd>, boot: &str) {
+    // L'agente non tiene le conversazioni: ci pensa la finestra.
+    if shared.kind == Kind::Agent {
+        return;
+    }
+    let book = shared.book.lock().unwrap();
+    let Some(b) = book.as_ref() else { return };
+    for (to, m) in b.pending(b.restarted(boot)) {
+        let _ = back.send(match m.content {
+            Content::Text(text) => Cmd::Ask(Ask::Say { id: m.id, to, body: Body::Text { text } }),
+            Content::File { path: Some(p), .. } => Cmd::Upload(to, m.id, p),
+            Content::File { .. } => continue,
+        });
+    }
+}
+
+fn tell(shared: &Shared, m: Tell) {
+    let (share, event) = match m {
+        Tell::Drawn { share, shape, .. } => (share, Remote::Shape(shape)),
+        Tell::Did { share, by, input } if shared.allowed.lock().unwrap().contains(&(share, by)) => {
+            (share, Remote::Input(by, input))
+        }
+        m => return news(shared, m),
+    };
+    if let Some((_, f)) = shared.handler.lock().unwrap().as_mut().filter(|h| h.0 == share) {
+        f(event);
+    }
+}
+
+fn news(shared: &Shared, m: Tell) {
+    shared.update(|s| match m {
+        Tell::Welcome { me, team } => {
+            let mut book = shared.book.lock().unwrap();
+            if book.as_ref().is_none_or(|b| b.me.tag != me.tag) {
+                let who = Contact { tag: me.tag.clone(), name: me.name.clone() };
+                *book = Some(Book::open(&shared.server, who, shared.kind == Kind::Agent));
+            }
+            (s.phase, s.me, s.team) = (Phase::Online, Some(me), team);
+        }
+        Tell::Contacts { contacts } => s.contacts = contacts,
+        Tell::Meetings { meetings } => s.meetings = meetings,
+        Tell::Planned { message, ok } => s.planned = Some((message, ok)),
+        Tell::Sent { id, at } => {
+            if let Some(b) = shared.book.lock().unwrap().as_mut() {
+                b.sent(&id, at);
+            }
+        }
+        Tell::Unsent { id, message } => {
+            if let Some(b) = shared.book.lock().unwrap().as_mut() {
+                b.failed(&id, message);
+            }
+        }
+        Tell::Called { share } => {
+            shared.joined.lock().unwrap().insert(share);
+            shared.muted.lock().unwrap().remove(&share);
+            s.call = Some(share);
+        }
+        Tell::Calls { calls } => {
+            let me = s.me.as_ref().map(|m| m.id);
+            let mut rung = shared.rung.lock().unwrap();
+            for c in &calls {
+                let inside = c.people.iter().any(|p| Some(p.person) == me);
+                if rung.insert(c.id) && !inside && Some(c.by.id) != me && (c.ring || c.meeting.is_some()) {
+                    let text = if c.ring { "Ti sta chiamando".into() } else { format!("È iniziata: {}", c.title) };
+                    s.notes.push((c.by.name.clone(), text));
+                }
+            }
+            rung.retain(|r| calls.iter().any(|c| c.id == *r));
+            s.calls = calls;
+        }
+        Tell::People { people } => s.people = people,
+        Tell::Shares { shares } => {
+            // Quello che riguarda schermi finiti non serve più.
+            let calls: Vec<u32> = s.calls.iter().map(|c| c.id).collect();
+            let live = |id: u32| calls.contains(&id) || shares.iter().any(|x| x.id == id);
+            s.call = s.call.filter(|c| calls.contains(c));
+            s.requests.retain(|r| live(r.share));
+            s.pointers.retain(|k, _| live(k.0));
+            s.talking.retain(|k, _| live(k.0));
+            s.links.retain(|k, _| live(*k));
+            shared.joined.lock().unwrap().retain(|j| live(*j));
+            // Chi aveva il controllo e se n'è andato deve richiederlo.
+            let had = |list: &[Share], a: (u32, u32)| list.iter().any(|x| x.id == a.0 && x.control.contains(&a.1));
+            shared.allowed.lock().unwrap().retain(|a| !had(&s.shares, *a) || had(&shares, *a));
+            if s.mic.is_some_and(|m| !live(m)) {
+                s.mic = None;
+                if let Some(v) = &*shared.voice.lock().unwrap() {
+                    v.mic(false);
+                }
+            }
+            (s.shares, s.listed) = (shares, true);
+        }
+        Tell::Granted { share, room, pin, key } => s.granted = Some(Granted { share, room, pin, key }),
+        Tell::Link { share, pin: Some(pin) } => {
+            s.links.insert(share, pin);
+        }
+        Tell::Link { share, pin: None } => {
+            s.links.remove(&share);
+        }
+        Tell::Refused { message } => s.refused = Some(message),
+        Tell::Window { open } => s.window = open,
+        Tell::VoiceAsked { share, by } => request(s, Request { share, by, wants: Wants::Voice }),
+        Tell::ControlAsked { share, by } => request(s, Request { share, by, wants: Wants::Control }),
+        Tell::Pointed { share, by, at } => {
+            s.pointers.insert((share, by), (at, Instant::now()));
+        }
+        Tell::Drawn { .. } | Tell::Did { .. } | Tell::Error { .. } | Tell::Said { .. } | Tell::Ready { .. } => {}
+    });
+}
+
+fn people(allowed: &[(u32, u32)], share: u32) -> Vec<u32> {
+    allowed.iter().filter(|a| a.0 == share).map(|a| a.1).collect()
+}
+
+fn request(s: &mut State, r: Request) {
+    if !s.requests.contains(&r) && s.requests.len() < 20 {
+        s.requests.push(r);
+    }
+}

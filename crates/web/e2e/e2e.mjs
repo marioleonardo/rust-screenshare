@@ -1,0 +1,413 @@
+// Prova la pagina in un browser vero: node crates/web/e2e/e2e.mjs [cartella dei binari] [cartella screenshot]
+// Serve playwright e i binari `relay` e `demo` (feature native).
+import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
+const { chromium } = createRequire(import.meta.url)("playwright");
+
+const bin = process.argv[2] ?? "target/release";
+const shots = process.argv[3];
+const port = 7900 + Math.floor(Math.random() * 90);
+const base = `http://localhost:${port}`;
+const children = [];
+const run = (name, args = [], env = {}) => {
+  const c = spawn(`${bin}/${name}`, args, { env: { ...process.env, ...env }, stdio: "ignore" });
+  children.push(c);
+  return c;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let failed = 0;
+const test = async (name, f) => {
+  try {
+    const skipped = await f();
+    console.log(skipped ? `saltato  ${name}: ${skipped}` : `ok       ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FALLITO  ${name}\n${e.stack}`);
+  }
+};
+
+// Impronta e numero di colori: dice se l'immagine c'è e se cambia.
+const look = (page) =>
+  page.evaluate(() => {
+    const c = document.getElementById("screen");
+    const d = new Uint32Array(c.getContext("2d").getImageData(0, 0, c.width, c.height).data.buffer);
+    let h = 0;
+    const colors = new Set();
+    for (let i = 0; i < d.length; i += 7) {
+      h = (h * 31 + d[i]) | 0;
+      if (colors.size < 50) colors.add(d[i]);
+    }
+    return { h, colors: colors.size, w: c.width, height: c.height };
+  });
+const waitPicture = async (page) => {
+  for (let i = 0; i < 60; i++) {
+    const l = await look(page);
+    if (l.colors > 5) return l;
+    await sleep(100);
+  }
+  throw new Error("nessuna immagine: " + (await page.textContent("#message")));
+};
+
+run("relay", [], { LISTEN: `127.0.0.1:${port}` });
+await sleep(400);
+const browser = await chromium.launch();
+const errors = [];
+const open = async (url, opts = {}) => {
+  const ctx = await browser.newContext(opts);
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await page.goto(url);
+  return page;
+};
+
+for (const codec of ["tiles", "mjpeg", "h264"]) {
+  await test(`guarda: ${codec}`, async () => {
+    const demo = run("demo", [`localhost:${port}`, codec, "12", codec, "scroll"]);
+    await sleep(500);
+    const page = await open(`${base}/#stanza=${codec}&pin=12`);
+    if (codec === "h264") {
+      const ok = await page.evaluate(
+        async () => window.VideoDecoder && (await VideoDecoder.isConfigSupported({ codec: "avc1.42C01F" })).supported,
+      );
+      if (!ok) return demo.kill() && "questo Chromium non ha H.264";
+    }
+    const a = await waitPicture(page);
+    assert.deepEqual([a.w, a.height], [1280, 720]);
+    await sleep(400);
+    assert.notEqual((await look(page)).h, a.h, "l'immagine non si muove");
+    await sleep(1200);
+    assert.match(await page.textContent("#stats"), /1280×720 · \d+ fps/);
+    if (shots) await page.screenshot({ path: `${shots}/guarda-${codec}.png` });
+    demo.kill("SIGKILL");
+    await page.waitForFunction(() => document.getElementById("message").textContent === "In pausa");
+    await page.close();
+  });
+}
+
+await test("PIN errato spiegato", async () => {
+  const demo = run("demo", [`localhost:${port}`, "chiusa", "12", "tiles", "typing"]);
+  await sleep(500);
+  const page = await open(base);
+  await page.fill("#room", "chiusa");
+  await page.fill("#pin", "99");
+  await page.click("#join button");
+  await page.waitForSelector("#notice:not([hidden])");
+  assert.match(await page.textContent("#notice"), /PIN errato/);
+  if (shots) await page.screenshot({ path: `${shots}/pin.png` });
+  await page.fill("#pin", "12");
+  await page.click("#join button");
+  await waitPicture(page);
+  demo.kill();
+});
+
+// Senza schermo la cattura vera non parte: la sostituisce un canvas animato, il resto è reale.
+const fakeScreen = () => {
+  navigator.mediaDevices.getDisplayMedia = async () => {
+    const c = Object.assign(document.createElement("canvas"), { width: 1000, height: 600 });
+    const g = c.getContext("2d");
+    let n = 0;
+    setInterval(() => {
+      const fill = g.createLinearGradient(0, 0, 1000, 600);
+      fill.addColorStop(0, "#024");
+      fill.addColorStop(1, "#fa0");
+      g.fillStyle = fill;
+      g.fillRect(0, 0, 1000, 600);
+      g.fillStyle = "#fff";
+      g.font = "60px monospace";
+      g.fillText("frame " + n++, 80, 300);
+    }, 40);
+    return c.captureStream(25);
+  };
+};
+for (const codec of ["Riquadri", "H.264", "MJPEG"]) {
+  await test(`trasmetti dal browser: ${codec}`, async () => {
+    const ctx = await browser.newContext();
+    await ctx.addInitScript(fakeScreen);
+    const caster = await ctx.newPage();
+    caster.on("pageerror", (e) => errors.push(e.message));
+    await caster.goto(base);
+    const room = "da-" + codec.replace(".", "");
+    await caster.fill("#croom", room);
+    await caster.fill("#cpin", "777");
+    await caster.click("#share summary");
+    await caster.selectOption("#codec", { label: codec });
+    await caster.click("#start");
+    await caster.waitForFunction(
+      () => /In onda/.test(document.getElementById("stats").textContent) || !document.getElementById("notice").hidden,
+    );
+    const why = await caster.textContent("#notice");
+    if (codec === "H.264" && /creare H.264/.test(why)) return "questo Chromium non crea H.264";
+    assert.equal(why, "");
+    const viewer = await open(`${base}/#stanza=${room}&pin=777`);
+    const a = await waitPicture(viewer);
+    assert.deepEqual([a.w, a.height], [1000, 600]);
+    await sleep(1300);
+    assert.notEqual((await look(viewer)).h, a.h);
+    await caster.waitForFunction(() => /1 spettatore/.test(document.getElementById("stats").textContent));
+    if (shots) await viewer.screenshot({ path: `${shots}/${room}.png` });
+
+    const says = (page, t) => page.waitForFunction((t) => document.getElementById("message").textContent.startsWith(t), t);
+    await caster.click("#pause");
+    await says(viewer, "In pausa");
+    const late = await open(`${base}/#stanza=${room}&pin=777`);
+    await waitPicture(late);
+    await late.close();
+    await caster.click("#blank");
+    await says(viewer, "Schermo oscurato");
+    await sleep(500);
+    assert.equal((await look(viewer)).colors, 1, "dopo Oscura deve restare tutto nero");
+    if (shots) await caster.screenshot({ path: `${shots}/oscura.png` });
+    await caster.click("#blank");
+    await says(viewer, "");
+    await waitPicture(viewer);
+    await caster.click("#leave");
+    await viewer.waitForSelector("#notice:not([hidden])");
+    assert.match(await viewer.textContent("#notice"), /finita/);
+  });
+}
+
+await test("audio del computer: stereo, solo se chi guarda lo vuole", async () => {
+  const demo = await open(base);
+  await demo.evaluate(async () => {
+    const ws = new WebSocket(location.origin.replace("http", "ws") + "/ws?role=publisher");
+    const says = [];
+    ws.onmessage = (m) => says.push(String(m.data));
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify({ t: "hello", version: 1, role: "publisher", room: "suono", pin: "12", key: "", owner: "" }));
+    ws.send(JSON.stringify({ t: "status", state: "live" }));
+    let seq = 0;
+    const enc = new AudioEncoder({
+      error: (e) => console.error(e),
+      output: (c) => {
+        const b = new Uint8Array(8 + c.byteLength);
+        b[0] = 2;
+        new DataView(b.buffer).setUint32(4, seq++, true);
+        c.copyTo(b.subarray(8));
+        ws.send(b);
+      },
+    });
+    enc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 });
+    // Suona solo a sinistra: a destra non deve arrivare nulla.
+    let n = 0;
+    setInterval(() => {
+      const f = new Float32Array(1920);
+      for (let i = 0; i < 960; i++) f[i] = 0.4 * Math.sin((2 * Math.PI * 440 * (n + i)) / 48000);
+      const d = new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: 960, numberOfChannels: 2, timestamp: (n / 48) * 1000, data: f });
+      n += 960;
+      enc.encode(d);
+      d.close();
+    }, 20);
+  });
+  const page = await (await browser.newContext()).newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.addInitScript(() => {
+    window.heard = [];
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...a) {
+      const peak = (c) => Math.max(...this.buffer.getChannelData(c).map(Math.abs));
+      window.heard.push([this.buffer.numberOfChannels, peak(0), this.buffer.numberOfChannels > 1 ? peak(1) : 0]);
+      return start.apply(this, a);
+    };
+  });
+  await page.goto(`${base}/#stanza=suono&pin=12`);
+  await page.waitForSelector("#sound:not([hidden])");
+  await sleep(300);
+  assert.equal(await page.evaluate(() => heard.length), 0, "suona senza permesso");
+  await page.click("#sound");
+  await page.waitForFunction(() => heard.length > 40);
+  const [channels, left, right] = await page.evaluate(() => heard.at(-1));
+  assert.equal(channels, 2);
+  assert.ok(left > 0.3 && right < 0.05, `${left} ${right}`);
+  await page.click("#sound");
+  await sleep(200);
+  const n = await page.evaluate(() => heard.length);
+  await sleep(400);
+  assert.equal(await page.evaluate(() => heard.length), n, "spento deve tacere");
+  await demo.close();
+});
+
+await test("telefono: niente scorrimento laterale, regolazioni coerenti", async () => {
+  const page = await open(base, { viewport: { width: 360, height: 740 }, deviceScaleFactor: 2 });
+  await page.click("#share summary");
+  await page.selectOption("#preset", { label: "Video fluido" });
+  assert.equal(await page.inputValue("#bitrate"), "6000");
+  assert.ok(await page.isVisible("#lbitrate"));
+  assert.ok(!(await page.isVisible("#lquality")));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  if (shots) await page.screenshot({ path: `${shots}/telefono.png`, fullPage: true });
+});
+
+// Il team, con uno Zitadel finto (`cargo build -p fakeoidc`).
+const tport = port + 100;
+const oport = port + 200;
+const tbase = `http://localhost:${tport}`;
+run("fakeoidc", [String(oport)]);
+await sleep(300);
+const oidc = { OIDC_ISSUER: `http://127.0.0.1:${oport}`, OIDC_CLIENT_ID: "app", OIDC_WEB_CLIENT_ID: "web" };
+run("relay", [], { LISTEN: `127.0.0.1:${tport}`, ...oidc });
+await sleep(500);
+const member = async (who) => {
+  const ctx = await loud.newContext({ permissions: ["microphone"], viewport: { width: 1100, height: 700 } });
+  await ctx.addInitScript(fakeScreen);
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  // Conta i pacchetti voce, per vedere davvero chi parla e quando.
+  page.voice = { out: 0, in: 0 };
+  page.on("websocket", (ws) => {
+    if (!ws.url().endsWith("/team")) return;
+    ws.on("framesent", (f) => typeof f.payload !== "string" && page.voice.out++);
+    ws.on("framereceived", (f) => typeof f.payload !== "string" && page.voice.in++);
+  });
+  await page.goto(tbase);
+  await page.click("#signin");
+  await page.click(`#${who}`);
+  await page.waitForSelector("#inside:not([hidden])");
+  return page;
+};
+const loud = await chromium.launch({
+  args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"],
+});
+await test("team: accesso, apertura automatica, voce, puntatore", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  const dario = await member("dario");
+  assert.match(await bruno.textContent("#tstate"), /Bruno Prova/);
+  await bruno.waitForFunction(() => /Anna/.test(document.getElementById("people").textContent));
+  if (shots) await bruno.screenshot({ path: `${shots}/team.png` });
+
+  await anna.click("#tshare");
+  // Nessuno tocca niente: a Bruno lo schermo si apre da solo.
+  await waitPicture(bruno);
+  assert.ok(!(await bruno.isVisible("#copy")), "lo schermo del team non ha un link");
+  assert.equal(await bruno.evaluate(() => location.hash), "");
+  assert.equal(await dario.locator("#live li").count(), 0, "un'altra organizzazione non vede nulla");
+
+  await sleep(800);
+  assert.deepEqual([anna.voice.out, bruno.voice.out], [0, 0], "nessun microfono si apre da solo");
+  await anna.click("#mic");
+  await anna.waitForFunction(() => document.getElementById("mic").textContent === "Microfono aperto");
+  for (let i = 0; i < 40 && !bruno.voice.in; i++) await sleep(100);
+  assert.ok(bruno.voice.in > 0, "la voce non arriva");
+  assert.equal(bruno.voice.out, 0);
+  await bruno.click("#mic");
+  for (let i = 0; i < 40 && !anna.voice.in; i++) await sleep(100);
+  assert.ok(anna.voice.in > 0);
+  await bruno.click("#mic");
+  await sleep(300);
+  const quiet = bruno.voice.out;
+  await sleep(800);
+  assert.equal(bruno.voice.out, quiet, "a microfono chiuso non parte nulla");
+
+  const at = await bruno.locator("#screen").boundingBox();
+  await bruno.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("pointers").textContent));
+  if (shots) await anna.screenshot({ path: `${shots}/team-onda.png` });
+  if (shots) await bruno.screenshot({ path: `${shots}/team-guarda.png` });
+
+  // Il link aperto a tutti: senza account si vede, spento non più.
+  await anna.click("#open");
+  await anna.waitForSelector("#copy:not([hidden])");
+  const guest = await open(await anna.evaluate(() => location.href));
+  await waitPicture(guest);
+  assert.ok(!(await guest.isVisible("#mic")) && !(await guest.isVisible("#control")));
+  if (shots) await anna.screenshot({ path: `${shots}/link-aperto.png` });
+  await anna.click("#open");
+  await guest.waitForSelector("#notice:not([hidden])", { timeout: 10000 });
+  assert.match(await guest.textContent("#notice"), /non hai accesso/);
+  await guest.close();
+  await waitPicture(bruno);
+
+  await anna.click("#leave");
+  await bruno.waitForSelector("#home:not([hidden])");
+  // Ricaricando si resta collegati; uscendo no.
+  await bruno.reload();
+  await bruno.waitForSelector("#inside:not([hidden])");
+  await bruno.click("#signout");
+  await bruno.reload();
+  await sleep(500);
+  assert.ok(await bruno.isVisible("#signin"));
+});
+await test("chat, file, chiamata e ospite di una riunione", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cwith").textContent));
+  await anna.selectOption("#cwith", { label: "Bruno Prova" });
+  await anna.fill("#msg", "Ciao <b>Bruno</b>");
+  await anna.press("#msg", "Enter");
+  await bruno.waitForFunction(() => /\(1\)/.test(document.getElementById("ctitle").textContent));
+  await bruno.selectOption("#cwith", { label: "Anna Prova (1)" });
+  await bruno.waitForFunction(() => /Ciao <b>Bruno/.test(document.getElementById("log").textContent));
+  await anna.waitForFunction(() => /letto/.test(document.getElementById("log").textContent));
+  await anna.setInputFiles("#file", { name: "nota.txt", mimeType: "text/plain", buffer: Buffer.from("contenuto") });
+  const [file] = await Promise.all([bruno.waitForEvent("download"), bruno.click("text=Scarica nota.txt")]);
+  const { readFileSync } = await import("node:fs");
+  assert.equal(readFileSync(await file.path(), "utf8"), "contenuto");
+  if (shots) await bruno.screenshot({ path: `${shots}/chat.png`, fullPage: true });
+
+  // La chiamata squilla, e la voce passa solo quando uno la apre.
+  await anna.click("#ring");
+  await anna.waitForSelector("#callbar:not([hidden])");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cpeople").textContent));
+  assert.deepEqual([anna.voice.out, bruno.voice.out], [0, 0]);
+  await bruno.click("#cmic");
+  for (let i = 0; i < 40 && !anna.voice.in; i++) await sleep(100);
+  assert.ok(anna.voice.in > 0, "la voce non arriva");
+  if (shots) await anna.screenshot({ path: `${shots}/chiamata.png` });
+  await bruno.click("#hangup");
+  await anna.click("#hangup");
+
+  // Una riunione creata dall'app: qui basta il protocollo.
+  const link = await anna.evaluate(async () => {
+    const real = WebSocket.prototype.send;
+    const ws = await new Promise((ok) => {
+      WebSocket.prototype.send = function (d) {
+        ok(this);
+        return real.call(this, d);
+      };
+      document.getElementById("msg").value = "x";
+      document.getElementById("say").requestSubmit();
+    });
+    WebSocket.prototype.send = real;
+    const found = new Promise((ok) =>
+      ws.addEventListener("message", (e) => {
+        const m = typeof e.data === "string" && JSON.parse(e.data);
+        const all = m && Object.values(m).find((v) => Array.isArray(v) && v[0]?.minutes);
+        if (all) ok(`#riunione=${all[0].id}&pin=${all[0].link}`);
+      }),
+    );
+    const meeting = { title: "Punto", start: Math.floor(Date.now() / 1000), minutes: 30, link: "" };
+    ws.send(JSON.stringify({ t: "plan", meeting }));
+    return found;
+  });
+  const guest = await open(`${tbase}/${link}`);
+  await guest.fill("#gname", "Carla");
+  await guest.click("text=Entra nella riunione");
+  await guest.waitForFunction(() => /non è ancora iniziata/.test(document.getElementById("gstate").textContent));
+  if (shots) await guest.screenshot({ path: `${shots}/ospite-attesa.png` });
+  await anna.click("text=Punto");
+  await guest.waitForSelector("#callbar:not([hidden])", { timeout: 15000 });
+  await anna.waitForFunction(() => /Carla \(ospite\)/.test(document.getElementById("cpeople").textContent));
+  assert.ok(!(await guest.isVisible("#staff")), "un ospite non vede la chat del team");
+  if (shots) await guest.screenshot({ path: `${shots}/ospite.png` });
+  await anna.click("#tshare");
+  await waitPicture(guest);
+  await guest.close();
+  await anna.click("#leave");
+  await anna.click("#hangup");
+  await anna.click("#signout");
+  assert.equal(await anna.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("chat")).length), 0);
+});
+await loud.close();
+
+if (shots) {
+  const page = await open(base, { viewport: { width: 1100, height: 700 } });
+  await page.screenshot({ path: `${shots}/home.png` });
+}
+await test("nessun errore nella console", async () => assert.deepEqual(errors, []));
+await browser.close();
+children.forEach((c) => c.kill("SIGKILL"));
+process.exit(failed ? 1 : 0);

@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo
+!crates
+!scripts
+!src
+crates/web/dist

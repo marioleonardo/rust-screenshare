@@ -1,0 +1,29 @@
+[package]
+name = "web"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+video = { path = "../video", default-features = false }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3.107"
+
+[dependencies.web-sys]
+version = "0.3.107"
+features = [
+    "AddEventListenerOptions", "AudioBuffer", "AudioContextOptions", "CodecState", "EncodedAudioChunk", "EncodedAudioChunkInit", "EncodedAudioChunkType", "EventTarget", "AudioBufferSourceNode", "AudioContext", "AudioData", "AudioDataCopyToOptions", "AudioDataInit",
+    "AudioDecoder", "AudioDecoderConfig", "AudioDecoderInit", "AudioDestinationNode", "AudioEncoder",
+    "AudioEncoderConfig", "AudioEncoderInit", "AudioNode", "AudioSampleFormat", "BaseAudioContext", "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "Crypto", "Clipboard", "CloseEvent",
+    "DisplayMediaStreamConstraints", "Document", "DomTokenList", "Element", "File", "FileList", "EncodedVideoChunk", "EncodedVideoChunkInit",
+    "EncodedVideoChunkType", "Event", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement",
+    "HtmlInputElement", "HtmlSelectElement", "HtmlVideoElement", "ImageData", "LatencyMode", "Location",
+    "MediaDevices", "MediaStream", "MediaStreamConstraints", "MediaStreamTrack", "MouseEvent", "PointerEvent", "MessageEvent", "Navigator", "Performance", "Request", "RequestInit", "Response", "Storage", "SubtleCrypto", "UrlSearchParams", "History", "DomRect", "MediaStreamAudioSourceNode", "AudioWorklet", "AudioWorkletNode", "MessagePort", "KeyboardEvent", "WheelEvent", "Node", "TextMetrics",
+    "Url", "VideoDecoder", "VideoDecoderConfig", "VideoDecoderInit", "VideoEncoder", "VideoEncoderConfig",
+    "VideoEncoderEncodeOptions", "VideoEncoderInit", "VideoFrame", "VideoFrameInit", "WebSocket", "Window", "Worker",
+]
