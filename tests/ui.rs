@@ -41,7 +41,8 @@ fn until(h: &mut Harness<'_, App>, what: &str, f: impl Fn(&Harness<'_, App>) -> 
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("mai visto: {what}");
+    let all = h.query_all_by_label_contains("").filter_map(|n| n.accesskit_node().label().or(n.value()));
+    panic!("mai visto: {what}. C'era: {}", all.collect::<Vec<_>>().join(" | "));
 }
 
 fn sees(h: &mut Harness<'_, App>, text: &str) {

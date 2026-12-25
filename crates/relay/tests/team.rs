@@ -261,6 +261,7 @@ async fn controllo_solo_se_concesso() {
     // In più di uno insieme: ognuno vede il puntatore dell'altro, e può rinunciare solo per sé.
     let (mut elena, e) = window(&addr, &fake, "elena").await;
     ask(&mut elena, Ask::Join { share: id }).await;
+    shares(&mut anna, |s| s[0].guests.len() == 3).await;
     ask(&mut anna, Ask::LetControl { share: id, people: vec![b, e] }).await;
     shares(&mut elena, |s| s[0].control == [b, e]).await;
     let go = Input::Move { at: [0.2, 0.3] };
