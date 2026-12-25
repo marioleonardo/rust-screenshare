@@ -3,6 +3,7 @@
 
 use crate::camera::{self, Camera};
 use crate::direct::{self, Attempt, Side};
+use crate::recording::{Packet, Screen, Source as Voice, Tap};
 use crate::sound;
 use crate::source::{Source, Target};
 use crate::{Meter, Notify, Rates};
@@ -92,6 +93,7 @@ struct Shared {
     live: AtomicBool,
     queued: AtomicUsize,
     sounds: AtomicUsize,
+    tap: Tap,
     notify: Notify,
 }
 
@@ -183,6 +185,7 @@ impl Caster {
             live: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             sounds: AtomicUsize::new(0),
+            tap: Tap::default(),
             notify,
         });
         let (out, rx) = unbounded_channel();
@@ -240,6 +243,23 @@ impl Caster {
 
     pub fn set_crop(&self, crop: [f32; 4]) {
         self.shared.controls.lock().unwrap().crop = crop;
+    }
+
+    /// Per chi registra. A schermo oscurato è nero anche qui.
+    pub fn screen(&self) -> Screen {
+        let shared = Arc::downgrade(&self.shared);
+        Box::new(move || {
+            let shared = shared.upgrade()?;
+            if shared.controls.lock().unwrap().state == State::Blank {
+                return Some((Arc::default(), u64::MAX));
+            }
+            let s = shared.status.lock().unwrap();
+            Some((s.preview.clone(), s.version))
+        })
+    }
+
+    pub fn tap(&self, to: std::sync::mpsc::Sender<Packet>) {
+        self.shared.tap.open(0, to);
     }
 
     pub fn sound(&self) -> bool {
@@ -302,6 +322,7 @@ impl Extras {
                 let (s, o, seq) = (shared.clone(), out.clone(), self.seq.clone());
                 let send = move |p: Vec<u8>| {
                     let n = seq.fetch_add(1, Relaxed);
+                    s.tap.push(0, Voice::Computer, n, &p);
                     if s.live.load(Relaxed) && s.sounds.load(Relaxed) < MAX_SOUNDS {
                         s.sounds.fetch_add(1, Relaxed);
                         let _ = o.send(Out::Sound(pack_sound(n, &p)));

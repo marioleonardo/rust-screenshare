@@ -70,6 +70,8 @@ pub struct Caller {
     pub person: u32,
     pub name: String,
     pub mic: bool,
+    #[serde(default)]
+    pub recording: bool,
 }
 
 /// Una chiamata in corso. Ci si entra e si parla come in una trasmissione, con lo stesso numero.

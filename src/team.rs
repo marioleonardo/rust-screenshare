@@ -2,6 +2,7 @@
 
 use crate::chat::{self, Book, Content};
 use crate::login::{self, Failure, Tokens};
+use crate::recording::{Names, Packet, Source, Tap};
 use crate::voice::{self, Voice};
 use crate::Notify;
 use futures_util::{SinkExt, StreamExt};
@@ -136,6 +137,8 @@ struct Shared {
     rung: Mutex<HashSet<u32>>,
     server: String,
     kind: Kind,
+    tap: Tap,
+    recording: Mutex<Option<u32>>,
     stop: AtomicBool,
     notify: Notify,
 }
@@ -167,6 +170,8 @@ impl Lobby {
             rung: Mutex::default(),
             server: server.clone(),
             kind,
+            tap: Tap::default(),
+            recording: Mutex::default(),
             stop: AtomicBool::new(false),
             notify,
         });
@@ -203,6 +208,7 @@ impl Lobby {
 
     pub fn leave(&self, share: u32) {
         self.shared.joined.lock().unwrap().remove(&share);
+        self.shared.tap.close(share);
         if self.state().mic == Some(share) {
             self.mic(None);
         }
@@ -300,6 +306,29 @@ impl Lobby {
         }
     }
 
+    /// Le voci di una trasmissione, anche quelle che non si stanno ascoltando, più la mia.
+    pub fn tap(&self, share: u32, to: std::sync::mpsc::Sender<Packet>) {
+        self.shared.tap.open(share, to);
+    }
+
+    /// Dice a tutti che si sta registrando, o che si è smesso.
+    pub fn recording(&self, share: Option<u32>) {
+        let old = std::mem::replace(&mut *self.shared.recording.lock().unwrap(), share);
+        if let Some(share) = old.filter(|o| Some(*o) != share) {
+            self.shared.tap.close(share);
+            self.ask(Ask::Recording { share, on: false });
+        }
+        if let Some(share) = share {
+            self.ask(Ask::Recording { share, on: true });
+        }
+    }
+
+    /// Per dare un nome a chi parla, da un altro thread.
+    pub fn names(&self) -> Names {
+        let shared = Arc::downgrade(&self.shared);
+        Box::new(move |p| shared.upgrade().map_or("Qualcuno".into(), |s| s.state.lock().unwrap().name(p).to_string()))
+    }
+
     pub fn listening(&self, share: u32) -> bool {
         !self.shared.muted.lock().unwrap().contains(&share)
     }
@@ -383,7 +412,8 @@ fn with_voice(shared: &Arc<Shared>, tx: &UnboundedSender<Cmd>, f: impl FnOnce(&V
         let mut seq = 0u16;
         Voice::start(move |opus| {
             let share = weak.upgrade().and_then(|s| s.state.lock().unwrap().mic);
-            if let Some(share) = share {
+            if let (Some(share), Some(s)) = (share, weak.upgrade()) {
+                s.tap.push(share, Source::Me, seq.into(), &opus);
                 let _ = tx.send(Cmd::Voice(pack_voice(video::team::Voice { seq, share, by: 0 }, &opus)));
                 seq = seq.wrapping_add(1);
             }
@@ -472,6 +502,8 @@ async fn connected(
     let (all, mic) = (shared.joined.lock().unwrap().clone(), shared.state.lock().unwrap().mic);
     joined.extend(all.iter().map(|s| Message::text(json(&Ask::Join { share: *s }))));
     joined.extend(mic.map(|share| Message::text(json(&Ask::Mic { share, on: true }))));
+    let recording = *shared.recording.lock().unwrap();
+    joined.extend(recording.map(|share| Message::text(json(&Ask::Recording { share, on: true }))));
     // Quello che ho deciso a linea caduta vale più di quello che ricorda il server.
     let mine = shared.handler.lock().unwrap().as_ref().map(|h| h.0);
     let person = shared.allowed.lock().unwrap().map(|a| a.1);
@@ -508,6 +540,7 @@ async fn connected(
                         }
                     }
                     Some(Ok(Message::Binary(b))) => if let Ok((v, opus)) = unpack_voice(&b) {
+                        shared.tap.push(v.share, Source::Person(v.by), v.seq.into(), opus);
                         let listen = shared.joined.lock().unwrap().contains(&v.share)
                             && !shared.muted.lock().unwrap().contains(&v.share);
                         if listen {

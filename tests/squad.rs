@@ -202,6 +202,30 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     }));
     rt.block_on(say(&mut bruno, Ask::Join { share: call }));
     sees(&mut h, "Bruno Prova (muto)");
+    click(&mut h, "Registra");
+    click(&mut h, "Trascrizione");
+    sees(&mut h, "Tutti vedranno che stai registrando.");
+    sees(&mut h, "Scarica 190 MB");
+    shot(&mut h, "registra");
+    click(&mut h, "Trascrizione");
+    click(&mut h, "Avvia");
+    sees(&mut h, "Ferma registrazione");
+    let who = |on: bool| {
+        move |t| match t {
+            Tell::Calls { calls } => calls.first()?.people.iter().any(|p| p.recording).eq(&on).then_some(()),
+            _ => None,
+        }
+    };
+    rt.block_on(hear(&mut bruno, who(true)));
+    rt.block_on(say(&mut bruno, Ask::Recording { share: call, on: true }));
+    sees(&mut h, "Bruno Prova sta registrando");
+    shot(&mut h, "registrazione");
+    rt.block_on(say(&mut bruno, Ask::Recording { share: call, on: false }));
+    let stop = h.get_all_by_label_contains("Ferma registrazione").next().unwrap();
+    stop.click();
+    sees(&mut h, "Salvato: chiamata-");
+    rt.block_on(hear(&mut bruno, who(false)));
+    click(&mut h, "Ok");
     click(&mut h, "Calendario");
     click(&mut h, "Nuova riunione");
     h.get_by_label("Titolo").focus();

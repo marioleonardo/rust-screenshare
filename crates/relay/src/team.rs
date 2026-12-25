@@ -43,14 +43,20 @@ const MAX_GUESTS: usize = 200;
 const MAX_MEETINGS: usize = 300;
 const MAX_EMAILS: usize = 50;
 
+#[derive(Clone, Copy, Default)]
+struct Here {
+    mic: bool,
+    recording: bool,
+}
+
 struct Session {
     org: String,
     me: Person,
     device: String,
     kind: Kind,
     tx: Sender<Message>,
-    /// Trasmissioni seguite, e se lì ha il microfono aperto.
-    joined: HashMap<u32, bool>,
+    /// Trasmissioni seguite, e cosa ci fa.
+    joined: HashMap<u32, Here>,
     /// Ultimo elenco mandato, per non ripeterlo uguale.
     sent: String,
     ticket: String,
@@ -246,7 +252,7 @@ impl Inner {
         };
         let s = self.sessions.get_mut(&id).unwrap();
         old.iter().for_each(|o| _ = s.joined.remove(o));
-        s.joined.entry(call).or_insert(false);
+        s.joined.entry(call).or_default();
         old.into_iter().for_each(|o| self.if_empty(o));
     }
 
@@ -362,11 +368,11 @@ impl Inner {
         let mut names: HashMap<u32, String> = HashMap::new();
         for s in self.sessions.values() {
             names.insert(s.me.id, s.me.name.clone());
-            for (share, mic) in &s.joined {
+            for (share, here) in &s.joined {
                 let list = guests.entry(*share).or_default();
                 match list.iter_mut().find(|g| g.person == s.me.id) {
-                    Some(g) => g.mic |= mic,
-                    None => list.push(Guest { person: s.me.id, mic: *mic }),
+                    Some(g) => (g.mic, g.recording) = (g.mic | here.mic, g.recording | here.recording),
+                    None => list.push(Guest { person: s.me.id, mic: here.mic, recording: here.recording }),
                 }
             }
         }
@@ -377,7 +383,7 @@ impl Inner {
             // Anche chi guarda senza dirlo deve comparire.
             for p in l.watching.keys() {
                 if !g.iter().any(|g| g.person == *p) {
-                    g.push(Guest { person: *p, mic: false });
+                    g.push(Guest { person: *p, mic: false, recording: false });
                 }
             }
             g.sort_by_key(|g| g.person);
@@ -431,6 +437,7 @@ impl Inner {
                             person: g.person,
                             name: name(g.person),
                             mic: g.mic,
+                            recording: g.recording,
                         });
                         Call {
                             id: l.share.id,
@@ -502,6 +509,7 @@ impl Inner {
             ask,
             Ask::Leave { .. }
                 | Ask::Mic { on: false, .. }
+                | Ask::Recording { .. }
                 | Ask::OpenLink { on: false, .. }
                 | Ask::LetControl { person: None, .. }
                 | Ask::Point { .. }
@@ -587,7 +595,7 @@ impl Inner {
                 if self.shares.get(&share).is_some_and(|l| l.call) {
                     self.enter_call(id, share);
                 } else {
-                    self.sessions.get_mut(&id).unwrap().joined.insert(share, false);
+                    self.sessions.get_mut(&id).unwrap().joined.insert(share, Here::default());
                 }
                 self.refresh();
             }
@@ -596,8 +604,12 @@ impl Inner {
                 self.if_empty(share);
                 self.refresh();
             }
-            Ask::Mic { share, on } if s.joined.get(&share).is_some_and(|m| *m != on) => {
-                self.sessions.get_mut(&id).unwrap().joined.insert(share, on);
+            Ask::Mic { share, on } if s.joined.get(&share).is_some_and(|h| h.mic != on) => {
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().mic = on;
+                self.refresh();
+            }
+            Ask::Recording { share, on } if s.joined.get(&share).is_some_and(|h| h.recording != on) => {
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().recording = on;
                 self.refresh();
             }
             Ask::AskVoice { share, person } if joined(&share) => {
@@ -654,7 +666,7 @@ impl Inner {
 
     fn voice(&self, id: u64, data: &[u8]) {
         let Ok((v, opus)) = unpack_voice(data) else { return };
-        let Some(s) = self.sessions.get(&id).filter(|s| s.joined.get(&v.share) == Some(&true)) else { return };
+        let Some(s) = self.sessions.get(&id).filter(|s| s.joined.get(&v.share).is_some_and(|h| h.mic)) else { return };
         let out = Bytes::from(pack_voice(Voice { by: s.me.id, ..v }, opus));
         for (to, o) in &self.sessions {
             if *to != id && o.joined.contains_key(&v.share) && o.tx.capacity() > QUEUE - VOICE_QUEUE {

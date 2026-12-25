@@ -28,6 +28,19 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 
 Dal browser ci sono chat, file fino a 20 MB, chiamate e riunioni già in calendario. Restano solo gli ultimi 300 messaggi, che si cancellano uscendo dal team.
 
+## Registrazione e trascrizione
+
+**Registra** salva sul tuo computer lo schermo con le voci di tutti, solo il video o solo l'audio. Gli altri vedono sempre chi sta registrando.
+
+La trascrizione la fa il tuo computer con whisper.cpp: riconosce la lingua, sa chi parla e scrive testo e sottotitoli accanto al video. Il modello si scarica una volta da Hugging Face; l'audio non esce da qui.
+
+| Modello | Peso | Parole sbagliate | Tempo rispetto al parlato | Memoria |
+|---|---|---|---|---|
+| Leggero | 60 MB | 42% | 0,21 | 244 MB |
+| **Normale** | 190 MB | 13% | 0,65 | 483 MB |
+
+Misurato su 4 core con frasi brevi in cinque lingue e una voce sintetica, più difficile di una vera. Il modello Preciso (574 MB) è per computer veloci e qui non è misurato. Si rifà con `scripts/speech.py`.
+
 ## In due, senza server in mezzo
 
 Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si provano insieme rete locale, Tailscale, IPv6, porta aperta dal router (UPnP o NAT-PMP) e hole punching, e vince la strada più veloce. È cifrato tra i due computer. Se nessuna strada passa, o arriva una terza persona, si usa il server senza interruzioni.
@@ -113,7 +126,7 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 - Mentre un collega parla l'audio del computer tace, o si sentirebbe da solo.
 - Quando si passa dal server, lui vede le immagini. Voce, messaggi e file passano sempre di lì, e non sono cifrati da un capo all'altro.
 - Senza RabbitMQ i messaggi non ancora consegnati si perdono se il server si riavvia. L'app rimanda da sola quelli diretti a una persona, non quelli al team.
-- Le riunioni non si ripetono da sole. Registrazione e trascrizione non ci sono ancora.
+- Le riunioni non si ripetono da sole. Dal browser non si registra e non si trascrive.
 - Gli inviti sono provati con un server di posta finto, le notifiche non sono provate su Windows e macOS.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.

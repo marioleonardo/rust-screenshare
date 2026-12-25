@@ -392,6 +392,15 @@ async fn riunioni_chiamate_e_ospiti() {
     let who = *anna.state().talking.keys().next().unwrap();
     assert_eq!(anna.state().name(who.1), "Carla (ospite)");
 
+    // Chi registra si vede, anche da ospite.
+    anna.recording(Some(call));
+    let seen = hear(&mut carla, |t| match t {
+        Tell::Calls { calls } => calls[0].people.iter().find(|p| p.recording).map(|p| p.name.clone()),
+        _ => None,
+    });
+    assert_eq!(seen.await, "Anna Prova");
+    anna.recording(None);
+
     // Lo schermo mostrato in riunione arriva a chi c'è, non agli altri.
     anna.ask(Ask::Share { title: "In riunione".into(), only: vec![] });
     wait("permesso", || anna.state().granted.is_some());

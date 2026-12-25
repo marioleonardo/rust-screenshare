@@ -261,6 +261,22 @@ fn hang_up() {
     calls();
 }
 
+/// Chi registra va detto sempre, a tutti.
+fn recording() {
+    let names = with(|t| {
+        let name = |p: u32| t.people.iter().find(|x| x.id == p).map_or("Qualcuno".to_string(), |x| x.name.clone());
+        let share = t.shares.iter().filter(|s| Some(s.id) == t.now).flat_map(|s| &s.guests);
+        let call = t.calls.iter().filter(|c| Some(c.id) == t.call).flat_map(|c| &c.people);
+        let mut all: Vec<String> = share.filter(|g| g.recording).map(|g| name(g.person)).collect();
+        all.extend(call.filter(|p| p.recording).map(|p| p.name.clone()));
+        all.sort();
+        all.dedup();
+        all
+    });
+    show("recording", !names.is_empty());
+    text("recording", &format!("Sta registrando: {}", names.join(", ")));
+}
+
 /// Un elenco di pulsanti.
 fn buttons(id: &str, all: Vec<(String, Box<dyn FnOnce()>)>) {
     let list: HtmlElement = get(id);
@@ -275,6 +291,7 @@ fn buttons(id: &str, all: Vec<(String, Box<dyn FnOnce()>)>) {
 }
 
 fn calls() {
+    recording();
     // La chiamata è finita: il microfono non può restare aperto.
     if with(|t| t.call.is_some_and(|c| !t.calls.iter().any(|x| x.id == c))) {
         set_mic(false);
@@ -541,6 +558,7 @@ fn driving() -> bool {
 
 /// Allinea la pagina a chi trasmette adesso, e apre gli schermi nuovi se si vuole così.
 fn update() {
+    recording();
     let auto = get::<HtmlInputElement>("auto").checked();
     let (open, own) = with(|t| {
         let mut open = None;

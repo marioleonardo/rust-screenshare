@@ -1,18 +1,17 @@
-//! Ricezione: un thread di rete e uno che decodifica (e registra, se richiesto).
+//! Ricezione: un thread di rete e uno che decodifica.
 
 use crate::direct::{self, Attempt, Side};
-use crate::recorder::Recorder;
+use crate::recording::{Packet, Screen, Source, Tap};
 use crate::sound::Player;
 use crate::{Meter, Notify, Rates};
 use futures_util::{SinkExt, StreamExt};
 use relay::client::SILENCE;
 use relay::tokio_tungstenite::tungstenite::{Bytes, Message};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{channel, unbounded_channel, Receiver as Rx, Sender, UnboundedSender, WeakSender};
+use tokio::sync::mpsc::{channel, unbounded_channel, Receiver as Rx, Sender, UnboundedSender};
 use tokio::time::timeout;
 use video::proto::{unpack, unpack_sound, Msg, Role, Shape, State};
 use video::{decoder, Codec, Decoder, Frame};
@@ -40,16 +39,14 @@ pub struct Status {
     pub version: u64,
     /// Arriva anche l'audio del computer di chi trasmette.
     pub sound: bool,
-    pub recording: Option<PathBuf>,
     /// Strada usata se il video non passa dal server, e quanto è lunga.
     pub direct: Option<(&'static str, Duration)>,
-    pub notice: Option<String>,
 }
 
 struct Shared {
     status: Mutex<Status>,
     stop: AtomicBool,
-    record: AtomicBool,
+    tap: Tap,
     listen: AtomicBool,
     notify: Notify,
 }
@@ -61,6 +58,7 @@ impl Shared {
         if !self.status.lock().unwrap().sound {
             self.update(|s| s.sound = true);
         }
+        self.tap.push(0, Source::Computer, seq, opus);
         if self.listen.load(Relaxed) {
             player.get_or_insert_with(Player::start).push(seq, opus);
         } else {
@@ -78,15 +76,12 @@ impl Shared {
 enum In {
     Video(Bytes),
     Blank,
-    /// Registrazione avviata o fermata: a schermo fermo non arriva altro.
-    Record,
     /// Nuovo collegamento: il decoder riparte da un'immagine completa.
     Reset,
 }
 
 pub struct Receiver {
     shared: Arc<Shared>,
-    frames: WeakSender<In>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -103,18 +98,15 @@ impl Receiver {
                 frame: Arc::default(),
                 version: 0,
                 sound: false,
-                recording: None,
                 direct: None,
-                notice: None,
             }),
             stop: AtomicBool::new(false),
-            record: AtomicBool::new(false),
+            tap: Tap::default(),
             listen: AtomicBool::new(true),
             notify,
         });
         // Coda corta: se la decodifica resta indietro, il relay salta alla prossima immagine completa.
         let (tx, rx) = channel(4);
-        let frames = tx.downgrade();
         let (ask, asked) = unbounded_channel();
         let (s1, s2) = (shared.clone(), shared.clone());
         let threads = vec![
@@ -128,7 +120,7 @@ impl Receiver {
                 s2.update(|s| s.phase = end);
             }),
         ];
-        Receiver { shared, frames, threads }
+        Receiver { shared, threads }
     }
 
     pub fn status(&self) -> Status {
@@ -143,12 +135,18 @@ impl Receiver {
         self.shared.listen.store(on, Relaxed);
     }
 
-    pub fn record(&self, on: bool) {
-        self.shared.record.store(on, Relaxed);
-        // Se la coda è piena i messaggi stanno già arrivando.
-        if let Some(f) = self.frames.upgrade() {
-            let _ = f.try_send(In::Record);
-        }
+    /// Per chi registra: le immagini finché lo schermo resta aperto.
+    pub fn screen(&self) -> Screen {
+        let shared = Arc::downgrade(&self.shared);
+        Box::new(move || {
+            let shared = shared.upgrade()?;
+            let s = shared.status.lock().unwrap();
+            Some((s.frame.clone(), s.version))
+        })
+    }
+
+    pub fn tap(&self, to: std::sync::mpsc::Sender<Packet>) {
+        self.shared.tap.open(0, to);
     }
 }
 
@@ -330,10 +328,8 @@ fn decode(shared: &Shared, mut frames: Rx<In>, ask: UnboundedSender<()>) {
     let mut out = Frame::default();
     let mut waiting = true;
     let mut meter = Meter::new();
-    let mut recorder: Option<Recorder> = None;
     while let Some(m) = frames.blocking_recv() {
         let shown = match m {
-            In::Record => false,
             In::Reset => {
                 (dec, waiting) = (None, true);
                 false
@@ -371,38 +367,7 @@ fn decode(shared: &Shared, mut frames: Rx<In>, ask: UnboundedSender<()>) {
         if let Some(r) = meter.tick() {
             shared.update(|s| s.rates = r);
         }
-        let wanted = shared.record.load(Relaxed);
-        if !wanted && recorder.is_some() {
-            finish(shared, recorder.take());
-        }
-        if wanted && out.width > 0 && (shown || recorder.is_none()) {
-            let result = match &mut recorder {
-                Some(r) => r.add(&out),
-                None => Recorder::create(None).and_then(|mut r| {
-                    r.add(&out)?;
-                    let path = r.path();
-                    shared.update(|s| (s.recording, s.notice) = (Some(path), None));
-                    recorder = Some(r);
-                    Ok(())
-                }),
-            };
-            if let Err(e) = result {
-                shared.record.store(false, Relaxed);
-                recorder = None;
-                shared.update(|s| (s.recording, s.notice) = (None, Some(format!("Registrazione interrotta: {e}"))));
-            }
-        }
     }
-    finish(shared, recorder);
-}
-
-fn finish(shared: &Shared, recorder: Option<Recorder>) {
-    let Some(r) = recorder else { return };
-    let notice = match r.finish() {
-        Ok(path) => format!("Registrazione salvata in {}", path.display()),
-        Err(e) => format!("Registrazione non salvata: {e}"),
-    };
-    shared.update(|s| (s.recording, s.notice) = (None, Some(notice)));
 }
 
 fn show(

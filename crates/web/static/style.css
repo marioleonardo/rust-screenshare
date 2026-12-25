@@ -68,3 +68,4 @@ h3 { font-size: 1rem; margin: 0; }
 #callbar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; padding: .5rem 1rem; background: var(--card); border-bottom: 1px solid var(--line); }
 #callbar span { flex: 1; margin: 0; }
 #callbar:not([hidden]) ~ #stage { top: 4rem; }
+#recording { position: fixed; bottom: 5rem; left: 50%; transform: translateX(-50%); z-index: 3; margin: 0; padding: .4rem .9rem; border-radius: 8px; background: #b3261e; color: #fff; font-weight: 600; }
