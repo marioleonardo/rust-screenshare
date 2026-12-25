@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -28,6 +29,23 @@ pub struct Files {
     /// Spazio per tutti insieme.
     total: u64,
     all: Mutex<HashMap<String, Entry>>,
+    /// Byte dei caricamenti in corso.
+    coming: AtomicU64,
+}
+
+struct Coming<'a>(&'a AtomicU64, u64);
+
+impl Coming<'_> {
+    fn add(&mut self, n: u64) {
+        self.0.fetch_add(n, Relaxed);
+        self.1 += n;
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Relaxed);
+    }
 }
 
 fn now() -> u64 {
@@ -51,7 +69,14 @@ impl Files {
                 }
             }
         }
-        Files { dir, max, total: max.saturating_mul(20), all: Mutex::new(all) }
+        // Quello che resta è di un caricamento interrotto.
+        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = f.path();
+            if !all.contains_key(path.file_stem().unwrap_or_default().to_string_lossy().as_ref()) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Files { dir, max, total: max.saturating_mul(20), all: Mutex::new(all), coming: AtomicU64::new(0) }
     }
 
     fn forget(&self, id: &str) {
@@ -74,10 +99,10 @@ impl Files {
 
     pub async fn put(&self, from: &str, body: Body) -> Result<String, String> {
         self.sweep();
-        let used: u64 = self.all.lock().unwrap().values().map(|e| e.size).sum();
-        if used >= self.total {
-            return Err("il server è pieno: riprova più tardi".into());
-        }
+        let full =
+            || self.all.lock().unwrap().values().map(|e| e.size).sum::<u64>() + self.coming.load(Relaxed) > self.total;
+        // Si libera anche se chi carica se ne va a metà.
+        let mut mine = Coming(&self.coming, 0);
         let io = |e: std::io::Error| {
             eprintln!("file della chat: {e}");
             "il server non riesce a salvare il file".to_string()
@@ -87,17 +112,20 @@ impl Files {
         let path = self.dir.join(&id);
         let r = async {
             let mut f = tokio::fs::File::create_new(&path).await.map_err(io)?;
-            let (mut size, mut body) = (0u64, body.into_data_stream());
+            let mut body = body.into_data_stream();
             while let Some(b) = body.next().await {
                 let b = b.map_err(|_| "invio interrotto")?;
-                size += b.len() as u64;
-                if size > self.max || used + size > self.total {
+                mine.add(b.len() as u64);
+                if mine.1 > self.max {
                     return Err(format!("il file supera i {} MB", self.max >> 20));
+                }
+                if full() {
+                    return Err("il server è pieno: riprova più tardi".into());
                 }
                 f.write_all(&b).await.map_err(io)?;
             }
             f.flush().await.map_err(io)?;
-            Ok(size)
+            Ok(mine.1)
         };
         match r.await {
             Ok(size) => {
@@ -150,14 +178,23 @@ mod tests {
         let to = ["b".to_string(), "c".to_string()];
         assert!(!f.hold(&id, "b", &to), "solo chi lo ha caricato");
         assert!(f.hold(&id, "a", &to) && f.find(&id, "a").is_none());
-        // Un riavvio non lo perde.
+        // Un riavvio non lo perde, e butta i caricamenti rimasti a metà.
+        let half = dir.join("file").join("a-meta");
+        std::fs::write(&half, "x").unwrap();
         let f = Files::new(Some(&dir), 1000);
+        assert!(!half.exists());
         let (path, size) = f.find(&id, "b").unwrap();
         assert_eq!((std::fs::read(&path).unwrap().as_slice(), size), (&b"ciao"[..], 4));
         f.got(&id, "b");
         assert!(f.find(&id, "b").is_none() && path.is_file());
         f.got(&id, "c");
         assert!(!path.exists() && std::fs::read_dir(dir.join("file")).unwrap().next().is_none());
+        // Venti file grandi al massimo, poi basta.
+        for _ in 0..20 {
+            f.put("a", Body::from(vec![0; 1000])).await.unwrap();
+        }
+        assert!(f.put("a", Body::from("x")).await.unwrap_err().contains("pieno"));
+        assert_eq!(f.coming.load(Relaxed), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
