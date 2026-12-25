@@ -1,7 +1,8 @@
 use crate::dom::*;
 use crate::home::set_link;
+use crate::voice;
 use std::cell::RefCell;
-use video::proto::{unpack, Msg, Role, Shape, ShapeKind, State, VideoHeader, VERSION};
+use video::proto::{unpack, unpack_sound, Msg, Role, Shape, ShapeKind, State, VideoHeader, VERSION};
 use video::{decoder, Codec, Decoder, Frame};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::{Clamped, JsCast};
@@ -20,6 +21,8 @@ struct Viewer {
     browser: Option<H264>,
     frame: Frame,
     meter: Meter,
+    /// Si sente l'audio del computer di chi trasmette. Lo decide chi guarda.
+    sound: bool,
 }
 
 thread_local! {
@@ -34,6 +37,9 @@ pub fn context(id: &str) -> CanvasRenderingContext2d {
 pub fn start(room: &str, pin: &str, link: bool) {
     stage(false);
     show("copy", link);
+    show("sound", false);
+    text("sound", "Attiva audio");
+    pressed("sound", false);
     if link {
         set_link(room, pin);
     }
@@ -49,12 +55,32 @@ pub fn start(room: &str, pin: &str, link: bool) {
         browser: None,
         frame: Frame::default(),
         meter: Meter::default(),
+        sound: false,
     }));
     connect();
 }
 
 pub fn stop() {
+    voice::hush(voice::COMPUTER);
+    show("sound", false);
     VIEWER.set(None);
+}
+
+/// Il pulsante compare quando arriva il primo suono.
+pub fn toggle_sound() {
+    let on = VIEWER.with_borrow_mut(|v| {
+        v.as_mut().is_some_and(|v| {
+            v.sound = !v.sound;
+            v.sound
+        })
+    });
+    if on {
+        voice::wake();
+    } else {
+        voice::hush(voice::COMPUTER);
+    }
+    text("sound", if on { "Audio attivo" } else { "Attiva audio" });
+    pressed("sound", on);
 }
 
 fn connect() {
@@ -82,6 +108,14 @@ fn event(e: Event) {
         let v = v.as_mut()?;
         match e {
             Event::Binary(b) => {
+                if let Some((seq, opus)) = unpack_sound(&b) {
+                    v.meter.sound(b.len());
+                    show("sound", voice::supported());
+                    if v.sound {
+                        voice::play(voice::COMPUTER, seq, opus);
+                    }
+                    return None;
+                }
                 if let Err(e) = v.video(&b) {
                     v.waiting_key = true;
                     v.browser = None;

@@ -34,6 +34,9 @@ pub struct Settings {
     room: String,
     watch_address: String,
     watch_room: String,
+    /// Audio del computer e webcam insieme allo schermo.
+    sound: bool,
+    camera: Option<String>,
     shortcuts: Shortcuts,
 }
 
@@ -47,6 +50,8 @@ impl Default for Settings {
             room: format!("stanza-{}", rand::random_range(1000..10000)),
             watch_address: String::new(),
             watch_room: caster::LAN_ROOM.into(),
+            sound: false,
+            camera: None,
             shortcuts: Shortcuts::default(),
         }
     }
@@ -66,6 +71,9 @@ enum Page {
     Watch(watch::View),
 }
 
+/// Nome interno e nome da mostrare.
+type Cameras = Vec<(String, String)>;
+
 pub struct App {
     settings: Settings,
     page: Page,
@@ -73,7 +81,8 @@ pub struct App {
     notice: Option<String>,
     choices: Vec<Choice>,
     choice: usize,
-    scan: Option<mpsc::Receiver<Vec<Choice>>>,
+    cameras: Cameras,
+    scan: Option<mpsc::Receiver<(Vec<Choice>, Cameras)>>,
     ffmpeg: Arc<OnceLock<Vec<&'static str>>>,
     pin: String,
     key: String,
@@ -106,6 +115,7 @@ impl App {
             notice: None,
             choices: Vec::new(),
             choice: 0,
+            cameras: Vec::new(),
             scan: None,
             ffmpeg,
             pin: format!("{:06}", rand::random_range(0..1_000_000)),
@@ -129,7 +139,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let c = ctx.clone();
         std::thread::spawn(move || {
-            let found = std::panic::catch_unwind(source::list).unwrap_or_default();
+            let found = std::panic::catch_unwind(|| (source::list(), crate::camera::list())).unwrap_or_default();
             let _ = tx.send(found);
             c.request_repaint();
         });
@@ -137,10 +147,10 @@ impl App {
     }
 
     fn collect_scan(&mut self) {
-        let Some(found) = self.scan.as_ref().and_then(|r| r.try_recv().ok()) else { return };
+        let Some((found, cameras)) = self.scan.as_ref().and_then(|r| r.try_recv().ok()) else { return };
         let old = self.choices.get(self.choice).map(|c| c.target);
         self.choice = found.iter().position(|c| Some(c.target) == old).unwrap_or(0);
-        self.choices = found;
+        (self.choices, self.cameras) = (found, cameras);
         self.scan = None;
     }
 
@@ -172,6 +182,8 @@ impl App {
             server: remote.clone(),
             key: self.key.trim().into(),
             port: self.port,
+            sound: s.sound,
+            camera: self.camera(),
         };
         let tailscale = if remote.is_none() { crate::direct::tailscale_ip() } else { None };
         let address = remote.unwrap_or_else(|| {
@@ -185,7 +197,7 @@ impl App {
         let link = relay::client::page_url(&address, &cfg.room, &cfg.pin);
         let tailscale =
             tailscale.map(|ip| relay::client::page_url(&format!("{ip}:{}", self.port), &cfg.room, &cfg.pin));
-        let view = cast::View::new(
+        let mut view = cast::View::new(
             ctx,
             Caster::start(cfg.clone(), calm_waker(ctx)),
             cfg,
@@ -194,8 +206,16 @@ impl App {
             tailscale,
             &self.settings.shortcuts,
         );
+        view.cameras.clone_from(&self.cameras);
         self.notice = None;
         self.page = Page::Cast(Box::new(view));
+    }
+
+    /// La webcam scelta, se c'è ancora e non è già lei a riempire lo schermo.
+    fn camera(&self) -> Option<String> {
+        let alone = self.choices.get(self.choice).is_some_and(|c| matches!(c.target, source::Target::Camera(_)));
+        let id = self.settings.camera.as_ref().filter(|_| !alone)?;
+        self.cameras.iter().any(|c| c.0 == *id).then(|| id.clone())
     }
 
     fn to_team(&self) -> bool {
@@ -208,10 +228,21 @@ impl App {
         let Ok(server) = crate::login::base(&l.server) else { return };
         let params = self.settings.params.clone();
         let (room, pin, key) = (g.room, g.pin, g.key);
-        let cfg = caster::Config { target, params, room, pin, server: Some(server), key, port: self.port };
+        let cfg = caster::Config {
+            target,
+            params,
+            room,
+            pin,
+            server: Some(server),
+            key,
+            port: self.port,
+            sound: self.settings.sound,
+            camera: self.camera(),
+        };
         let caster = Caster::start(cfg.clone(), calm_waker(ctx));
         l.handle(Some((g.share, team::handler(target, caster.remote(), l, g.share, self.squad.own()))));
         let mut view = cast::View::new(ctx, caster, cfg, String::new(), String::new(), None, &self.settings.shortcuts);
+        view.cameras.clone_from(&self.cameras);
         view.team = Some(g.share);
         self.page = Page::Cast(Box::new(view));
     }

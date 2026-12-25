@@ -2,7 +2,11 @@
 
 use crate::dom::window;
 use crate::dom::*;
-use crate::{caster, home::read, viewer, voice};
+use crate::{
+    caster,
+    home::{read, set_link},
+    viewer, voice,
+};
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +27,8 @@ struct Team {
     /// Trasmissione aperta adesso, mia o di altri.
     now: Option<u32>,
     mine: bool,
+    /// Il link aperto a tutti è acceso.
+    open: bool,
     mic: bool,
     /// Lo stesso finché la pagina è aperta: il PIN del video dipende da questo.
     device: String,
@@ -105,6 +111,11 @@ pub fn setup() {
     });
     let auto = window().local_storage().ok().flatten().and_then(|s| s.get_item("auto").ok().flatten());
     get::<HtmlInputElement>("auto").set_checked(auto.as_deref() != Some("0"));
+    on("open", "click", || {
+        if let Some(share) = with(|t| t.now) {
+            ask(Ask::OpenLink { share, on: !with(|t| t.open) });
+        }
+    });
     on("mic", "click", || set_mic(!with(|t| t.mic)));
     on("yes", "click", || {
         show("ask", false);
@@ -275,7 +286,7 @@ fn event(r: Raw) {
         Raw::Binary(b) => {
             if let Ok((v, opus)) = unpack_voice(&b) {
                 if with(|t| t.listen && t.now == Some(v.share)) {
-                    voice::play(v.by, v.seq, opus);
+                    voice::play(v.by, v.seq.into(), opus);
                 }
             }
             return;
@@ -324,6 +335,16 @@ fn event(r: Raw) {
         Tell::Granted { share, room, pin, key } => {
             with(|t| (t.asked, t.mine) = (Some(share), true));
             caster::start(room, pin, key, read(), false);
+        }
+        Tell::Link { share, pin } if with(|t| t.now == Some(share) && t.mine) => {
+            with(|t| t.open = pin.is_some());
+            pressed("open", pin.is_some());
+            show("copy", pin.is_some());
+            let room = with(|t| t.shares.iter().find(|s| s.id == share).map(|s| s.room.clone()));
+            match pin.zip(room) {
+                Some((pin, room)) => set_link(&room, &pin),
+                None => drop(window().location().set_hash("")),
+            }
         }
         Tell::Refused { message } => state(&format!("Impossibile trasmettere: {message}")),
         Tell::VoiceAsked { by, .. } => {
@@ -403,6 +424,11 @@ fn tools(on: bool) {
     show("mic", on && voice::supported());
     show("listen", on && voice::supported());
     show("control", on && !mine);
+    show("open", on && mine);
+    if !on {
+        with(|t| t.open = false);
+        pressed("open", false);
+    }
 }
 
 /// Si è tornati alla pagina iniziale: fuori dalla trasmissione, microfono chiuso.

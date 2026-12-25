@@ -2,6 +2,7 @@
 
 use crate::direct::{self, Attempt, Side};
 use crate::recorder::Recorder;
+use crate::sound::Player;
 use crate::{Meter, Notify, Rates};
 use futures_util::{SinkExt, StreamExt};
 use relay::client::SILENCE;
@@ -13,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver as Rx, Sender, UnboundedSender, WeakSender};
 use tokio::time::timeout;
-use video::proto::{unpack, Msg, Role, Shape, State};
+use video::proto::{unpack, unpack_sound, Msg, Role, Shape, State};
 use video::{decoder, Codec, Decoder, Frame};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,6 +38,8 @@ pub struct Status {
     pub shapes: Vec<Shape>,
     pub frame: Arc<Frame>,
     pub version: u64,
+    /// Arriva anche l'audio del computer di chi trasmette.
+    pub sound: bool,
     pub recording: Option<PathBuf>,
     /// Strada usata se il video non passa dal server, e quanto è lunga.
     pub direct: Option<(&'static str, Duration)>,
@@ -47,10 +50,25 @@ struct Shared {
     status: Mutex<Status>,
     stop: AtomicBool,
     record: AtomicBool,
+    listen: AtomicBool,
     notify: Notify,
 }
 
 impl Shared {
+    /// Vero se era audio, ed è già sistemato.
+    fn sound(&self, player: &mut Option<Player>, b: &[u8]) -> bool {
+        let Some((seq, opus)) = unpack_sound(b) else { return false };
+        if !self.status.lock().unwrap().sound {
+            self.update(|s| s.sound = true);
+        }
+        if self.listen.load(Relaxed) {
+            player.get_or_insert_with(Player::start).push(seq, opus);
+        } else {
+            *player = None;
+        }
+        true
+    }
+
     fn update(&self, f: impl FnOnce(&mut Status)) {
         f(&mut self.status.lock().unwrap());
         (self.notify)();
@@ -84,12 +102,14 @@ impl Receiver {
                 shapes: Vec::new(),
                 frame: Arc::default(),
                 version: 0,
+                sound: false,
                 recording: None,
                 direct: None,
                 notice: None,
             }),
             stop: AtomicBool::new(false),
             record: AtomicBool::new(false),
+            listen: AtomicBool::new(true),
             notify,
         });
         // Coda corta: se la decodifica resta indietro, il relay salta alla prossima immagine completa.
@@ -113,6 +133,14 @@ impl Receiver {
 
     pub fn status(&self) -> Status {
         self.shared.status.lock().unwrap().clone()
+    }
+
+    pub fn listening(&self) -> bool {
+        self.shared.listen.load(Relaxed)
+    }
+
+    pub fn listen(&self, on: bool) {
+        self.shared.listen.store(on, Relaxed);
     }
 
     pub fn record(&self, on: bool) {
@@ -193,6 +221,7 @@ async fn network(
 ) -> Phase {
     let mut ever = false;
     let mut attempts = 0;
+    let mut player = None;
     loop {
         let ws = tokio::select! {
             r = relay::client::connect(address, Role::Viewer, room, pin, "") => r,
@@ -227,7 +256,7 @@ async fn network(
                 _ = tokio::time::sleep_until((heard + SILENCE).into()) => break,
                 m = ws.next() => { heard = Instant::now(); match m {
                     Some(Ok(Message::Binary(b))) => {
-                        if !paths.take(false, &b) { continue }
+                        if shared.sound(&mut player, &b) || !paths.take(false, &b) { continue }
                         tokio::select! {
                             _ = frames.send(In::Video(b)) => {}
                             _ = stopped(shared) => return Phase::Ended,
@@ -267,7 +296,7 @@ async fn network(
                 },
                 b = maybe(&mut near) => match b {
                     Some(b) => {
-                        if !paths.take(true, &b) { continue }
+                        if shared.sound(&mut player, &b) || !paths.take(true, &b) { continue }
                         tokio::select! {
                             _ = frames.send(In::Video(b.into())) => {}
                             _ = stopped(shared) => return Phase::Ended,

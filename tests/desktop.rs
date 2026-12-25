@@ -24,8 +24,16 @@ fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     panic!("tempo scaduto: {what}");
 }
 
+/// Sotto quelle che il sistema dà da solo, o un'altra prova può prendersela nel frattempo.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + ((std::process::id() % 1000 * 37) as u16 % 10_000) + n;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn config(codec: Codec, port: u16) -> Config {
@@ -37,6 +45,8 @@ fn config(codec: Codec, port: u16) -> Config {
         server: None,
         key: String::new(),
         port,
+        sound: false,
+        camera: None,
     }
 }
 
@@ -308,4 +318,28 @@ fn in_due_senza_server() {
     drop(r);
     wait("di nuovo diretto", || r2.status().direct.is_some().then_some(()));
     frames(&r2, 10);
+}
+
+/// La webcam compare nell'angolo, si spegne, e da sola riempie lo schermo.
+#[test]
+fn webcam_sopra_lo_schermo() {
+    let port = free_port();
+    let c = cast(Config { camera: Some(screenshare::camera::FAKE.into()), ..config(Codec::Tiles, port) });
+    let r = watch(port, "1234");
+    // Nell'angolo il testo è fermo su sfondo scuro: con la webcam cambia di continuo.
+    let corner = |f: &video::Frame| f.crop(1100, 580, 100, 80).rgba;
+    let moves = || {
+        let a = corner(&r.status().frame);
+        std::thread::sleep(Duration::from_millis(400));
+        corner(&r.status().frame) != a
+    };
+    frames(&r, 5);
+    wait("webcam", || moves().then_some(()));
+    let with = corner(&r.status().frame);
+    c.set_camera(None);
+    frames(&r, 5);
+    assert_ne!(corner(&r.status().frame), with);
+    c.set_camera(Some("non-esiste".into()));
+    wait("avviso", || c.status().notice);
+    assert_eq!(c.camera(), None);
 }

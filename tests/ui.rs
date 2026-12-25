@@ -32,7 +32,9 @@ fn app(size: [f32; 2], theme: egui::Theme) -> Harness<'static, App> {
 }
 
 fn until(h: &mut Harness<'_, App>, what: &str, f: impl Fn(&Harness<'_, App>) -> bool) {
-    for _ in 0..500 {
+    // I computer della CI possono essere molto lenti.
+    let end = std::time::Instant::now() + Duration::from_secs(40);
+    while std::time::Instant::now() < end {
         h.run_ok();
         if f(h) {
             return;

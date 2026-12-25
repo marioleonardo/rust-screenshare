@@ -60,6 +60,12 @@ impl View {
                     {
                         self.receiver.record(!on);
                     }
+                    if s.sound {
+                        let mut on = self.receiver.listening();
+                        if ui.toggle_value(&mut on, "Audio").clicked() {
+                            self.receiver.listen(on);
+                        }
+                    }
                     ui.toggle_value(&mut self.real_size, "Dimensione reale");
                     if ui.button("Schermo intero").on_hover_text("F11").clicked() {
                         self.set_full(&ctx, true);

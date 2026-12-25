@@ -1,5 +1,6 @@
 //! Da dove arrivano le immagini: monitor, finestre o una schermata di prova.
 
+use crate::camera::{self, Camera};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use video::synth::{self, Scene};
@@ -10,6 +11,8 @@ use xcap::{FrameReceiver, Monitor, VideoRecorder, Window};
 pub enum Target {
     Monitor(u32),
     Window(u32),
+    /// Posizione nell'elenco delle webcam.
+    Camera(u32),
     Test(Scene),
 }
 
@@ -40,6 +43,9 @@ pub fn list() -> Vec<Choice> {
         let label = if app.is_empty() || title.contains(&app) { title } else { format!("{app}: {title}") };
         out.push(Choice { target: Target::Window(id), label });
     }
+    for (i, (_, name)) in camera::list().into_iter().enumerate() {
+        out.push(Choice { target: Target::Camera(i as u32), label: name });
+    }
     out.push(Choice { target: Target::Test(Scene::Scroll), label: "Schermata di prova".into() });
     out
 }
@@ -48,6 +54,7 @@ enum Kind {
     Stream { recorder: VideoRecorder, frames: FrameReceiver, monitor: Monitor },
     Shot(Monitor),
     Window(Window),
+    Camera(Camera, u64),
     Test(Scene, u32),
 }
 
@@ -97,6 +104,11 @@ impl Source {
                 let all = Window::all().map_err(|e| format!("cattura non disponibile: {e}"))?;
                 Kind::Window(all.into_iter().find(|w| w.id().is_ok_and(|i| i == id)).ok_or("finestra chiusa")?)
             }
+            Target::Camera(i) => {
+                let all = camera::list();
+                let (id, _) = all.get(i as usize).ok_or("webcam scollegata")?;
+                Kind::Camera(Camera::open(id), 0)
+            }
             Target::Test(scene) => Kind::Test(scene, 0),
         };
         Ok(Source { kind, clean: Frame::default(), pointer: None, failures: 0, place: None })
@@ -115,6 +127,14 @@ impl Source {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return Err("la cattura si è interrotta".into()),
             },
+            Kind::Camera(c, seen) => {
+                if let Some(e) = c.error() {
+                    return Err(e);
+                }
+                let (f, n) = c.last();
+                let new = std::mem::replace(seen, n) != n;
+                f.filter(|_| new).map(|f| (*f).clone())
+            }
             Kind::Test(scene, n) => {
                 *n += 1;
                 Some(synth::frame(*scene, 1280, 720, *n))
@@ -347,7 +367,7 @@ pub fn area(target: Target, crop: [f32; 4]) -> Option<crate::control::Area> {
             let w = Window::all().ok()?.into_iter().find(|w| w.id().is_ok_and(|i| i == id))?;
             [w.x().ok()?, w.y().ok()?, w.width().ok()? as i32, w.height().ok()? as i32]
         }
-        Target::Test(_) => return None,
+        Target::Camera(_) | Target::Test(_) => return None,
     };
     let part = |start: i32, size: i32, from: f32| start + (size as f32 * from).round() as i32;
     let size = |size: i32, v: f32| ((size as f32 * v).round() as i32).max(1);

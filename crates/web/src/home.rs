@@ -44,6 +44,7 @@ pub fn setup() {
         pressed("zoom", on);
     });
     on("copy", "click", copy_link);
+    on("sound", "click", viewer::toggle_sound);
     on("pause", "click", || caster::toggle(State::Paused));
     on("blank", "click", || caster::toggle(State::Blank));
 

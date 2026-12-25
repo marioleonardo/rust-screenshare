@@ -1,4 +1,4 @@
-//! Voce nel browser: Opus con i codec del browser, eco e rumore tolti dal browser stesso.
+//! Voce e audio condiviso nel browser: Opus con i codec del browser, eco e rumore tolti dal browser stesso.
 
 use crate::dom::window;
 use crate::dom::*;
@@ -12,6 +12,9 @@ use web_sys::*;
 
 /// Oltre questo ritardo accumulato si salta, invece di restare indietro.
 const MAX_LATE: f64 = 0.25;
+
+/// L'audio del computer di chi trasmette, tra le voci delle persone.
+pub const COMPUTER: u32 = u32::MAX;
 
 struct Speaker {
     dec: AudioDecoder,
@@ -69,7 +72,22 @@ pub fn supported() -> bool {
     ["AudioDecoder", "AudioEncoder"].iter().all(|k| js_sys::Reflect::has(&window(), &(*k).into()).unwrap_or(false))
 }
 
-pub fn play(by: u32, seq: u16, opus: &[u8]) {
+/// Va chiamata su un gesto della persona, o il browser resta muto.
+pub fn wake() {
+    let _ = AUDIO.with_borrow_mut(context);
+}
+
+/// Smette di suonare uno solo.
+pub fn hush(by: u32) {
+    AUDIO.with_borrow_mut(|a| {
+        a.next.remove(&by);
+        if let Some(s) = a.speakers.remove(&by) {
+            let _ = s.dec.close();
+        }
+    });
+}
+
+pub fn play(by: u32, seq: u32, opus: &[u8]) {
     AUDIO.with_borrow_mut(|a| {
         if context(a).is_err() {
             return;
@@ -79,7 +97,11 @@ pub fn play(by: u32, seq: u16, opus: &[u8]) {
             a.speakers.insert(by, s);
         }
         let data = js_sys::Uint8Array::from(opus);
-        let init = EncodedAudioChunkInit::new_with_u8_array(&data, seq as i32 * 20_000, EncodedAudioChunkType::Key);
+        let init = EncodedAudioChunkInit::new_with_u8_array(
+            &data,
+            (seq % 100_000) as i32 * 20_000,
+            EncodedAudioChunkType::Key,
+        );
         if let Ok(c) = EncodedAudioChunk::new(&init) {
             let _ = a.speakers[&by].dec.decode(&c);
         }
@@ -94,19 +116,21 @@ fn speaker(by: u32) -> Result<Speaker, JsValue> {
     let error = Closure::<dyn FnMut(JsValue)>::new(|_| {});
     let dec =
         AudioDecoder::new(&AudioDecoderInit::new(error.as_ref().unchecked_ref(), output.as_ref().unchecked_ref()))?;
-    dec.configure(&AudioDecoderConfig::new("opus", 1, RATE))?;
+    dec.configure(&AudioDecoderConfig::new("opus", if by == COMPUTER { 2 } else { 1 }, RATE))?;
     Ok(Speaker { dec, _keep: (output, error) })
 }
 
 fn sound(a: &mut Audio, by: u32, d: &AudioData) -> Result<(), JsValue> {
     let ctx = context(a)?;
     let n = d.number_of_frames();
-    let o = AudioDataCopyToOptions::new(0);
-    o.set_format(AudioSampleFormat::F32Planar);
-    let raw = js_sys::Float32Array::new_with_length(n);
-    d.copy_to_with_buffer_source(&raw, &o)?;
-    let b = ctx.create_buffer(1, n, d.sample_rate())?;
-    b.copy_to_channel(&raw.to_vec(), 0)?;
+    let b = ctx.create_buffer(d.number_of_channels(), n, d.sample_rate())?;
+    for c in 0..d.number_of_channels() {
+        let o = AudioDataCopyToOptions::new(c);
+        o.set_format(AudioSampleFormat::F32Planar);
+        let raw = js_sys::Float32Array::new_with_length(n);
+        d.copy_to_with_buffer_source(&raw, &o)?;
+        b.copy_to_channel(&raw.to_vec(), c as i32)?;
+    }
     let now = ctx.current_time();
     let next = a.next.entry(by).or_insert(0.0);
     if *next < now {

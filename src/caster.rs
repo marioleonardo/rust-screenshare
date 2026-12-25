@@ -1,27 +1,33 @@
 //! Trasmissione: un thread cattura e comprime, uno tiene il collegamento col relay.
 //! In rete locale il relay gira dentro l'app, su `PORT`.
 
+use crate::camera::{self, Camera};
 use crate::direct::{self, Attempt, Side};
+use crate::sound;
 use crate::source::{Source, Target};
 use crate::{Meter, Notify, Rates};
 use futures_util::{Sink, SinkExt, StreamExt};
 use relay::client::SILENCE;
 use relay::tokio_tungstenite::tungstenite::Message;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
-use video::proto::{pack, Msg, Role, Shape, State, VERSION};
+use video::proto::{pack, pack_sound, Msg, Role, Shape, State, VERSION};
 use video::{encoder, Frame, Params};
 
 pub const PORT: u16 = 7878;
 pub const LAN_ROOM: &str = "schermo";
 /// Frame in attesa di partire: oltre questi si salta, per non accumulare ritardo.
 const MAX_QUEUED: usize = 2;
+/// Lo stesso per i pacchetti d'audio: 200 ms.
+const MAX_SOUNDS: usize = 10;
+/// La webcam non serve più fluida di così, e ogni sua immagine fa lavorare il codec.
+const CAMERA_STEP: Duration = Duration::from_millis(66);
 /// Quanto può restare bloccato un invio prima di rifare il collegamento.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -35,6 +41,10 @@ pub struct Config {
     pub server: Option<String>,
     pub key: String,
     pub port: u16,
+    /// Anche quello che il computer sta suonando.
+    pub sound: bool,
+    /// Webcam sopra lo schermo: nome interno, vedi `camera::list`.
+    pub camera: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -61,9 +71,13 @@ pub struct Status {
     /// Ultima immagine trasmessa; cambia `version` a ogni frame.
     pub preview: Arc<Frame>,
     pub version: u64,
+    /// Qualcosa non va, ma si trasmette lo stesso.
+    pub notice: Option<String>,
 }
 
 struct Controls {
+    sound: bool,
+    camera: Option<String>,
     state: State,
     /// x, y, larghezza, altezza da 0 a 1.
     crop: [f32; 4],
@@ -77,6 +91,7 @@ struct Shared {
     want_key: AtomicBool,
     live: AtomicBool,
     queued: AtomicUsize,
+    sounds: AtomicUsize,
     notify: Notify,
 }
 
@@ -102,6 +117,7 @@ impl Shared {
 
 enum Out {
     Video(Vec<u8>),
+    Sound(Vec<u8>),
     Msg(Msg),
 }
 
@@ -155,11 +171,18 @@ impl Caster {
     pub fn start(cfg: Config, notify: Notify) -> Caster {
         let shared = Arc::new(Shared {
             status: Mutex::default(),
-            controls: Mutex::new(Controls { state: State::Live, crop: FULL, shapes: Vec::new() }),
+            controls: Mutex::new(Controls {
+                sound: cfg.sound,
+                camera: cfg.camera.clone(),
+                state: State::Live,
+                crop: FULL,
+                shapes: Vec::new(),
+            }),
             stop: AtomicBool::new(false),
             want_key: AtomicBool::new(true),
             live: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            sounds: AtomicUsize::new(0),
             notify,
         });
         let (out, rx) = unbounded_channel();
@@ -219,6 +242,24 @@ impl Caster {
         self.shared.controls.lock().unwrap().crop = crop;
     }
 
+    pub fn sound(&self) -> bool {
+        self.shared.controls.lock().unwrap().sound
+    }
+
+    pub fn set_sound(&self, on: bool) {
+        self.shared.controls.lock().unwrap().sound = on;
+        self.shared.update(|s| s.notice = None);
+    }
+
+    pub fn camera(&self) -> Option<String> {
+        self.shared.controls.lock().unwrap().camera.clone()
+    }
+
+    pub fn set_camera(&self, id: Option<String>) {
+        self.shared.controls.lock().unwrap().camera = id;
+        self.shared.update(|s| s.notice = None);
+    }
+
     pub fn shapes(&self) -> Vec<Shape> {
         self.shared.controls.lock().unwrap().shapes.clone()
     }
@@ -237,7 +278,69 @@ impl Drop for Caster {
     }
 }
 
-fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<(), String> {
+/// Audio e webcam: si accendono e si spengono mentre si trasmette.
+#[derive(Default)]
+struct Extras {
+    sound: Option<sound::Capture>,
+    seq: Arc<AtomicU32>,
+    camera: Option<(String, Camera)>,
+    seen: u64,
+    shown: Option<Instant>,
+}
+
+impl Extras {
+    /// Vero se la webcam è cambiata.
+    fn tick(&mut self, shared: &Arc<Shared>, out: &UnboundedSender<Out>, live: bool) -> bool {
+        let (sound, camera) = {
+            let c = shared.controls.lock().unwrap();
+            (c.sound, c.camera.clone())
+        };
+        // In pausa e a schermo oscurato non deve uscire nemmeno il suono.
+        if (sound && live) != self.sound.is_some() {
+            self.sound = None;
+            if sound && live {
+                let (s, o, seq) = (shared.clone(), out.clone(), self.seq.clone());
+                let send = move |p: Vec<u8>| {
+                    let n = seq.fetch_add(1, Relaxed);
+                    if s.live.load(Relaxed) && s.sounds.load(Relaxed) < MAX_SOUNDS {
+                        s.sounds.fetch_add(1, Relaxed);
+                        let _ = o.send(Out::Sound(pack_sound(n, &p)));
+                    }
+                };
+                let s = shared.clone();
+                let failed = move |e| {
+                    s.controls.lock().unwrap().sound = false;
+                    s.update(|s| s.notice = Some(e));
+                };
+                self.sound = Some(sound::Capture::start(send, failed));
+            }
+        }
+        let mut new = false;
+        if self.camera.as_ref().map(|c| &c.0) != camera.as_ref() {
+            new = self.camera.is_some();
+            self.camera = camera.map(|id| (id.clone(), Camera::open(&id)));
+            (self.seen, self.shown) = (0, None);
+        }
+        let Some((_, c)) = &self.camera else { return new };
+        if let Some(e) = c.error() {
+            shared.controls.lock().unwrap().camera = None;
+            shared.update(|s| s.notice = Some(e));
+        }
+        let n = c.last().1;
+        if live && n != self.seen && self.shown.is_none_or(|t| t.elapsed() >= CAMERA_STEP) {
+            (self.seen, self.shown, new) = (n, Some(Instant::now()), true);
+        }
+        new
+    }
+
+    fn draw(&self, f: &mut Frame) {
+        if let Some(cam) = self.camera.as_ref().and_then(|c| c.1.last().0) {
+            camera::overlay(f, &cam);
+        }
+    }
+}
+
+fn produce(shared: &Arc<Shared>, cfg: &Config, out: &UnboundedSender<Out>) -> Result<(), String> {
     let p = cfg.params.clone().sane();
     let mut enc = encoder(&p)?;
     let mut source = Source::open(cfg.target, p.fps)?;
@@ -251,6 +354,7 @@ fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<
     let (mut state, mut crop) = (State::Live, FULL);
     // Immagine nuova non ancora partita: H.264 ne salta, e a schermo fermo resterebbe la vecchia.
     let mut pending = false;
+    let mut extras = Extras::default();
     while !shared.stop.load(Relaxed) {
         let wait = next.saturating_duration_since(Instant::now());
         std::thread::sleep(wait);
@@ -289,6 +393,7 @@ fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<
             fresh |= new_crop != crop;
             crop = new_crop;
         }
+        fresh |= extras.tick(shared, out, state == State::Live) && state == State::Live;
         if raw.rgba.is_empty() || state == State::Blank {
             continue;
         }
@@ -296,7 +401,8 @@ fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<
             let px = |v: f32, n: u32| (v.clamp(0.0, 1.0) * n as f32).round() as u32;
             let (w, h) = (raw.width, raw.height);
             let f = raw.crop(px(crop[0], w), px(crop[1], h), px(crop[2], w), px(crop[3], h)).fit_height(p.max_height);
-            let f = f.at_least(MIN_SIZE.0, MIN_SIZE.1);
+            let mut f = f.at_least(MIN_SIZE.0, MIN_SIZE.1);
+            extras.draw(&mut f);
             fresh = f != *current;
             if fresh {
                 current = Arc::new(f);
@@ -412,9 +518,10 @@ impl Pair {
     }
 
     /// Manda per la strada diretta; restituisce il fotogramma se invece tocca al server.
-    async fn send(&mut self, shared: &Shared, v: Vec<u8>) -> Option<Vec<u8>> {
+    async fn send(&mut self, shared: &Shared, v: Vec<u8>, sound: bool) -> Option<Vec<u8>> {
         let key = v[2] == 1;
         match self.path {
+            _ if sound => {}
             Path::ToDirect if key => self.path = Path::Direct,
             Path::ToServer if key => self.path = Path::Server,
             Path::ToServer => return None,
@@ -524,7 +631,11 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
                     let Some(o) = o else { return bye(tx).await };
                     remember(shared, &o, &mut state, &mut shapes);
                     let m = match o {
-                        Out::Video(v) => match pair.send(shared, v).await {
+                        Out::Video(v) => match pair.send(shared, v, false).await {
+                            Some(v) => Message::binary(v),
+                            None => continue,
+                        },
+                        Out::Sound(v) => match pair.send(shared, v, true).await {
                             Some(v) => Message::binary(v),
                             None => continue,
                         },
@@ -587,6 +698,9 @@ fn remember(shared: &Shared, o: &Out, state: &mut State, shapes: &mut Vec<Shape>
     match o {
         Out::Video(_) => {
             shared.queued.fetch_sub(1, Relaxed);
+        }
+        Out::Sound(_) => {
+            shared.sounds.fetch_sub(1, Relaxed);
         }
         Out::Msg(Msg::Status { state: s }) => *state = *s,
         Out::Msg(Msg::Shapes { shapes: s }) => *shapes = s.clone(),

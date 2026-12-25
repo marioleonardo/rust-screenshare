@@ -1,6 +1,8 @@
 //! Logica dell'app desktop, senza interfaccia: cattura, trasmissione, ricezione, registrazione.
 
 pub mod agent;
+mod audio;
+pub mod camera;
 pub mod caster;
 pub mod control;
 pub mod direct;
@@ -8,6 +10,7 @@ pub mod login;
 mod mp4;
 pub mod receiver;
 pub mod recorder;
+pub mod sound;
 pub mod source;
 pub mod team;
 pub mod ui;

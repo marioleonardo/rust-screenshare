@@ -65,6 +65,8 @@ struct Live {
     /// Quello di chi trasmette: se scade, finisce anche la trasmissione.
     ticket: String,
     only: Vec<String>,
+    /// PIN del link aperto a tutti, se chi trasmette lo ha acceso. Ogni volta è nuovo.
+    link: Option<String>,
     /// Chi riceve il video, con quanti collegamenti.
     watching: HashMap<u32, usize>,
     live: bool,
@@ -223,6 +225,7 @@ impl Inner {
             ask,
             Ask::Leave { .. }
                 | Ask::Mic { on: false, .. }
+                | Ask::OpenLink { on: false, .. }
                 | Ask::LetControl { person: None, .. }
                 | Ask::Point { .. }
                 | Ask::Input { .. }
@@ -264,9 +267,28 @@ impl Inner {
                     key: key.clone(),
                 };
                 let since = Instant::now();
-                let live = Live { org, device, key, ticket, only, watching: HashMap::new(), live: false, since, share };
+                let live = Live {
+                    org,
+                    device,
+                    key,
+                    ticket,
+                    only,
+                    link: None,
+                    watching: HashMap::new(),
+                    live: false,
+                    since,
+                    share,
+                };
                 self.shares.insert(live.share.id, live);
                 self.send(id, &reply);
+            }
+            Ask::OpenLink { share, on } if owner(&share) => {
+                let l = self.shares.get_mut(&share).unwrap();
+                l.link = on.then(|| l.link.take().unwrap_or_else(secret));
+                let pin = l.link.clone();
+                for to in self.owners(share) {
+                    self.send(to, &Tell::Link { share, pin: pin.clone() });
+                }
             }
             Ask::Join { share } if visible(&share) && !joined(&share) => {
                 self.sessions.get_mut(&id).unwrap().joined.insert(share, false);
@@ -380,6 +402,13 @@ impl Team {
         let i = self.inner.lock().unwrap();
         let t = i.tickets.get(ticket).filter(|t| t.valid(self.linger))?;
         i.shares.values().find(|l| l.share.room == room && l.visible(&t.org, &t.me)).map(|_| t.me.id)
+    }
+
+    /// Vero finché questo è il PIN del link aperto a tutti.
+    pub fn welcomes(&self, room: &str, pin: &str) -> bool {
+        let i = self.inner.lock().unwrap();
+        let l = i.shares.values().find(|l| l.live && l.share.room == room);
+        l.and_then(|l| l.link.as_ref()).is_some_and(|k| crate::room::same(k, pin))
     }
 
     pub fn watching(&self, room: &str, person: u32, on: bool) {

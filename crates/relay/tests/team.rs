@@ -385,3 +385,37 @@ async fn un_provider_che_non_e_zitadel() {
         tell(&mut ws, |m| matches!(m, Tell::Error { again: false, .. })).await;
     }
 }
+
+#[tokio::test]
+async fn link_aperto_a_tutti_finche_chi_trasmette_vuole() {
+    let (addr, fake) = start(None).await;
+    let (mut anna, _) = window(&addr, &fake, "anna").await;
+    let (mut bruno, _) = window(&addr, &fake, "bruno").await;
+    let (share, _video) = go_live(&addr, &mut anna, vec![]).await;
+    let room = shares(&mut bruno, |s| !s.is_empty()).await[0].room.clone();
+    let pin = async |ws: &mut Socket, on: bool| {
+        ask(ws, Ask::OpenLink { share, on }).await;
+        match tell(ws, |m| matches!(m, Tell::Link { .. })).await {
+            Tell::Link { pin, .. } => pin,
+            _ => unreachable!(),
+        }
+    };
+    assert!(connect(&addr, Role::Viewer, &room, "", "").await.is_err());
+
+    // Solo chi trasmette può aprirlo, e gli altri non lo ricevono.
+    ask(&mut bruno, Ask::OpenLink { share, on: true }).await;
+    silent(&mut bruno, |m| m.to_string().contains("link")).await;
+    let first = pin(&mut anna, true).await.unwrap();
+    assert_eq!(pin(&mut anna, true).await.as_ref(), Some(&first));
+    let guest = connect(&addr, Role::Viewer, &room, &first, "").await.unwrap();
+    // Il link fa guardare, non trasmettere.
+    assert!(connect(&addr, Role::Publisher, &room, &first, "").await.is_err());
+
+    assert_eq!(pin(&mut anna, false).await, None);
+    closes(guest, "chi guarda dal link").await;
+    assert!(connect(&addr, Role::Viewer, &room, &first, "").await.is_err());
+    let second = pin(&mut anna, true).await.unwrap();
+    assert_ne!(first, second);
+    assert!(connect(&addr, Role::Viewer, &room, &first, "").await.is_err());
+    connect(&addr, Role::Viewer, &room, &second, "").await.unwrap();
+}

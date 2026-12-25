@@ -168,6 +168,66 @@ for (const codec of ["Riquadri", "H.264", "MJPEG"]) {
   });
 }
 
+await test("audio del computer: stereo, solo se chi guarda lo vuole", async () => {
+  const demo = await open(base);
+  await demo.evaluate(async () => {
+    const ws = new WebSocket(location.origin.replace("http", "ws") + "/ws?role=publisher");
+    const says = [];
+    ws.onmessage = (m) => says.push(String(m.data));
+    await new Promise((r) => (ws.onopen = r));
+    ws.send(JSON.stringify({ t: "hello", version: 1, role: "publisher", room: "suono", pin: "12", key: "", owner: "" }));
+    ws.send(JSON.stringify({ t: "status", state: "live" }));
+    let seq = 0;
+    const enc = new AudioEncoder({
+      error: (e) => console.error(e),
+      output: (c) => {
+        const b = new Uint8Array(8 + c.byteLength);
+        b[0] = 2;
+        new DataView(b.buffer).setUint32(4, seq++, true);
+        c.copyTo(b.subarray(8));
+        ws.send(b);
+      },
+    });
+    enc.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 });
+    // Suona solo a sinistra: a destra non deve arrivare nulla.
+    let n = 0;
+    setInterval(() => {
+      const f = new Float32Array(1920);
+      for (let i = 0; i < 960; i++) f[i] = 0.4 * Math.sin((2 * Math.PI * 440 * (n + i)) / 48000);
+      const d = new AudioData({ format: "f32-planar", sampleRate: 48000, numberOfFrames: 960, numberOfChannels: 2, timestamp: (n / 48) * 1000, data: f });
+      n += 960;
+      enc.encode(d);
+      d.close();
+    }, 20);
+  });
+  const page = await (await browser.newContext()).newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.addInitScript(() => {
+    window.heard = [];
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...a) {
+      const peak = (c) => Math.max(...this.buffer.getChannelData(c).map(Math.abs));
+      window.heard.push([this.buffer.numberOfChannels, peak(0), this.buffer.numberOfChannels > 1 ? peak(1) : 0]);
+      return start.apply(this, a);
+    };
+  });
+  await page.goto(`${base}/#stanza=suono&pin=12`);
+  await page.waitForSelector("#sound:not([hidden])");
+  await sleep(300);
+  assert.equal(await page.evaluate(() => heard.length), 0, "suona senza permesso");
+  await page.click("#sound");
+  await page.waitForFunction(() => heard.length > 40);
+  const [channels, left, right] = await page.evaluate(() => heard.at(-1));
+  assert.equal(channels, 2);
+  assert.ok(left > 0.3 && right < 0.05, `${left} ${right}`);
+  await page.click("#sound");
+  await sleep(200);
+  const n = await page.evaluate(() => heard.length);
+  await sleep(400);
+  assert.equal(await page.evaluate(() => heard.length), n, "spento deve tacere");
+  await demo.close();
+});
+
 await test("telefono: niente scorrimento laterale, regolazioni coerenti", async () => {
   const page = await open(base, { viewport: { width: 360, height: 740 }, deviceScaleFactor: 2 });
   await page.click("summary");
@@ -246,6 +306,19 @@ await test("team: accesso, apertura automatica, voce, puntatore", async () => {
   await anna.waitForFunction(() => /Bruno/.test(document.getElementById("pointers").textContent));
   if (shots) await anna.screenshot({ path: `${shots}/team-onda.png` });
   if (shots) await bruno.screenshot({ path: `${shots}/team-guarda.png` });
+
+  // Il link aperto a tutti: senza account si vede, spento non più.
+  await anna.click("#open");
+  await anna.waitForSelector("#copy:not([hidden])");
+  const guest = await open(await anna.evaluate(() => location.href));
+  await waitPicture(guest);
+  assert.ok(!(await guest.isVisible("#mic")) && !(await guest.isVisible("#control")));
+  if (shots) await anna.screenshot({ path: `${shots}/link-aperto.png` });
+  await anna.click("#open");
+  await guest.waitForSelector("#notice:not([hidden])", { timeout: 10000 });
+  assert.match(await guest.textContent("#notice"), /non hai accesso/);
+  await guest.close();
+  await waitPicture(bruno);
 
   await anna.click("#leave");
   await bruno.waitForSelector("#home:not([hidden])");

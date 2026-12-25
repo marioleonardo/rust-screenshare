@@ -188,3 +188,8 @@ pub fn psnr(a: &Frame, b: &Frame) -> f64 {
     let mse = sum as f64 / (a.width as f64 * a.height as f64 * 3.0);
     10.0 * (255.0f64 * 255.0 / mse).log10()
 }
+
+/// Un'immagine JPEG qualsiasi, per esempio di una webcam.
+pub fn jpeg(data: &[u8]) -> Result<Frame> {
+    mjpeg::open(data)
+}

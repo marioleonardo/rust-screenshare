@@ -67,6 +67,8 @@ pub struct State {
     pub talking: HashMap<(u32, u32), Instant>,
     pub granted: Option<Granted>,
     pub refused: Option<String>,
+    /// PIN dei link aperti a tutti, per trasmissione.
+    pub links: HashMap<u32, String>,
     /// Un'altra finestra è aperta su questo computer (solo per l'agente).
     pub window: bool,
     /// Trasmissione per cui il microfono è aperto.
@@ -436,6 +438,7 @@ fn news(shared: &Shared, m: Tell) {
             s.requests.retain(|r| live(r.share));
             s.pointers.retain(|k, _| live(k.0));
             s.talking.retain(|k, _| live(k.0));
+            s.links.retain(|k, _| live(*k));
             shared.joined.lock().unwrap().retain(|j| live(*j));
             // Chi aveva il controllo e se n'è andato deve richiederlo.
             let had = |list: &[Share], a: (u32, u32)| list.iter().any(|x| x.id == a.0 && x.control == Some(a.1));
@@ -451,6 +454,12 @@ fn news(shared: &Shared, m: Tell) {
             (s.shares, s.listed) = (shares, true);
         }
         Tell::Granted { share, room, pin, key } => s.granted = Some(Granted { share, room, pin, key }),
+        Tell::Link { share, pin: Some(pin) } => {
+            s.links.insert(share, pin);
+        }
+        Tell::Link { share, pin: None } => {
+            s.links.remove(&share);
+        }
         Tell::Refused { message } => s.refused = Some(message),
         Tell::Window { open } => s.window = open,
         Tell::VoiceAsked { share, by } => request(s, Request { share, by, wants: Wants::Voice }),

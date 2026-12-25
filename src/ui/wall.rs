@@ -154,10 +154,12 @@ impl Wall {
         }
         let Ok(server) = crate::login::base(&l.server) else { return };
         l.join(s.id, listen);
+        let receiver = Receiver::start(server, s.room.clone(), s.pin.clone(), waker(ctx));
+        receiver.listen(listen);
         self.tiles.push(Tile {
             share: s.id,
             title: format!("{}: {}", s.by.name, s.title),
-            receiver: Receiver::start(server, s.room.clone(), s.pin.clone(), waker(ctx)),
+            receiver,
             picture: Picture::default(),
         });
     }
@@ -229,8 +231,11 @@ impl Wall {
         };
         mic(ui, l, s, id);
         let mut listen = l.listening(id);
-        if ui.toggle_value(&mut listen, "Audio").on_hover_text("Senti chi parla").clicked() {
+        if ui.toggle_value(&mut listen, "Audio").on_hover_text("Senti chi parla e il suo computer").clicked() {
             l.listen(id, listen);
+            if let Some(t) = self.tiles.iter().find(|t| t.share == id) {
+                t.receiver.listen(listen);
+            }
         }
         let now = ui.input(|i| i.time);
         if control {

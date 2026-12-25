@@ -16,6 +16,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Il tuo microfono è chiuso** finché non lo apri tu. Gli altri possono solo invitarti a parlare. Quando è aperto, una barra rossa lo dice sempre.
 - **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, e si riprendono con un clic.
 - Più schermi insieme, schermi per alcuni soltanto, puntatori col nome, frecce e cerchi di chi guarda.
+- **Link aperto a tutti**: mentre trasmetti puoi crearne uno per chi non ha un account. Chi lo apre guarda e basta; spegnendolo smette subito di valere.
 - Attivando l'attesa a finestra chiusa resta solo un'icona: sul nostro Linux di prova 0 ms di CPU in un minuto e circa 3 MB di memoria propria.
 
 ## In due, senza server in mezzo
@@ -34,6 +35,25 @@ Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si p
 Con Tailscale si può fare anche senza alcun server: l'app mostra il link da usare nella vostra rete.
 
 Su Linux servono `libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl-dev libgbm-dev libasound2-dev cmake nasm`.
+
+## Audio e webcam
+
+Prima o durante la trasmissione puoi aggiungere l'audio del computer e la webcam, in un angolo o a tutto schermo. Il microfono resta a parte, chiuso finché non lo apri. Nel browser l'audio parte quando chi guarda preme **Attiva audio**. Pausa e Oscura fermano anche il suono.
+
+Per l'audio è scelto Opus a 96 kbps. Stessa musica sintetica per tutti:
+
+| | Banda | CPU (di un core) | Suono rispetto al rumore |
+|---|---|---|---|
+| Opus 64 | 68 kbps | 0,8% | 15 dB |
+| **Opus 96** | 99 kbps | 0,8% | 19 dB |
+| Opus 128 | 131 kbps | 0,9% | 22 dB |
+| AAC 96 | 99 kbps | 2,2% | 16 dB |
+| MP3 96 | 96 kbps | 1,4% | 19 dB |
+| Vorbis 128 | 94 kbps | 1,3% | 22 dB |
+
+Vorbis qui misura meglio a parità di banda, ma non è pensato per il tempo reale e Opus regge i pacchetti persi. Dagli altoparlanti di chi trasmette a quelli di chi guarda passano circa 105 ms sulla stessa macchina. Con 20 ms di scorta in meno se ne guadagnavano pochi e si sentivano buchi. Si rifà con `python3 scripts/audio.py`.
+
+La webcam finta, sopra a uno schermo in cui si scrive, porta Riquadri a 1,6 Mbps e H.264 a meno di 0,1. Con la webcam conviene H.264.
 
 ## Quale modulo
 
@@ -80,6 +100,8 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 
 - Provato dal vivo solo su Linux e nel browser. Su Windows e macOS la CI prova test e cattura dello schermo; voce, icona e controllo remoto vanno provati su macchine vere.
 - L'accesso è provato con Zitadel 4.23. Gli altri provider seguono lo stesso standard ma non sono provati; quelli che per le app desktop vogliono un segreto, come Google, non funzionano.
+- L'audio del computer è provato con PulseAudio; su macOS serve la versione 14.6 o successiva. La webcam è provata solo con una finta. Trasmettendo dal browser non ci sono né audio del computer né webcam.
+- Mentre un collega parla l'audio del computer tace, o si sentirebbe da solo.
 - Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.
@@ -95,6 +117,6 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 ```sh
 cargo test --workspace --exclude web                          # tutto tranne il browser
 xvfb-run cargo test --test capture -- --ignored               # cattura vera
-sudo tests/rete/nat.sh <cartella>                             # router simulati; tailscale.sh per Tailscale
+sudo tests/rete/nat.sh <cartella>                             # router simulati; tailscale.sh per Tailscale, audio.sh per l'audio
 cargo build --release -p relay -p fakeoidc --bins --features relay/native && node crates/web/e2e/e2e.mjs
 ```

@@ -8,6 +8,10 @@ pub const HEADER: usize = 20;
 /// Oltre questa misura un messaggio viene rifiutato.
 pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const VIDEO: u8 = 1;
+const SOUND: u8 = 2;
+const SOUND_HEADER: usize = 8;
+/// Un pacchetto da 20 ms dell'audio del computer.
+pub const MAX_SOUND: usize = 1500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoHeader {
@@ -45,6 +49,19 @@ pub fn unpack(b: &[u8]) -> Result<(VideoHeader, &[u8])> {
     };
     crate::check_size(head.width, head.height)?;
     Ok((head, &b[HEADER..]))
+}
+
+/// Audio del computer di chi trasmette: Opus stereo.
+pub fn pack_sound(seq: u32, opus: &[u8]) -> Vec<u8> {
+    let mut b = vec![SOUND, 0, 0, 0];
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.extend_from_slice(opus);
+    b
+}
+
+pub fn unpack_sound(b: &[u8]) -> Option<(u32, &[u8])> {
+    let ok = b.len() > SOUND_HEADER && b.len() <= SOUND_HEADER + MAX_SOUND && b[0] == SOUND;
+    ok.then(|| (u32::from_le_bytes(b[4..8].try_into().unwrap()), &b[SOUND_HEADER..]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

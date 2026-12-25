@@ -184,6 +184,10 @@ impl Meter {
         self.bytes += bytes;
     }
 
+    pub fn sound(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+
     pub fn tick(&mut self) -> Option<String> {
         let t = now();
         let secs = (t - self.since) / 1000.0;

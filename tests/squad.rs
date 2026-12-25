@@ -108,7 +108,17 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
             .await
         });
         let target = Target::Test(video::synth::Scene::Scroll);
-        let cfg = Config { target, params: Default::default(), room, pin, server: Some(addr.clone()), key, port: 0 };
+        let cfg = Config {
+            target,
+            params: Default::default(),
+            room,
+            pin,
+            server: Some(addr.clone()),
+            key,
+            port: 0,
+            sound: false,
+            camera: None,
+        };
         (share, Caster::start(cfg, Arc::new(|| {})))
     };
     let (share, first) = cast("Codice");
@@ -148,5 +158,26 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
 
     drop((first, second));
     sees(&mut h, "Nessuno sta trasmettendo.");
+
+    // Dal team si può dare un link anche a chi non ha un account.
+    click(&mut h, "Trasmetti");
+    if h.query_by_value("Schermata di prova").is_none() {
+        sees(&mut h, "Aggiorna");
+        h.get_all_by_role(eframe::egui::accesskit::Role::ComboBox).next().unwrap().click();
+        click(&mut h, "Schermata di prova");
+    }
+    click(&mut h, "Inizia a trasmettere");
+    sees(&mut h, "In onda, non guarda ancora nessuno");
+    assert!(h.query_by_label("Copia link").is_none(), "il link nasce spento");
+    click(&mut h, "Link aperto a tutti");
+    sees(&mut h, "Copia link");
+    shot(&mut h, "link-aperto");
+    click(&mut h, "Link aperto a tutti");
+    for _ in 0..100 {
+        h.run_ok();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(h.query_by_label("Copia link").is_none());
+    click(&mut h, "Ferma");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 use video::proto::{Msg, State};
 
-/// Frame tenuti in memoria per stanza, condivisi tra tutti gli spettatori.
-const BACKLOG: usize = 64;
+/// Messaggi tenuti in memoria per stanza, condivisi tra tutti gli spettatori.
+const BACKLOG: usize = 128;
 /// Una sola immagine completa al secondo, anche se la chiedono in mille.
 const KEY_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub enum Out {
     Video { key: bool, data: Bytes },
+    Sound(Bytes),
     Text(Utf8Bytes),
     End,
 }

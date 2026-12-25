@@ -1,12 +1,11 @@
 //! La voce: Opus a 24 kbps, un pacchetto ogni 20 ms, niente quando si tace.
 //! Gli altoparlanti si accendono quando qualcuno parla; il microfono solo quando lo decide chi lo usa.
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use crate::audio::{self, Device};
 use sonora::config::{EchoCanceller, GainController2, HighPassFilter, NoiseSuppression};
 use sonora::{AudioProcessing, StreamConfig};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -203,126 +202,6 @@ impl Mouth {
     }
 }
 
-/// Cambio di frequenza lineare, sufficiente per la voce.
-struct Resampler {
-    step: f64,
-    at: f64,
-    last: f32,
-}
-
-impl Resampler {
-    fn new(from: u32, to: u32) -> Self {
-        Self { step: from as f64 / to as f64, at: 0.0, last: 0.0 }
-    }
-
-    fn run(&mut self, input: &[f32], out: &mut impl Extend<f32>) {
-        if self.step == 1.0 {
-            return out.extend(input.iter().copied());
-        }
-        while (self.at as usize) < input.len() {
-            let i = self.at as usize;
-            let a = if i == 0 { self.last } else { input[i - 1] };
-            let t = self.at.fract() as f32;
-            out.extend([a + (input[i] - a) * t]);
-            self.at += self.step;
-        }
-        self.at -= input.len() as f64;
-        self.last = input.last().copied().unwrap_or(self.last);
-    }
-}
-
-type Ring = Arc<Mutex<VecDeque<f32>>>;
-
-struct Device {
-    _stream: cpal::Stream,
-    ring: Ring,
-    rate: u32,
-    resampler: Resampler,
-    broken: Arc<AtomicBool>,
-}
-
-/// 48 kHz se il dispositivo li sa fare, altrimenti la sua frequenza.
-fn pick(all: impl Iterator<Item = cpal::SupportedStreamConfigRange>) -> Option<cpal::SupportedStreamConfig> {
-    use SampleFormat::*;
-    let mut best: Vec<_> = all.filter(|c| matches!(c.sample_format(), F32 | I16 | I32 | U16)).collect();
-    best.sort_by_key(|c| {
-        let has = c.min_sample_rate() <= RATE && RATE <= c.max_sample_rate();
-        (!has, c.sample_format() != F32, c.sample_format() != I16, c.channels())
-    });
-    let c = best.into_iter().next()?;
-    let rate = RATE.clamp(c.min_sample_rate(), c.max_sample_rate());
-    Some(c.with_sample_rate(rate))
-}
-
-fn speakers() -> Result<Device, Error> {
-    let d = cpal::default_host().default_output_device().ok_or("nessun altoparlante")?;
-    let c = pick(d.supported_output_configs()?).ok_or("altoparlante non utilizzabile")?;
-    fn build<T: SizedSample + FromSample<f32>>(
-        d: &cpal::Device,
-        c: cpal::StreamConfig,
-        ring: Ring,
-        broken: Arc<AtomicBool>,
-    ) -> Result<cpal::Stream, Error> {
-        let n = c.channels as usize;
-        let play = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let mut r = ring.lock().unwrap();
-            for f in out.chunks_mut(n) {
-                f.fill(T::from_sample(r.pop_front().unwrap_or(0.0)));
-            }
-        };
-        Ok(d.build_output_stream(c, play, move |_| broken.store(true, Relaxed), None)?)
-    }
-    let (ring, broken) = (Ring::default(), Arc::default());
-    let (r, b, f) = (Arc::clone(&ring), Arc::clone(&broken), c.sample_format());
-    let rate = c.sample_rate();
-    let c = c.config();
-    let stream = match f {
-        SampleFormat::F32 => build::<f32>(&d, c, r, b),
-        SampleFormat::I16 => build::<i16>(&d, c, r, b),
-        SampleFormat::I32 => build::<i32>(&d, c, r, b),
-        _ => build::<u16>(&d, c, r, b),
-    }?;
-    stream.play()?;
-    Ok(Device { _stream: stream, ring, rate, resampler: Resampler::new(RATE, rate), broken })
-}
-
-fn microphone() -> Result<Device, Error> {
-    let d = cpal::default_host().default_input_device().ok_or("nessun microfono")?;
-    let c = pick(d.supported_input_configs()?).ok_or("microfono non utilizzabile")?;
-    fn build<T: SizedSample>(
-        d: &cpal::Device,
-        c: cpal::StreamConfig,
-        ring: Ring,
-        broken: Arc<AtomicBool>,
-    ) -> Result<cpal::Stream, Error>
-    where
-        f32: FromSample<T>,
-    {
-        let n = c.channels as usize;
-        let max = c.sample_rate as usize;
-        let take = move |data: &[T], _: &cpal::InputCallbackInfo| {
-            let mut r = ring.lock().unwrap();
-            r.extend(data.chunks(n).map(|f| f.iter().map(|v| f32::from_sample(*v)).sum::<f32>() / n as f32));
-            while r.len() > max {
-                r.pop_front();
-            }
-        };
-        Ok(d.build_input_stream(c, take, move |_| broken.store(true, Relaxed), None)?)
-    }
-    let (ring, broken) = (Ring::default(), Arc::default());
-    let (r, b, f) = (Arc::clone(&ring), Arc::clone(&broken), c.sample_format());
-    let rate = c.sample_rate();
-    let c = c.config();
-    let stream = match f {
-        SampleFormat::F32 => build::<f32>(&d, c, r, b),
-        SampleFormat::I16 => build::<i16>(&d, c, r, b),
-        SampleFormat::I32 => build::<i32>(&d, c, r, b),
-        _ => build::<u16>(&d, c, r, b),
-    }?;
-    stream.play()?;
-    Ok(Device { _stream: stream, ring, rate, resampler: Resampler::new(rate, RATE), broken })
-}
-
 enum Do {
     Play { share: u32, by: u32, seq: u16, data: Vec<u8> },
     Forget(u32),
@@ -393,6 +272,8 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
     let mut mic: Option<(Device, Mouth, VecDeque<f32>)> = None;
     let mut last = Instant::now();
     let mut retry = Instant::now();
+    // Voci uscite dagli altoparlanti, da togliere dal microfono.
+    let mut far = VecDeque::new();
     loop {
         // Se nessuno parla questo thread dorme e basta.
         let first = if out.is_some() || mic.is_some() {
@@ -413,7 +294,7 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
                     last = Instant::now();
                     mixer.push(share, by, seq, &data);
                     if out.is_none() && retry <= last {
-                        match speakers() {
+                        match audio::speakers(1) {
                             Ok(d) => out = Some(d),
                             Err(e) => {
                                 retry = last + REST;
@@ -424,9 +305,9 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
                     }
                 }
                 Do::Forget(share) => mixer.forget(share),
-                Do::Mic(false) => mic = None,
+                Do::Mic(false) => (mic, *audio::HEARD.lock().unwrap()) = (None, None),
                 Do::Mic(true) if mic.is_none() => {
-                    let open = || Ok::<_, Error>((microphone()?, Mouth::new()?, VecDeque::new()));
+                    let open = || Ok::<_, Error>((audio::microphone()?, Mouth::new()?, VecDeque::new()));
                     match open() {
                         Ok(m) => (mic, status.lock().unwrap().error) = (Some(m), None),
                         Err(e) => {
@@ -454,8 +335,9 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
             // Circa 40 ms pronti da suonare.
             while o.ring.lock().unwrap().len() < o.rate as usize / 25 {
                 let Some(v) = mixer.pull() else { break };
-                if let Some((_, mouth, _)) = &mut mic {
-                    v.chunks(TEN_MS).for_each(|t| mouth.heard(t));
+                audio::talking();
+                if mic.is_some() {
+                    far.extend(v.iter().copied());
                 }
                 let mut ready = Vec::with_capacity(v.len() + 8);
                 o.resampler.run(&v, &mut ready);
@@ -463,6 +345,12 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
             }
         }
         if let Some((d, mouth, waiting)) = &mut mic {
+            let mut near = audio::HEARD.lock().unwrap();
+            let near = near.get_or_insert_default();
+            for _ in 0..far.len().max(near.len()) / TEN_MS {
+                let mut next = || far.pop_front().unwrap_or(0.0) + near.pop_front().unwrap_or(0.0);
+                mouth.heard(&std::array::from_fn::<f32, TEN_MS, _>(|_| next()));
+            }
             let raw: Vec<f32> = d.ring.lock().unwrap().drain(..).collect();
             d.resampler.run(&raw, waiting);
             while waiting.len() >= TEN_MS {
@@ -597,7 +485,7 @@ mod tests {
     #[test]
     fn cambio_di_frequenza() {
         for (from, to) in [(44_100, 48_000), (48_000, 44_100), (16_000, 48_000), (48_000, 48_000)] {
-            let mut r = Resampler::new(from, to);
+            let mut r = crate::audio::Resampler::new(from, to, 1);
             let input: Vec<f32> =
                 (0..from).map(|i| (i as f32 / from as f32 * 440.0 * std::f32::consts::TAU).sin()).collect();
             let mut out = Vec::new();

@@ -21,6 +21,16 @@ pub fn decompress(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
     Ok(px)
 }
 
+pub fn open(data: &[u8]) -> Result<Frame> {
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(4096);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), opts.set_max_height(4096));
+    let rgba = dec.decode().map_err(|e| format!("jpeg: {e:?}"))?;
+    let (w, h) = dec.dimensions().ok_or("jpeg senza misure")?;
+    let f = Frame { width: w as u32, height: h as u32, rgba };
+    f.check()?;
+    Ok(f)
+}
+
 pub struct MjpegEncoder {
     params: Params,
     last: Frame,

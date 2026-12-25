@@ -10,10 +10,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{interval, sleep, timeout};
-use video::proto::{unpack, Msg, Role, State, VERSION};
+use video::proto::{unpack, unpack_sound, Msg, Role, State, VERSION};
 
 /// Oltre questo ritardo uno spettatore salta alla prossima immagine completa.
 const MAX_QUEUE: usize = 12;
+/// Con l'audio ci sono 50 messaggi in più al secondo.
+const WITH_SOUND: usize = 32;
 const PING: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(30);
 
@@ -87,11 +89,12 @@ pub async fn run(app: Arc<App>, mut ws: WebSocket, ip: IpAddr, publishing: bool,
                 return refuse(ws, "nessuna trasmissione con questo nome").await;
             };
             let member = app.team.admits(&room, &pin);
-            if app.team.owns(&room) && member.is_none() {
+            let guest = member.is_none() && app.team.welcomes(&room, &pin);
+            if app.team.owns(&room) && member.is_none() && !guest {
                 // Il PIN qui è un segreto lungo: non serve bloccare chi arriva con uno scaduto.
                 return refuse(ws, "non hai accesso a questo schermo").await;
             }
-            if member.is_none() && !same(&r.pin, &pin) {
+            if member.is_none() && !guest && !same(&r.pin, &pin) {
                 if !trusted {
                     app.gate.failed(ip);
                 }
@@ -104,18 +107,21 @@ pub async fn run(app: Arc<App>, mut ws: WebSocket, ip: IpAddr, publishing: bool,
                 r.changed.notify_one();
                 if let Some(p) = member {
                     app.team.watching(&room, p, true);
-                    let lost = async {
-                        while app.team.admits(&room, &pin).is_some() {
-                            sleep(ACCESS).await;
-                        }
-                    };
-                    tokio::select! {
-                        _ = viewer(&app, ws, &r) => {}
-                        _ = lost => {}
+                }
+                let lost = async {
+                    while match guest {
+                        true => app.team.welcomes(&room, &pin),
+                        false => member.is_none() || app.team.admits(&room, &pin).is_some(),
+                    } {
+                        sleep(ACCESS).await;
                     }
+                };
+                tokio::select! {
+                    _ = viewer(&app, ws, &r) => {}
+                    _ = lost => {}
+                }
+                if let Some(p) = member {
                     app.team.watching(&room, p, false);
-                } else {
-                    viewer(&app, ws, &r).await;
                 }
                 r.viewers.fetch_sub(1, Relaxed);
                 r.changed.notify_one();
@@ -207,6 +213,9 @@ pub(crate) fn forward(app: &App, room: &Room, data: Bytes) {
     if let Ok((head, _)) = unpack(&data) {
         app.metrics.bytes_in.fetch_add(data.len() as u64, Relaxed);
         let _ = room.tx.send(Out::Video { key: head.key, data });
+    } else if unpack_sound(&data).is_some() {
+        app.metrics.bytes_in.fetch_add(data.len() as u64, Relaxed);
+        let _ = room.tx.send(Out::Sound(data));
     }
 }
 
@@ -223,6 +232,7 @@ async fn viewer(app: &App, ws: WebSocket, room: &Room) {
     }
     room.key_wanted.notify_one();
     let mut waiting = true;
+    let mut sound: Option<Instant> = None;
     let mut ping = interval(PING);
     let mut heard = Instant::now();
     // Chi resta sempre indietro chiede sempre meno, per non pesare sugli altri.
@@ -231,13 +241,14 @@ async fn viewer(app: &App, ws: WebSocket, room: &Room) {
     // Quante volte ha detto dove si trova, per ogni incontro.
     let mut said = (String::new(), 0);
     loop {
+        let limit = if sound.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) { WITH_SOUND } else { MAX_QUEUE };
         let message = tokio::select! {
             f = frames.recv() => match f {
                 Ok(Out::Video { key, data }) => {
-                    if !waiting && frames.len() > MAX_QUEUE {
+                    if !waiting && frames.len() > limit {
                         waiting = true;
                     }
-                    if waiting && !(key && frames.len() <= MAX_QUEUE) {
+                    if waiting && !(key && frames.len() <= limit) {
                         app.metrics.skipped.fetch_add(1, Relaxed);
                         if asked.elapsed() > patience {
                             room.key_wanted.notify_one();
@@ -248,6 +259,12 @@ async fn viewer(app: &App, ws: WebSocket, room: &Room) {
                     }
                     waiting = false;
                     app.metrics.frames_out.fetch_add(1, Relaxed);
+                    app.metrics.bytes_out.fetch_add(data.len() as u64, Relaxed);
+                    Message::Binary(data)
+                }
+                Ok(Out::Sound(data)) => {
+                    sound = Some(Instant::now());
+                    if frames.len() > limit { continue }
                     app.metrics.bytes_out.fetch_add(data.len() as u64, Relaxed);
                     Message::Binary(data)
                 }

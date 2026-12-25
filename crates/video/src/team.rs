@@ -114,6 +114,11 @@ pub enum Ask {
         #[serde(default)]
         only: Vec<String>,
     },
+    /// Apre o chiude il link per chi non è del team. Solo chi trasmette.
+    OpenLink {
+        share: u32,
+        on: bool,
+    },
     Join {
         share: u32,
     },
@@ -177,6 +182,11 @@ pub enum Tell {
         room: String,
         pin: String,
         key: String,
+    },
+    /// Il PIN del link aperto a tutti, o None se è chiuso. Lo riceve solo chi trasmette.
+    Link {
+        share: u32,
+        pin: Option<String>,
     },
     Refused {
         message: String,

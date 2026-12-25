@@ -20,7 +20,8 @@ pub struct View {
     link: String,
     /// Lo stesso, per chi è nella stessa rete Tailscale.
     tailscale: Option<String>,
-    /// Trasmissione del team, se lo è: niente link, la vede chi può.
+    pub cameras: Vec<(String, String)>,
+    /// Trasmissione del team, se lo è: la vede chi può, più chi ha il link se lo si apre a tutti.
     pub team: Option<u32>,
     pointers: Vec<super::wall::Pointer>,
     qr: Option<egui::TextureHandle>,
@@ -64,6 +65,7 @@ impl View {
             address,
             link,
             tailscale,
+            cameras: Vec::new(),
             team: None,
             pointers: Vec::new(),
             picture: Picture::default(),
@@ -117,6 +119,16 @@ impl View {
                 if ui.max_rect().width() < 640.0 {
                     ui.end_row();
                 }
+                let mut sound = self.caster.sound();
+                if ui.toggle_value(&mut sound, "Audio del computer").clicked() {
+                    self.caster.set_sound(sound);
+                }
+                if !self.cameras.is_empty() {
+                    let mut now = self.caster.camera();
+                    if super::home::camera_menu(ui, &self.cameras, &mut now) {
+                        self.caster.set_camera(now);
+                    }
+                }
                 ui.label(match (&s.phase, state) {
                     (Phase::Connecting, _) => "Collegamento…".to_string(),
                     (Phase::Retrying(_), _) => "Connessione persa, riprovo…".to_string(),
@@ -134,6 +146,9 @@ impl View {
             });
             ui.add_space(6.0);
         });
+        if let Some(n) = &s.notice {
+            egui::Panel::top("avviso").show(ui, |ui| alert(ui, n));
+        }
         if let Some(n) = next.filter(|n| *n != state) {
             self.caster.set_state(n);
             ctx.request_repaint();
@@ -147,9 +162,15 @@ impl View {
             self.pointers = super::wall::pointers(&s, id);
             egui::Panel::top("squadra").show(ui, |ui| super::wall::sharing(ui, l, &s, id));
         }
+        let open = lobby.zip(self.team).and_then(|(l, id)| l.state().links.get(&id).cloned());
+        let link = open.map_or(String::new(), |pin| relay::client::page_url(&self.server(), &self.config.room, &pin));
+        if self.team.is_some() && link != self.link {
+            self.qr = qr(&ctx, &link).filter(|_| !link.is_empty());
+            self.link = link;
+        }
         let wide = ui.available_width() > 720.0;
         let side = |v: &mut Self, ui: &mut egui::Ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| v.side(ui, &s));
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| v.side(ui, &s, lobby));
         };
         if wide {
             egui::Panel::right("dettagli").resizable(false).exact_size(250.0).show(ui, |ui| side(self, ui));
@@ -161,12 +182,32 @@ impl View {
         None
     }
 
-    fn side(&mut self, ui: &mut egui::Ui, s: &crate::caster::Status) {
+    fn server(&self) -> String {
+        self.config.server.clone().unwrap_or_default()
+    }
+
+    /// Per far vedere uno schermo del team anche a chi non ha un account.
+    fn open_link(&mut self, ui: &mut egui::Ui, l: &Lobby, share: u32) {
+        let mut on = !self.link.is_empty();
+        let hint = "Chiunque abbia il link vede lo schermo, senza account. Spegnendolo smette subito di valere.";
+        if ui.checkbox(&mut on, "Link aperto a tutti").on_hover_text(hint).clicked() {
+            l.ask(video::team::Ask::OpenLink { share, on });
+        }
+        if !self.link.is_empty() {
+            ui.weak("Chiunque abbia il link può guardare.");
+            self.share_link(ui);
+        }
+    }
+
+    fn side(&mut self, ui: &mut egui::Ui, s: &crate::caster::Status, lobby: Option<&Lobby>) {
         ui.add_space(8.0);
         ui.spacing_mut().interact_size.y = 20.0;
         ui.spacing_mut().item_spacing.y = 6.0;
         if self.team.is_none() {
             self.invite(ui);
+            ui.separator();
+        } else if let Some((l, id)) = lobby.zip(self.team) {
+            self.open_link(ui, l, id);
             ui.separator();
         }
         ui.strong("Andamento");
@@ -190,16 +231,7 @@ impl View {
     fn invite(&mut self, ui: &mut egui::Ui) {
         ui.strong("Per guardare");
         ui.label("Apri il link nel browser, o inquadra il codice.");
-        if let Some(q) = &self.qr {
-            ui.image((q.id(), egui::Vec2::splat(170.0)));
-        }
-        let now = ui.input(|i| i.time);
-        let fresh = self.copied.is_some_and(|t| now - t < 2.0);
-        if ui.button(if fresh { "Copiato" } else { "Copia link" }).clicked() {
-            ui.ctx().copy_text(self.link.clone());
-            self.copied = Some(now);
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
-        }
+        self.share_link(ui);
         if let Some(t) = &self.tailscale {
             if ui
                 .button("Copia link per Tailscale")
@@ -220,6 +252,19 @@ impl View {
                 ui.end_row();
             }
         });
+    }
+
+    fn share_link(&mut self, ui: &mut egui::Ui) {
+        if let Some(q) = &self.qr {
+            ui.image((q.id(), egui::Vec2::splat(170.0)));
+        }
+        let now = ui.input(|i| i.time);
+        let fresh = self.copied.is_some_and(|t| now - t < 2.0);
+        if ui.button(if fresh { "Copiato" } else { "Copia link" }).clicked() {
+            ui.ctx().copy_text(self.link.clone());
+            self.copied = Some(now);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+        }
     }
 
     fn tools(&mut self, ui: &mut egui::Ui) {

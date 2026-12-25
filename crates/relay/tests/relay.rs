@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use video::proto::{pack, unpack, Msg, Role, State};
+use video::proto::{pack, pack_sound, unpack, unpack_sound, Msg, Role, State};
 use video::synth::{frame, Scene};
 use video::{decoder, encoder, Codec, Encoded, Frame, Params};
 
@@ -79,6 +79,24 @@ async fn dal_caster_allo_spettatore_con_un_codec_vero() {
         let (h, data) = unpack(&b).unwrap();
         dec.decode(data, h.width, h.height, &mut out).unwrap();
         assert!(out == f, "frame {i}");
+    }
+}
+
+#[tokio::test]
+async fn l_audio_passa_anche_senza_immagini() {
+    let (addr, _stop) = start(quick()).await;
+    let mut p = connect(&addr, Role::Publisher, "suono", "", "").await.unwrap();
+    let mut v = connect(&addr, Role::Viewer, "suono", "", "").await.unwrap();
+    for i in 0..20 {
+        p.send(Message::binary(pack_sound(i, &[7; 200]))).await.unwrap();
+    }
+    for i in 0..20 {
+        let b = loop {
+            if let Message::Binary(b) = next(&mut v).await {
+                break b;
+            }
+        };
+        assert_eq!(unpack_sound(&b), Some((i, &[7u8; 200][..])));
     }
 }
 
