@@ -171,7 +171,7 @@ pub fn setup() {
     on("control", "click", || {
         let Some(share) = with(|t| t.now) else { return };
         if driving() {
-            ask(Ask::LetControl { share, person: None });
+            ask(Ask::LetControl { share, people: Vec::new() });
         } else {
             ask(Ask::AskControl { share });
             text("control", "Controllo richiesto…");
@@ -553,7 +553,7 @@ fn event(r: Raw) {
 }
 
 fn driving() -> bool {
-    with(|t| t.now.and_then(|n| t.shares.iter().find(|s| s.id == n)).is_some_and(|s| s.control == Some(t.me)))
+    with(|t| t.now.and_then(|n| t.shares.iter().find(|s| s.id == n)).is_some_and(|s| s.control.contains(&t.me)))
 }
 
 /// Allinea la pagina a chi trasmette adesso, e apre gli schermi nuovi se si vuole così.

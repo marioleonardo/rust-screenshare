@@ -17,10 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 /// Identificativo, nome, organizzazione, ruolo.
-pub const PEOPLE: [(&str, &str, &str, &str); 4] = [
+pub const PEOPLE: [(&str, &str, &str, &str); 5] = [
     ("anna", "Anna Prova", "org-1", "schermo"),
     ("bruno", "Bruno Prova", "org-1", "schermo"),
     ("carla", "Carla Prova", "org-1", "altro"),
+    ("elena", "Elena Prova", "org-1", "schermo"),
     ("dario", "Dario Prova", "org-2", "schermo"),
 ];
 

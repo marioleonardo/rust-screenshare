@@ -239,14 +239,14 @@ async fn controllo_solo_se_concesso() {
     let act = Ask::Input { share: id, input: input.clone() };
     ask(&mut bruno, act.clone()).await;
     // Non può nemmeno concederselo da solo.
-    ask(&mut bruno, Ask::LetControl { share: id, person: Some(b) }).await;
+    ask(&mut bruno, Ask::LetControl { share: id, people: vec![b] }).await;
     ask(&mut bruno, act.clone()).await;
     silent(&mut anna, |m| m.to_string().contains("\"did\"")).await;
 
     ask(&mut bruno, Ask::AskControl { share: id }).await;
     tell(&mut anna, |m| matches!(m, Tell::ControlAsked { by, .. } if by.id == b)).await;
-    ask(&mut anna, Ask::LetControl { share: id, person: Some(b) }).await;
-    shares(&mut bruno, |s| s[0].control == Some(b)).await;
+    ask(&mut anna, Ask::LetControl { share: id, people: vec![b] }).await;
+    shares(&mut bruno, |s| s[0].control == [b]).await;
     ask(&mut bruno, act.clone()).await;
     assert_eq!(tell(&mut anna, |m| matches!(m, Tell::Did { .. })).await, Tell::Did { share: id, by: b, input });
     // Puntatore e disegni invece sono liberi per chi guarda.
@@ -258,8 +258,23 @@ async fn controllo_solo_se_concesso() {
     ask(&mut bruno, Ask::Draw { share: id, shape }).await;
     tell(&mut anna, |m| matches!(m, Tell::Drawn { .. })).await;
 
-    ask(&mut anna, Ask::LetControl { share: id, person: None }).await;
-    shares(&mut bruno, |s| s[0].control.is_none()).await;
+    // In più di uno insieme: ognuno vede il puntatore dell'altro, e può rinunciare solo per sé.
+    let (mut elena, e) = window(&addr, &fake, "elena").await;
+    ask(&mut elena, Ask::Join { share: id }).await;
+    ask(&mut anna, Ask::LetControl { share: id, people: vec![b, e] }).await;
+    shares(&mut elena, |s| s[0].control == [b, e]).await;
+    let go = Input::Move { at: [0.2, 0.3] };
+    ask(&mut elena, Ask::Input { share: id, input: go.clone() }).await;
+    let seen = tell(&mut bruno, |m| matches!(m, Tell::Pointed { .. })).await;
+    assert_eq!(seen, Tell::Pointed { share: id, by: e, at: [0.2, 0.3] });
+    assert_eq!(tell(&mut anna, |m| matches!(m, Tell::Did { .. })).await, Tell::Did { share: id, by: e, input: go });
+    ask(&mut elena, Ask::LetControl { share: id, people: vec![] }).await;
+    shares(&mut bruno, |s| s[0].control == [b]).await;
+    ask(&mut elena, act.clone()).await;
+    silent(&mut anna, |m| m.to_string().contains("\"did\"")).await;
+
+    ask(&mut anna, Ask::LetControl { share: id, people: vec![] }).await;
+    shares(&mut bruno, |s| s[0].control.is_empty()).await;
     ask(&mut bruno, act).await;
     silent(&mut anna, |m| m.to_string().contains("\"did\"")).await;
 }

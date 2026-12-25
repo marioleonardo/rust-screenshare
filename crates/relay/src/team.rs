@@ -34,6 +34,8 @@ const MESSAGES_PER_SECOND: u32 = 400;
 const COSTLY_PER_SECOND: f32 = 10.0;
 const COSTLY_BURST: f32 = 30.0;
 const MAX_SESSIONS: usize = 8;
+/// Quanti possono comandare insieme lo stesso computer.
+const MAX_HANDS: usize = 8;
 /// Una chiamata vuota resta aperta un po': chi è caduto la ritrova.
 const EMPTY: Duration = Duration::from_secs(60);
 const DAY: u64 = 24 * 3600;
@@ -293,7 +295,7 @@ impl Inner {
                     room: format!("call-{}", secret()),
                     pin: secret(),
                     guests: Vec::new(),
-                    control: None,
+                    control: Vec::new(),
                 };
                 let live = Live {
                     org,
@@ -379,7 +381,7 @@ impl Inner {
         for (id, l) in &mut self.shares {
             let mut g = guests.remove(id).unwrap_or_default();
             let here = self.sessions.values().any(|s| l.owned(s));
-            l.share.control = l.share.control.filter(|c| here && g.iter().any(|g| g.person == *c));
+            l.share.control.retain(|c| here && g.iter().any(|g| g.person == *c));
             // Anche chi guarda senza dirlo deve comparire.
             for p in l.watching.keys() {
                 if !g.iter().any(|g| g.person == *p) {
@@ -464,7 +466,7 @@ impl Inner {
                 }
             }
             if s.kind == Kind::Agent {
-                shares.iter_mut().for_each(|s| (s.guests, s.control) = (Vec::new(), None));
+                shares.iter_mut().for_each(|s| (s.guests, s.control) = (Vec::new(), Vec::new()));
                 let open = self
                     .sessions
                     .values()
@@ -505,16 +507,16 @@ impl Inner {
 
     fn handle(&mut self, id: u64, ask: Ask) {
         // Chiudere, uscire e togliere il controllo valgono sempre; se non cambiano nulla non costano.
-        let free = matches!(
+        let mut free = matches!(
             ask,
             Ask::Leave { .. }
                 | Ask::Mic { on: false, .. }
                 | Ask::Recording { .. }
                 | Ask::OpenLink { on: false, .. }
-                | Ask::LetControl { person: None, .. }
                 | Ask::Point { .. }
                 | Ask::Input { .. }
         );
+        free |= matches!(&ask, Ask::LetControl { people, .. } if people.is_empty());
         if !free && !self.afford(id) {
             return;
         }
@@ -554,7 +556,7 @@ impl Inner {
                     room: format!("team-{}", secret()),
                     pin: secret(),
                     guests: Vec::new(),
-                    control: None,
+                    control: Vec::new(),
                 };
                 let key = secret();
                 let reply = Tell::Granted {
@@ -624,20 +626,22 @@ impl Inner {
                     self.send(to, &Tell::ControlAsked { share, by: me.clone() });
                 }
             }
-            Ask::LetControl { share, person }
-                if owner(&share) && self.shares.get(&share).is_some_and(|l| l.share.control != person) =>
+            Ask::LetControl { share, people }
+                if owner(&share)
+                    && people.len() <= MAX_HANDS
+                    && self.shares.get(&share).is_some_and(|l| l.share.control != people) =>
             {
-                self.shares.get_mut(&share).unwrap().share.control = person;
+                self.shares.get_mut(&share).unwrap().share.control = people;
                 self.refresh();
             }
             // Chi guarda può sempre restituire il controllo.
-            Ask::LetControl { share, person: None }
+            Ask::LetControl { share, .. }
                 if self
                     .shares
                     .get(&share)
-                    .is_some_and(|l| l.visible(&s.org, &s.me) && l.share.control == Some(me.id)) =>
+                    .is_some_and(|l| !l.owned(s) && l.visible(&s.org, &s.me) && l.share.control.contains(&me.id)) =>
             {
-                self.shares.get_mut(&share).unwrap().share.control = None;
+                self.shares.get_mut(&share).unwrap().share.control.retain(|p| *p != me.id);
                 self.refresh();
             }
             Ask::Call { title, only, meeting } => self.call(id, title, only, meeting),
@@ -654,8 +658,16 @@ impl Inner {
                 }
             }
             Ask::Input { share, input }
-                if joined(&share) && self.shares.get(&share).is_some_and(|l| l.share.control == Some(me.id)) =>
+                if joined(&share) && self.shares.get(&share).is_some_and(|l| l.share.control.contains(&me.id)) =>
             {
+                // Comandando in più di uno, ognuno vede dov'è l'altro.
+                if let Input::Move { at } = input {
+                    if sane(at) {
+                        for to in self.members(share).into_iter().filter(|t| *t != id) {
+                            self.send(to, &Tell::Pointed { share, by: me.id, at });
+                        }
+                    }
+                }
                 for to in self.owners(share) {
                     self.send(to, &Tell::Did { share, by: me.id, input: input.clone() });
                 }

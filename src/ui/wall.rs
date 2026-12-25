@@ -88,9 +88,9 @@ pub fn sharing(ui: &mut egui::Ui, l: &Lobby, s: &State, id: u32) {
             return;
         };
         let me = s.me.as_ref().map(|m| m.id);
-        if let Some(c) = share.control {
+        for c in share.control.iter().copied() {
             if ui.add(danger(&format!("Togli il controllo a {}", s.name(c)))).clicked() {
-                l.let_control(id, None);
+                l.let_control(id, c, false);
             }
         }
         let guests: Vec<_> = share.guests.iter().filter(|g| Some(g.person) != me).collect();
@@ -107,8 +107,8 @@ pub fn sharing(ui: &mut egui::Ui, l: &Lobby, s: &State, id: u32) {
                         l.ask(Ask::AskVoice { share: id, person: g.person });
                         ui.close();
                     }
-                    if share.control != Some(g.person) && ui.button("Lascia usare mouse e tastiera").clicked() {
-                        l.let_control(id, Some(g.person));
+                    if !share.control.contains(&g.person) && ui.button("Lascia usare mouse e tastiera").clicked() {
+                        l.let_control(id, g.person, true);
                         ui.close();
                     }
                 },
@@ -193,9 +193,8 @@ impl Wall {
         let ctx = ui.ctx().clone();
         let s = l.state();
         let focus = self.big.or_else(|| (self.tiles.len() == 1).then(|| self.tiles[0].share));
-        let control = focus
-            .and_then(|f| s.share(f))
-            .is_some_and(|x| x.control.is_some() && x.control == s.me.as_ref().map(|m| m.id));
+        let control =
+            focus.and_then(|f| s.share(f)).is_some_and(|x| s.me.as_ref().is_some_and(|m| x.control.contains(&m.id)));
         let (esc, f11) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::F11)));
         // Con il controllo, Esc va all'altro computer.
         if f11 || esc && self.full && !control {
@@ -252,7 +251,7 @@ impl Wall {
         let now = ui.input(|i| i.time);
         if control {
             if ui.add(danger("Restituisci il controllo")).clicked() {
-                l.ask(Ask::LetControl { share: id, person: None });
+                l.ask(Ask::LetControl { share: id, people: Vec::new() });
             }
         } else {
             let waiting = self.asked.is_some_and(|(a, t)| a == id && now - t < 10.0);

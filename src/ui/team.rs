@@ -78,11 +78,11 @@ pub fn handler(
     let mut area = (None, Instant::now());
     let deny = lobby.asker();
     let (given, state) = (lobby.control_open(share), caster.clone());
-    let open = move || given() && state.state() == video::proto::State::Live;
+    let open = move |by| given(by) && state.state() == video::proto::State::Live;
     Box::new(move |e| match e {
         team::Remote::Shape(s) => caster.draw(|all| all.push(s)),
-        team::Remote::Input(i) => {
-            if !open() {
+        team::Remote::Input(by, i) => {
+            if !open(by) {
                 return;
             }
             if area.0.is_none() || area.1.elapsed() > Duration::from_secs(1) {
@@ -96,8 +96,8 @@ pub fn handler(
                 control = crate::control::Control::start(open.clone()).map_err(|e| log::warn!("{e}")).ok();
             }
             match &control {
-                Some(c) => c.act(a, i),
-                None => deny(Ask::LetControl { share, person: None }),
+                Some(c) => c.act(by, a, i),
+                None => deny(Ask::LetControl { share, people: Vec::new() }),
             }
         }
     })
@@ -423,7 +423,7 @@ impl Squad {
         let Some(l) = &self.lobby else { return };
         match r.wants {
             Wants::Voice => l.mic(Some(r.share)),
-            Wants::Control => l.let_control(r.share, Some(r.by.id)),
+            Wants::Control => l.let_control(r.share, r.by.id, true),
         }
     }
 

@@ -14,7 +14,7 @@ Scegli cosa mostrare e come comprimerlo, premi **Inizia a trasmettere** e manda 
 Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zitadel o qualsiasi altro OIDC. Si accede una volta. Da lì, quando un collega trasmette, il suo schermo si apre da solo sul tuo e senti la sua voce, senza link né PIN. Decidi tu se per tutti, solo per i preferiti o per nessuno.
 
 - **Il tuo microfono è chiuso** finché non lo apri tu. Gli altri possono solo invitarti a parlare. Quando è aperto, una barra rossa lo dice sempre.
-- **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, e si riprendono con un clic.
+- **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, anche a più persone insieme, e si riprendono con un clic. Ognuno muove il suo puntatore; il mouse vero va a chi clicca, e nessuno interrompe un trascinamento altrui.
 - Più schermi insieme, schermi per alcuni soltanto, puntatori col nome, frecce e cerchi di chi guarda.
 - **Link aperto a tutti**: mentre trasmetti puoi crearne uno per chi non ha un account. Chi lo apre guarda e basta; spegnendolo smette subito di valere.
 - Attivando l'attesa a finestra chiusa resta solo un'icona: collegato e in attesa, sul nostro Linux di prova, usa 0 ms di CPU in un minuto e circa 3 MB di memoria propria (20 MB contando il programma e le librerie). Si rifà con `scripts/idle.py`.
@@ -109,14 +109,14 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 
 | | Si apre da solo | Controllo | Disegno | Server proprio |
 |---|---|---|---|---|
-| Questo | sì | su approvazione | sì | sì |
+| Questo | sì | su approvazione, anche in più insieme | sì | sì |
 | [Tuple](https://tuple.app/) | – | sì | sì | – |
 | [Hopp](https://github.com/gethopp/hopp) | – | sì | – | sì |
 | [Drovio](https://www.drovio.com) | – | un cursore a testa | – | – |
 | [Slack](https://slack.com/help/articles/4402059015315-Use-huddles-in-Slack) | – | – | sì, app desktop | – |
 | [Teams](https://support.microsoft.com/en-us/office/present-content-in-microsoft-teams-meetings-fcc2bf59-aecd-4481-8f99-ce55dd836ce8) | – | su approvazione | [sì](https://support.microsoft.com/en-us/teams/meetings-events/use-annotation-while-sharing-your-screen-in-microsoft-teams) | – |
 
-"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Loro hanno in più cifratura da un capo all'altro (Tuple) e due cursori insieme (Tuple, Drovio): qui non ci sono.
+"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Tuple ha in più la cifratura da un capo all'altro, che qui non c'è. Non abbiamo misurato velocità e consumi degli altri.
 
 ## Limiti noti
 

@@ -211,7 +211,7 @@ async fn comandi_solo_dopo_il_mio_permesso() {
     anna.handle(Some((
         g.share,
         Box::new(move |r| {
-            if matches!(r, Remote::Input(_)) {
+            if matches!(r, Remote::Input(..)) {
                 *n.lock().unwrap() += 1;
             }
         }),
@@ -229,24 +229,24 @@ async fn comandi_solo_dopo_il_mio_permesso() {
     until(&anna, "richiesta", |s| s.requests.iter().any(|r| r.wants == Wants::Control)).await;
     assert_eq!(*got.lock().unwrap(), 0);
     // Se il permesso non l'ho dato io da qui, non vale nemmeno se lo dice il server.
-    anna.ask(Ask::LetControl { share: g.share, person: Some(b) });
-    until(&anna, "controllo", |s| s.shares.iter().any(|x| x.control == Some(b))).await;
+    anna.ask(Ask::LetControl { share: g.share, people: vec![b] });
+    until(&anna, "controllo", |s| s.shares.iter().any(|x| x.control == [b])).await;
     say(&mut bruno, Ask::Input { share: g.share, input: input.clone() }).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(*got.lock().unwrap(), 0);
     // Il mio permesso vale per una persona sola, qualunque cosa dica il server.
-    anna.let_control(g.share, Some(b + 1000));
-    anna.ask(Ask::LetControl { share: g.share, person: Some(b) });
+    anna.let_control(g.share, b + 1000, true);
+    anna.ask(Ask::LetControl { share: g.share, people: vec![b] });
     let open = anna.control_open(g.share);
     tokio::time::sleep(Duration::from_millis(200)).await;
     say(&mut bruno, Ask::Input { share: g.share, input: input.clone() }).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(*got.lock().unwrap(), 0);
-    anna.let_control(g.share, None);
-    assert!(!open());
-    until(&anna, "revoca", |s| s.shares.iter().all(|x| x.control.is_none())).await;
-    anna.let_control(g.share, Some(b));
-    assert!(open());
+    anna.let_control(g.share, b + 1000, false);
+    assert!(!open(b));
+    until(&anna, "revoca", |s| s.shares.iter().all(|x| x.control.is_empty())).await;
+    anna.let_control(g.share, b, true);
+    assert!(open(b) && !open(b + 1));
     tokio::time::sleep(Duration::from_millis(200)).await;
     say(&mut bruno, Ask::Input { share: g.share, input }).await;
     let start = Instant::now();

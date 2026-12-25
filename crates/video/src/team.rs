@@ -55,7 +55,7 @@ pub struct Share {
     pub guests: Vec<Guest>,
     /// Chi può usare mouse e tastiera di chi trasmette.
     #[serde(default)]
-    pub control: Option<u32>,
+    pub control: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,10 +145,10 @@ pub enum Ask {
     AskControl {
         share: u32,
     },
-    /// Solo chi trasmette. None = nessuno.
+    /// Da chi trasmette: tutti quelli che possono comandare. Da chi guarda: rinuncia lui.
     LetControl {
         share: u32,
-        person: Option<u32>,
+        people: Vec<u32>,
     },
     Point {
         share: u32,

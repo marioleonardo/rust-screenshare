@@ -1,12 +1,47 @@
 //! Mouse e tastiera comandati da chi guarda, solo dopo il permesso di chi trasmette.
 
 use enigo::{Axis, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use video::team::{Button, Input};
+
+/// Fermo da tanto così, il mouse vero può seguire qualcun altro.
+const REST: Duration = Duration::from_secs(1);
+
+/// Il mouse vero è uno solo. Lo tiene chi ha fatto l'ultimo gesto; gli altri intanto muovono il
+/// loro puntatore, e lo prendono cliccando. Nessuno interrompe un trascinamento.
+#[derive(Default)]
+struct Hands {
+    who: Option<(u32, Instant)>,
+    held: Vec<Button>,
+    at: HashMap<u32, (Area, [f32; 2])>,
+}
+
+impl Hands {
+    /// Se il gesto si può fare, e dove portare prima il mouse.
+    fn take(&mut self, by: u32, area: Area, i: &Input, now: Instant) -> (bool, Option<(Area, [f32; 2])>) {
+        if let Input::Move { at } | Input::Button { at, .. } = i {
+            self.at.insert(by, (area, *at));
+        }
+        let other = self.who.filter(|w| w.0 != by);
+        let busy = other.is_some_and(|w| !self.held.is_empty() || now - w.1 < REST);
+        let ok = match i {
+            Input::Move { .. } => !busy,
+            Input::Button { down: false, button, .. } => other.is_none() && self.held.contains(button),
+            _ => other.is_none() || self.held.is_empty(),
+        };
+        if ok {
+            self.who = Some((by, now));
+        }
+        // La rotella agisce dove sta il mouse: dev'essere il punto di chi la gira.
+        let there = matches!(i, Input::Scroll { .. }) && other.is_some();
+        (ok, self.at.get(&by).copied().filter(|_| ok && there))
+    }
+}
 
 /// Zona dello schermo trasmessa, nelle coordinate del sistema: x, y, larghezza, altezza.
 pub type Area = [i32; 4];
@@ -17,7 +52,7 @@ const QUEUE: usize = 64;
 const HELD: Duration = Duration::from_secs(15);
 
 pub struct Control {
-    tx: Option<SyncSender<(Area, Input)>>,
+    tx: Option<SyncSender<(u32, Area, Input)>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -72,12 +107,12 @@ pub fn key(name: &str) -> Option<Key> {
 
 impl Control {
     /// Fallisce se il sistema non lo permette (macOS chiede il permesso "Accessibilità").
-    /// `open` dice se il permesso vale ancora: si chiede prima di ogni gesto.
-    pub fn start(open: impl Fn() -> bool + Send + 'static) -> Result<Control, String> {
-        let (tx, rx) = sync_channel::<(Area, Input)>(QUEUE);
+    /// `open` dice se il permesso di una persona vale ancora: si chiede prima di ogni gesto.
+    pub fn start(open: impl Fn(u32) -> bool + Send + 'static) -> Result<Control, String> {
+        let (tx, rx) = sync_channel::<(u32, Area, Input)>(QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let open = move || !s.load(Relaxed) && open();
+        let open = move |by| !s.load(Relaxed) && open(by);
         let (ready, opened) = channel();
         let thread = std::thread::spawn(move || {
             let mut e = match Enigo::new(&Settings::default()) {
@@ -90,29 +125,37 @@ impl Control {
                     return;
                 }
             };
-            let mut held: Vec<Button> = Vec::new();
+            let mut hands = Hands::default();
             let mut last = Instant::now();
             loop {
-                let next = if held.is_empty() {
+                let next = if hands.held.is_empty() {
                     rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
                 } else {
                     rx.recv_timeout(Duration::from_millis(100))
                 };
                 let end = matches!(next, Err(RecvTimeoutError::Disconnected));
                 // Finito il controllo non resta premuto nulla.
-                if end || !open() || last.elapsed() > HELD {
-                    for b in held.drain(..) {
+                if end || last.elapsed() > HELD || !hands.who.is_some_and(|w| open(w.0)) {
+                    for b in hands.held.drain(..) {
                         let _ = e.button(button(b), Direction::Release);
                     }
                 }
                 if end {
                     return;
                 }
-                if let Ok((area, input)) = next {
-                    last = Instant::now();
-                    if open() {
-                        let _ = act(&mut e, area, input, &mut held, &open);
+                if let Ok((by, area, input)) = next {
+                    if !open(by) {
+                        continue;
                     }
+                    let (ok, first) = hands.take(by, area, &input, Instant::now());
+                    if !ok {
+                        continue;
+                    }
+                    last = Instant::now();
+                    if let Some((area, at)) = first {
+                        let _ = act(&mut e, area, Input::Move { at }, &mut hands.held, &|| open(by));
+                    }
+                    let _ = act(&mut e, area, input, &mut hands.held, &|| open(by));
                 }
             }
         });
@@ -120,12 +163,12 @@ impl Control {
         Ok(Control { tx: Some(tx), stop, thread: Some(thread) })
     }
 
-    pub fn act(&self, area: Area, input: Input) {
+    pub fn act(&self, by: u32, area: Area, input: Input) {
         if let Some(tx) = &self.tx {
             // Se la coda è piena si perdono i movimenti, non il rilascio di un pulsante.
             match input {
-                Input::Button { down: false, .. } => drop(tx.send((area, input))),
-                _ => drop(tx.try_send((area, input))),
+                Input::Button { down: false, .. } => drop(tx.send((by, area, input))),
+                _ => drop(tx.try_send((by, area, input))),
             }
         }
     }
@@ -209,6 +252,34 @@ mod tests {
         assert_eq!(point(a, [0.5, 0.5]), (500, 350));
         assert_eq!(point(a, [1.0, 1.0]), (899, 649));
         assert_eq!(point(a, [7.0, -3.0]), (899, 50));
+    }
+
+    #[test]
+    fn in_due_senza_strapparsi_il_mouse() {
+        let (a, t) = ([0, 0, 100, 100], Instant::now());
+        let at = |s: f32| t + Duration::from_secs_f32(s);
+        let go = |x| Input::Move { at: [x, x] };
+        let press = |down| Input::Button { at: [0.5, 0.5], button: Button::Left, down };
+        let mut h = Hands::default();
+        let take = |by, i: Input, s, h: &mut Hands| {
+            let r = h.take(by, a, &i, at(s));
+            if let (true, Input::Button { button, down, .. }) = (r.0, i) {
+                h.held.retain(|b| *b != button);
+                h.held.extend(down.then_some(button));
+            }
+            r
+        };
+        assert!(take(1, go(0.1), 0.0, &mut h).0);
+        assert!(!take(2, go(0.9), 0.1, &mut h).0, "il mouse resta a chi lo sta muovendo");
+        // Girando la rotella lo prende, e il mouse va prima dov'era il suo puntatore.
+        assert_eq!(take(2, Input::Scroll { x: 0, y: 1 }, 0.2, &mut h), (true, Some((a, [0.9, 0.9]))));
+        assert!(take(1, press(true), 0.3, &mut h).0);
+        for i in [go(0.8), press(true), press(false), Input::Text { text: "a".into() }] {
+            assert!(!take(2, i, 9.0, &mut h).0, "non si interrompe un trascinamento");
+        }
+        assert!(take(1, press(false), 9.1, &mut h).0);
+        assert!(!take(2, go(0.7), 9.2, &mut h).0);
+        assert!(take(2, go(0.7), 10.2, &mut h).0, "dopo una pausa lo segue");
     }
 
     #[test]

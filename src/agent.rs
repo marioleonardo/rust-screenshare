@@ -365,7 +365,7 @@ mod tests {
             room: format!("r{id}"),
             pin: String::new(),
             guests: vec![],
-            control: None,
+            control: Vec::new(),
         }
     }
 

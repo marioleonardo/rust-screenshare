@@ -117,15 +117,16 @@ enum Cmd {
 /// anche con la finestra ridotta a icona.
 pub enum Remote {
     Shape(Shape),
-    Input(Input),
+    /// Chi, e cosa.
+    Input(u32, Input),
 }
 
 type Handler = Box<dyn FnMut(Remote) + Send>;
 
 struct Shared {
     handler: Mutex<Option<(u32, Handler)>>,
-    /// A chi ho concesso io il controllo, e su quale trasmissione: non basta che lo dica il server.
-    allowed: Mutex<Option<(u32, u32)>>,
+    /// Trasmissione e persone a cui ho concesso io il controllo: non basta che lo dica il server.
+    allowed: Mutex<Vec<(u32, u32)>>,
     state: Mutex<State>,
     /// Trasmissioni seguite: dopo una caduta ci si rientra.
     joined: Mutex<HashSet<u32>>,
@@ -351,18 +352,22 @@ impl Lobby {
         (self.shared.notify)();
     }
 
-    /// Lascia usare mouse e tastiera a una persona, o riprende il controllo.
-    pub fn let_control(&self, share: u32, person: Option<u32>) {
-        *self.shared.allowed.lock().unwrap() = person.map(|p| (share, p));
-        self.ask(Ask::LetControl { share, person });
+    /// Lascia usare mouse e tastiera a una persona, o glieli toglie. Possono averli in più di uno.
+    pub fn let_control(&self, share: u32, person: u32, on: bool) {
+        let mut allowed = self.shared.allowed.lock().unwrap();
+        allowed.retain(|a| *a != (share, person));
+        if on {
+            allowed.push((share, person));
+        }
+        self.ask(Ask::LetControl { share, people: people(&allowed, share) });
     }
 
-    /// Vero finché qualcuno può comandare questa trasmissione. Si controlla prima di ogni gesto.
-    pub fn control_open(&self, share: u32) -> impl Fn() -> bool + Send + Clone + 'static {
+    /// Vero finché questa persona può comandare questa trasmissione. Si controlla prima di ogni gesto.
+    pub fn control_open(&self, share: u32) -> impl Fn(u32) -> bool + Send + Clone + 'static {
         let shared = Arc::downgrade(&self.shared);
-        move || {
+        move |person| {
             shared.upgrade().is_some_and(|s| {
-                let given = s.allowed.lock().unwrap().is_some_and(|a| a.0 == share);
+                let given = s.allowed.lock().unwrap().contains(&(share, person));
                 given && s.state.lock().unwrap().phase == Phase::Online
             })
         }
@@ -370,7 +375,7 @@ impl Lobby {
 
     /// Chi riceve disegni e comandi per la mia trasmissione.
     pub fn handle(&self, share: Option<(u32, Handler)>) {
-        *self.shared.allowed.lock().unwrap() = None;
+        self.shared.allowed.lock().unwrap().clear();
         *self.shared.handler.lock().unwrap() = share;
     }
 
@@ -506,8 +511,8 @@ async fn connected(
     joined.extend(recording.map(|share| Message::text(json(&Ask::Recording { share, on: true }))));
     // Quello che ho deciso a linea caduta vale più di quello che ricorda il server.
     let mine = shared.handler.lock().unwrap().as_ref().map(|h| h.0);
-    let person = shared.allowed.lock().unwrap().map(|a| a.1);
-    joined.extend(mine.map(|share| Message::text(json(&Ask::LetControl { share, person }))));
+    let given = |share| people(&shared.allowed.lock().unwrap(), share);
+    joined.extend(mine.map(|share| Message::text(json(&Ask::LetControl { share, people: given(share) }))));
     for m in joined {
         if ws.send(m).await.is_err() {
             return offline("connessione persa".into());
@@ -670,8 +675,8 @@ fn resend(shared: &Shared, back: &UnboundedSender<Cmd>, boot: &str) {
 fn tell(shared: &Shared, m: Tell) {
     let (share, event) = match m {
         Tell::Drawn { share, shape, .. } => (share, Remote::Shape(shape)),
-        Tell::Did { share, by, input } if *shared.allowed.lock().unwrap() == Some((share, by)) => {
-            (share, Remote::Input(input))
+        Tell::Did { share, by, input } if shared.allowed.lock().unwrap().contains(&(share, by)) => {
+            (share, Remote::Input(by, input))
         }
         m => return news(shared, m),
     };
@@ -733,10 +738,8 @@ fn news(shared: &Shared, m: Tell) {
             s.links.retain(|k, _| live(*k));
             shared.joined.lock().unwrap().retain(|j| live(*j));
             // Chi aveva il controllo e se n'è andato deve richiederlo.
-            let had = |list: &[Share], a: (u32, u32)| list.iter().any(|x| x.id == a.0 && x.control == Some(a.1));
-            let mut allowed = shared.allowed.lock().unwrap();
-            *allowed = allowed.filter(|a| !had(&s.shares, *a) || had(&shares, *a));
-            drop(allowed);
+            let had = |list: &[Share], a: (u32, u32)| list.iter().any(|x| x.id == a.0 && x.control.contains(&a.1));
+            shared.allowed.lock().unwrap().retain(|a| !had(&s.shares, *a) || had(&shares, *a));
             if s.mic.is_some_and(|m| !live(m)) {
                 s.mic = None;
                 if let Some(v) = &*shared.voice.lock().unwrap() {
@@ -761,6 +764,10 @@ fn news(shared: &Shared, m: Tell) {
         }
         Tell::Drawn { .. } | Tell::Did { .. } | Tell::Error { .. } | Tell::Said { .. } | Tell::Ready { .. } => {}
     });
+}
+
+fn people(allowed: &[(u32, u32)], share: u32) -> Vec<u32> {
+    allowed.iter().filter(|a| a.0 == share).map(|a| a.1).collect()
 }
 
 fn request(s: &mut State, r: Request) {
