@@ -1,7 +1,7 @@
-//! Verifica dell'accesso con Zitadel, o un altro server OIDC.
+//! Verifica dell'accesso con un server OIDC qualsiasi; senza altre indicazioni, Zitadel.
 //!
 //! L'ID token dice che l'accesso è stato fatto per questa app (firma, emittente, destinatario);
-//! l'access token serve a chiedere a Zitadel nome, organizzazione e ruoli aggiornati.
+//! l'access token serve a chiedere nome, organizzazione e ruoli aggiornati.
 
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
@@ -17,22 +17,37 @@ const ORG_NAME: &str = "urn:zitadel:iam:user:resourceowner:name";
 /// Differenza tollerata tra gli orologi.
 const SKEW: u64 = 60;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Oidc {
     pub issuer: String,
     /// App nativa, per il programma desktop.
     pub client_id: String,
     /// App per il browser; di solito diversa da quella nativa.
     pub web_client_id: String,
-    /// Se presente, entra solo chi ha questo ruolo nel progetto.
+    /// Se presente, entra solo chi ha questo ruolo.
     pub role: Option<String>,
+    /// Dove leggere i ruoli o i gruppi, se non è Zitadel.
+    pub role_claim: Option<String>,
+    /// Campo che distingue un team dall'altro, se non è Zitadel. `*`: tutti nello stesso.
+    pub team_claim: Option<String>,
+    pub scopes: Option<String>,
+}
+
+/// Un ruolo può arrivare da solo, in un elenco o come chiave, secondo il provider.
+fn has(roles: &Value, role: &str) -> bool {
+    match roles {
+        Value::String(s) => s.split_whitespace().any(|r| r == role),
+        Value::Array(a) => a.iter().any(|r| r.as_str().is_some_and(|r| r.trim_start_matches('/') == role)),
+        Value::Object(o) => o.contains_key(role),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct User {
     pub sub: String,
     pub name: String,
-    /// Organizzazione Zitadel: persone di organizzazioni diverse non si vedono.
+    /// Persone di organizzazioni diverse non si vedono.
     pub org: String,
     pub org_name: String,
     /// Secondi Unix.
@@ -252,13 +267,17 @@ impl Verifier {
             return Err(Denied::Login("accesso non valido: utente diverso".into()));
         }
         if let Some(role) = &self.cfg.role {
-            if info[ROLES].get(role).is_none() {
-                return Err(Denied::Role(format!("ti manca il ruolo \"{role}\": chiedilo a chi gestisce Zitadel")));
+            if !has(&info[self.cfg.role_claim.as_deref().unwrap_or(ROLES)], role) {
+                return Err(Denied::Role(format!("ti manca il ruolo \"{role}\": chiedilo a chi gestisce gli accessi")));
             }
         }
         let text = |k: &str| info[k].as_str().map(str::trim).filter(|s| !s.is_empty());
         // Senza, persone di aziende diverse finirebbero nello stesso team.
-        let org = text(ORG).ok_or_else(|| Denied::Role("Zitadel non dice di che organizzazione sei".into()))?;
+        let org = match self.cfg.team_claim.as_deref() {
+            Some("*") => Some("*"),
+            c => text(c.unwrap_or(ORG)),
+        };
+        let org = org.ok_or_else(|| Denied::Role("l'accesso non dice di che team sei: vedi OIDC_TEAM_CLAIM".into()))?;
         let name = text("name").or(text("preferred_username")).unwrap_or("Senza nome");
         Ok(User {
             sub: sub.into(),

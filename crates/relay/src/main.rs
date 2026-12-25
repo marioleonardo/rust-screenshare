@@ -31,7 +31,15 @@ async fn main() -> std::io::Result<()> {
                 std::process::exit(2);
             }
             let web_client_id = var("OIDC_WEB_CLIENT_ID").unwrap_or(client_id.clone());
-            relay::oidc::Oidc { issuer, client_id, web_client_id, role: var("OIDC_ROLE") }
+            relay::oidc::Oidc {
+                issuer,
+                client_id,
+                web_client_id,
+                role: var("OIDC_ROLE"),
+                role_claim: var("OIDC_ROLE_CLAIM"),
+                team_claim: var("OIDC_TEAM_CLAIM"),
+                scopes: var("OIDC_SCOPES"),
+            }
         }),
         trust_proxy: var("TRUST_PROXY").unwrap_or(false),
         ..base

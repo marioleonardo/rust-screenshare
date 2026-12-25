@@ -11,7 +11,7 @@ Scegli cosa mostrare e come comprimerlo, premi **Inizia a trasmettere** e manda 
 
 ## In team
 
-Si accede una volta con Zitadel. Da lì, quando un collega trasmette, il suo schermo si apre da solo sul tuo e senti la sua voce, senza link né PIN. Decidi tu se per tutti, solo per i preferiti o per nessuno.
+Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zitadel o qualsiasi altro OIDC. Si accede una volta. Da lì, quando un collega trasmette, il suo schermo si apre da solo sul tuo e senti la sua voce, senza link né PIN. Decidi tu se per tutti, solo per i preferiti o per nessuno.
 
 - **Il tuo microfono è chiuso** finché non lo apri tu. Gli altri possono solo invitarti a parlare. Quando è aperto, una barra rossa lo dice sempre.
 - **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, e si riprendono con un clic.
@@ -64,7 +64,7 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 ## Limiti noti
 
 - Provato dal vivo solo su Linux e nel browser. Su Windows e macOS la CI prova test e cattura dello schermo; voce, icona e controllo remoto vanno provati su macchine vere.
-- L'accesso è provato con uno Zitadel finto, non con quello vero.
+- L'accesso è provato con Zitadel 4.23. Gli altri provider seguono lo stesso standard ma non sono provati; quelli che per le app desktop vogliono un segreto, come Google, non funzionano.
 - Il server vede immagini e voce: la cifratura è fino al server, non da un capo all'altro.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.

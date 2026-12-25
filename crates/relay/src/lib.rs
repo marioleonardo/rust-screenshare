@@ -105,6 +105,7 @@ async fn login(State(app): State<Arc<App>>) -> axum::Json<Option<video::team::Lo
         issuer: c.issuer.clone(),
         client_id: c.client_id.clone(),
         web_client_id: c.web_client_id.clone(),
+        scopes: c.scopes.clone().unwrap_or(video::team::SCOPES.into()),
     }))
 }
 

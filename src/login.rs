@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use video::team::{Login, SCOPES};
+use video::team::Login;
 
 const WAIT: Duration = Duration::from_secs(300);
 const SERVICE: &str = "condivisione-schermo";
@@ -28,6 +28,9 @@ pub enum Auto {
 #[serde(default)]
 pub struct Prefs {
     pub server: String,
+    /// Provider OIDC scelto in questa app: l'accesso non va mai altrove, nemmeno se lo dice il server.
+    pub issuer: String,
+    pub client_id: String,
     pub signed_in: bool,
     /// Casuale: riconosce agente e finestra dello stesso computer.
     pub device: String,
@@ -41,6 +44,8 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             server: String::new(),
+            issuer: String::new(),
+            client_id: String::new(),
             signed_in: false,
             device: format!("{:032x}", rand::random::<u128>()),
             auto: Auto::default(),
@@ -220,7 +225,7 @@ async fn config(server: &str) -> Result<(reqwest::Client, Login, Discovery), Str
     }
     let url = format!("{}/.well-known/openid-configuration", login.issuer.trim_end_matches('/'));
     let get = async { http.get(url).send().await?.error_for_status()?.json::<Discovery>().await };
-    let d = get.await.map_err(|e| format!("Zitadel non risponde: {}", plain(e)))?;
+    let d = get.await.map_err(|e| format!("il provider di accesso non risponde: {}", plain(e)))?;
     let safe = [&d.authorization_endpoint, &d.token_endpoint].into_iter().all(|u| relay::oidc::secure(u));
     if !safe || d.issuer.trim_end_matches('/') != login.issuer.trim_end_matches('/') {
         return Err("configurazione dell'accesso non valida".into());
@@ -242,8 +247,26 @@ fn escape(s: &str) -> String {
 }
 
 /// Apre il browser e aspetta il ritorno. `browse` riceve l'indirizzo da aprire.
-pub async fn sign_in(server: &str, browse: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+/// Provider e client id usati da questo server.
+pub async fn ask(server: &str) -> Result<(String, String), String> {
+    config(server).await.map(|(_, l, _)| (l.issuer, l.client_id))
+}
+
+/// `oidc` è il provider e il client id scelti da chi accede; None = quelli del server.
+pub async fn sign_in(
+    server: &str,
+    oidc: Option<(&str, &str)>,
+    browse: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
     let (http, login, d) = config(server).await?;
+    if let Some((issuer, id)) = oidc {
+        if issuer.trim_end_matches('/') != login.issuer.trim_end_matches('/') {
+            return Err(format!("questo server accetta solo accessi da {}", login.issuer));
+        }
+        if id != login.client_id {
+            return Err("questo server si aspetta un altro client id".into());
+        }
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
     let back = format!("http://127.0.0.1:{}/callback", listener.local_addr().map_err(|e| e.to_string())?.port());
     let (state, verifier) = (random(), random());
@@ -254,7 +277,7 @@ pub async fn sign_in(server: &str, browse: impl FnOnce(&str) -> Result<(), Strin
         d.authorization_endpoint,
         escape(&login.client_id),
         escape(&back),
-        escape(SCOPES),
+        escape(&login.scopes),
     ))?;
     let code = tokio::time::timeout(WAIT, callback(&listener, &state)).await;
     let code = code.map_err(|_| "accesso non completato in tempo")??;
@@ -266,8 +289,9 @@ pub async fn sign_in(server: &str, browse: impl FnOnce(&str) -> Result<(), Strin
         ("code_verifier", &verifier),
     ];
     let r = http.post(&d.token_endpoint).form(&form).send().await.map_err(plain)?;
-    let t: Reply = r.error_for_status().map_err(|_| "Zitadel ha rifiutato l'accesso")?.json().await.map_err(plain)?;
-    let refresh = t.refresh_token.ok_or("in Zitadel va abilitato \"Refresh Token\" per questa app")?;
+    let t: Reply =
+        r.error_for_status().map_err(|_| "il provider ha rifiutato l'accesso")?.json().await.map_err(plain)?;
+    let refresh = t.refresh_token.ok_or("il provider non dà un refresh token: va abilitato per questa app")?;
     let server = server.to_string();
     let save = move || {
         let _one = lock();
@@ -332,12 +356,8 @@ pub async fn refresh(server: &str) -> Result<Tokens, Failure> {
     if (&old.issuer, &old.client_id) != (&login.issuer, &login.client_id) {
         return Err(Failure::Login);
     }
-    let form = [
-        ("grant_type", "refresh_token"),
-        ("refresh_token", &old.token),
-        ("client_id", &login.client_id),
-        ("scope", SCOPES),
-    ];
+    // Niente "scope": Zitadel rifiuta i suoi al rinnovo, e senza valgono quelli dell'accesso.
+    let form = [("grant_type", "refresh_token"), ("refresh_token", &old.token), ("client_id", &login.client_id)];
     let r = http.post(&d.token_endpoint).form(&form).send().await.map_err(|e| Failure::Retry(plain(e)))?;
     if matches!(r.status().as_u16(), 400 | 401) {
         return Err(Failure::Login);

@@ -216,8 +216,15 @@ pub struct Login {
     pub issuer: String,
     pub client_id: String,
     pub web_client_id: String,
+    #[serde(default = "scopes")]
+    pub scopes: String,
 }
 
+fn scopes() -> String {
+    SCOPES.into()
+}
+
+/// Quelli di Zitadel; altri provider ignorano o cambiano gli ultimi due.
 pub const SCOPES: &str =
     "openid profile offline_access urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:project:roles";
 

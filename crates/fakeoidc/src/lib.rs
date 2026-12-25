@@ -173,6 +173,8 @@ async fn token(State(f): State<Arc<Fake>>, Form(q): Form<Map>) -> Response {
             (proof && same("client_id") && same("redirect_uri")).then(|| f.tokens(&who, &a["client_id"]))
         }),
         // Come in Zitadel, ogni refresh token vale una volta sola.
+        // Rifiuta gli scope al rinnovo, come lui.
+        "refresh_token" if q.contains_key("scope") => None,
         "refresh_token" => {
             let old = f.refresh.lock().unwrap().remove(&get("refresh_token"));
             old.filter(|(_, c)| *c == get("client_id")).map(|(who, c)| f.tokens(&who, &c))
@@ -199,6 +201,8 @@ async fn userinfo(State(f): State<Arc<Fake>>, h: HeaderMap) -> Response {
     Json(json!({
         "sub": id,
         "name": name,
+        "groups": ["/tutti"],
+        "tenant": org,
         "urn:zitadel:iam:user:resourceowner:id": org,
         "urn:zitadel:iam:user:resourceowner:name": format!("Squadra {org}"),
         "urn:zitadel:iam:org:project:roles": { role: { org: "esempio.it" } },

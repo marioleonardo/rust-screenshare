@@ -16,12 +16,19 @@ fn app(size: [f32; 2], theme: egui::Theme) -> Harness<'static, App> {
     if std::env::var_os("SHOTS").is_some() {
         b = b.wgpu();
     }
-    b.build_eframe(move |cc| {
+    let mut h = b.build_eframe(move |cc| {
         cc.egui_ctx.set_theme(theme);
         let mut a = App::new(cc);
         a.port = port;
         a
-    })
+    });
+    // La prima volta si apre su "Team", per scegliere server e accesso.
+    sees(&mut h, "Server del team");
+    sees(&mut h, "Provider OIDC");
+    sees(&mut h, "Client ID");
+    shot(&mut h, "primo-avvio");
+    click(&mut h, "Trasmetti");
+    h
 }
 
 fn until(h: &mut Harness<'_, App>, what: &str, f: impl Fn(&Harness<'_, App>) -> bool) {

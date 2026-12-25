@@ -56,6 +56,7 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `UPSTREAM` | Relay da cui prendere le stanze (`wss://…`). |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_WEB_CLIENT_ID` | Attivano il team, vedi sotto. |
 | `OIDC_ROLE` | Facoltativo: entra solo chi ha questo ruolo nel progetto. |
+| `OIDC_TEAM_CLAIM`, `OIDC_ROLE_CLAIM`, `OIDC_SCOPES` | Solo per provider diversi da Zitadel, vedi sotto. |
 | `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
 | `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
 
@@ -87,6 +88,12 @@ Nella console di Zitadel, in un progetto, due applicazioni con PKCE e senza segr
 In tutte e due attiva **Refresh Token**, altrimenti l'accesso va rifatto ogni volta. In `OIDC_ISSUER` va l'indirizzo di Zitadel, con `https://`.
 
 Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazioni non si vedono. Nomi e ruoli arrivano dai [claim](https://zitadel.com/docs/apis/openidoauth/claims) e dagli [scope](https://zitadel.com/docs/apis/openidoauth/scopes) di Zitadel. Chi viene disattivato perde tutto, anche il video che sta guardando o trasmettendo, entro 12 minuti circa.
+
+**Con un altro provider OIDC** servono le stesse due applicazioni, senza segreto e con refresh token. In più:
+
+- `OIDC_TEAM_CLAIM`: il campo che dice di che team è una persona. Con `*` tutti quelli che riescono ad accedere vedono tutti: va bene solo per un provider aziendale, mai per uno pubblico.
+- `OIDC_ROLE_CLAIM`: dove stanno ruoli o gruppi, per esempio `groups`. Il campo deve arrivare da `userinfo`.
+- `OIDC_SCOPES`: di solito `openid profile offline_access`.
 
 Il team vive nella memoria di un solo server: i relay in cascata servono per gli spettatori, non per l'accesso.
 

@@ -21,6 +21,8 @@ pub struct Squad {
     wall: Wall,
     /// Accesso in corso nel browser.
     signing: Option<mpsc::Receiver<Result<(), String>>>,
+    /// Provider chiesto al server.
+    asking: Option<mpsc::Receiver<Result<(String, String), String>>>,
     error: Option<String>,
     seen: HashSet<String>,
     /// Richiesta di trasmettere mandata, in attesa del permesso.
@@ -100,6 +102,7 @@ impl Squad {
             lobby: None,
             wall: Wall::default(),
             signing: None,
+            asking: None,
             error: None,
             seen: HashSet::new(),
             asked: None,
@@ -397,17 +400,45 @@ impl Squad {
             });
             return;
         }
-        let ready = !self.prefs.server.trim().is_empty();
-        let b = primary(ui, "Accedi con Zitadel");
+        if let Some(r) = self.asking.as_ref().and_then(|a| a.try_recv().ok()) {
+            self.asking = None;
+            match r {
+                Ok(v) => (self.prefs.issuer, self.prefs.client_id) = v,
+                Err(e) => self.error = Some(e),
+            }
+        }
+        let l = ui.weak("Provider OIDC");
+        let hint = egui::TextEdit::singleline(&mut self.prefs.issuer).hint_text("https://accesso.esempio.it");
+        ui.add(hint.desired_width(f32::INFINITY)).labelled_by(l.id);
+        let l = ui.weak("Client ID");
+        ui.add(egui::TextEdit::singleline(&mut self.prefs.client_id).desired_width(f32::INFINITY)).labelled_by(l.id);
+        let known = !self.prefs.server.trim().is_empty();
+        if ui.add_enabled(known && self.asking.is_none(), egui::Button::new("Chiedili al server")).clicked() {
+            let (tx, rx) = mpsc::channel();
+            let (server, ctx) = (self.prefs.server.trim().to_string(), ui.ctx().clone());
+            (self.asking, self.error) = (Some(rx), None);
+            std::thread::spawn(move || {
+                let r = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                let _ = tx.send(r.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(login::ask(&server))));
+                ctx.request_repaint();
+            });
+        }
+        ui.add_space(6.0);
+        let ready = known && !self.prefs.issuer.trim().is_empty() && !self.prefs.client_id.trim().is_empty();
+        let b = primary(ui, "Accedi");
         if ui.add_enabled(ready, b).clicked() {
             let (tx, rx) = mpsc::channel();
             let (server, ctx) = (self.prefs.server.trim().to_string(), ui.ctx().clone());
             self.prefs.server.clone_from(&server);
+            let (issuer, id) = (self.prefs.issuer.trim().to_string(), self.prefs.client_id.trim().to_string());
+            (self.prefs.issuer, self.prefs.client_id) = (issuer.clone(), id.clone());
             (self.signing, self.error) = (Some(rx), None);
             std::thread::spawn(move || {
                 let open = |u: &str| open::that_detached(u).map_err(|e| format!("il browser non si apre: {e}"));
                 let r = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                let r = r.map_err(|e| e.to_string()).and_then(|rt| rt.block_on(login::sign_in(&server, open)));
+                let r = r
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| rt.block_on(login::sign_in(&server, Some((&issuer, &id)), open)));
                 let _ = tx.send(r);
                 ctx.request_repaint();
             });

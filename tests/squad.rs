@@ -62,8 +62,12 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (addr, mut bruno, _fake) = rt.block_on(async {
         let fake = fakeoidc::Fake::start(0).await;
-        let oidc =
-            Oidc { issuer: fake.issuer.clone(), client_id: "app".into(), web_client_id: "web".into(), role: None };
+        let oidc = Oidc {
+            issuer: fake.issuer.clone(),
+            client_id: "app".into(),
+            web_client_id: "web".into(),
+            ..Default::default()
+        };
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
         let cfg = relay::Config { oidc: Some(oidc), ..Default::default() };
@@ -76,7 +80,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
             });
             Ok(())
         };
-        login::sign_in(&addr, browser).await.unwrap();
+        login::sign_in(&addr, None, browser).await.unwrap();
         Prefs { server: addr.clone(), signed_in: true, ..Prefs::load() }.save().unwrap();
         let (id_token, access_token) = fake.login("bruno", "app");
         let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();

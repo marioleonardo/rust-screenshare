@@ -19,13 +19,13 @@ async fn start(role: Option<&str>) -> (String, Arc<Fake>) {
 }
 
 async fn server(role: Option<&str>, cfg: Config) -> (String, Arc<Fake>) {
+    generic(Oidc { role: role.map(String::from), ..Default::default() }, cfg).await
+}
+
+/// Con i campi di un provider qualsiasi.
+async fn generic(oidc: Oidc, cfg: Config) -> (String, Arc<Fake>) {
     let fake = Fake::start(0).await;
-    let oidc = Oidc {
-        issuer: fake.issuer.clone(),
-        client_id: APP.into(),
-        web_client_id: "web".into(),
-        role: role.map(String::from),
-    };
+    let oidc = Oidc { issuer: fake.issuer.clone(), client_id: APP.into(), web_client_id: "web".into(), ..oidc };
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let cfg = Config { oidc: Some(oidc), grace: Duration::from_millis(300), ..cfg };
@@ -356,4 +356,32 @@ async fn uno_solo_non_inonda_tutti() {
     })
     .await;
     assert!((1..160).contains(&n), "{n} messaggi");
+}
+
+#[tokio::test]
+async fn un_provider_che_non_e_zitadel() {
+    let oidc = |team: &str, role: &str| Oidc {
+        role: Some(role.into()),
+        role_claim: Some("groups".into()),
+        team_claim: Some(team.into()),
+        ..Default::default()
+    };
+    let (addr, fake) = generic(oidc("tenant", "tutti"), Config::default()).await;
+    let (mut anna, _) = window(&addr, &fake, "anna").await;
+    let (_bruno, _) = window(&addr, &fake, "bruno").await;
+    let (_dario, _) = window(&addr, &fake, "dario").await;
+    tell(&mut anna, |m| matches!(m, Tell::People { people } if people.len() == 2)).await;
+    silent(&mut anna, |m| m.to_string().contains("Dario")).await;
+
+    let (addr, fake) = generic(oidc("*", "tutti"), Config::default()).await;
+    let (mut anna, _) = window(&addr, &fake, "anna").await;
+    let (_dario, _) = window(&addr, &fake, "dario").await;
+    tell(&mut anna, |m| matches!(m, Tell::People { people } if people.len() == 2)).await;
+
+    // Gruppo mancante, o campo del team che non esiste: non si entra.
+    for (team, role) in [("tenant", "capi"), ("inesistente", "tutti")] {
+        let (addr, fake) = generic(oidc(team, role), Config::default()).await;
+        let mut ws = hello(&addr, fake.login("anna", APP), "pc", Kind::Window).await;
+        tell(&mut ws, |m| matches!(m, Tell::Error { again: false, .. })).await;
+    }
 }

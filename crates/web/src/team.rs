@@ -136,7 +136,12 @@ pub fn setup() {
             _ => return,
         };
         let get = |k: &str| field(&c, k).unwrap_or_default();
-        let login = Login { issuer: get("issuer"), client_id: get("client_id"), web_client_id: get("web_client_id") };
+        let login = Login {
+            issuer: get("issuer"),
+            client_id: get("client_id"),
+            web_client_id: get("web_client_id"),
+            scopes: get("scopes"),
+        };
         with(|t| t.login = Some(login));
         show("team", true);
         let q = UrlSearchParams::new_with_str(&window().location().search().unwrap_or_default());
@@ -178,7 +183,7 @@ async fn sign_in() -> Result<(), String> {
         ("response_type", "code"),
         ("client_id", &l.web_client_id),
         ("redirect_uri", &origin()),
-        ("scope", SCOPES),
+        ("scope", &l.scopes),
         ("state", &check),
         ("code_challenge", &proof),
         ("code_challenge_method", "S256"),
@@ -220,7 +225,7 @@ async fn tokens(what: &[(&str, &str)]) -> Result<(String, String), String> {
 async fn connect() {
     let Some(refresh) = saved("refresh") else { return };
     state("Collegamento…");
-    let t = tokens(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("scope", SCOPES)]).await;
+    let t = tokens(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)]).await;
     let (id_token, access_token) = match t {
         Ok(t) => t,
         Err(e) if e.contains("400") || e.contains("401") => {

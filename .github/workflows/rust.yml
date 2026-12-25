@@ -56,6 +56,22 @@ jobs:
           sudo tc qdisc change dev lo root netem delay 40ms 10ms loss 3%; try "40 ms a tratta, 3% perso"
           sudo tc qdisc del dev lo root
 
+  zitadel:
+    needs: web
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_LIBS
+      - uses: actions/download-artifact@v4
+        with:
+          name: web
+          path: crates/web/dist
+      - run: cargo build --release --locked -p relay --bin relay
+      - run: npm install --no-save playwright && npx playwright install --with-deps chromium
+      - run: sh tests/zitadel/prova.sh
+
   app:
     needs: web
     strategy:

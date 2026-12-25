@@ -102,7 +102,7 @@ impl App {
         let mut app = App {
             settings,
             page: Page::Home,
-            tab: if prefs.signed_in { Tab::Team } else { Tab::Cast },
+            tab: if prefs.signed_in || prefs.server.is_empty() { Tab::Team } else { Tab::Cast },
             notice: None,
             choices: Vec::new(),
             choice: 0,

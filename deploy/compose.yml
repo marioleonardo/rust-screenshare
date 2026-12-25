@@ -16,6 +16,9 @@ services:
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_WEB_CLIENT_ID: ${OIDC_WEB_CLIENT_ID:-}
       OIDC_ROLE: ${OIDC_ROLE:-}
+      OIDC_TEAM_CLAIM: ${OIDC_TEAM_CLAIM:-}
+      OIDC_ROLE_CLAIM: ${OIDC_ROLE_CLAIM:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-}
   caddy:
     image: caddy:2
     restart: unless-stopped
