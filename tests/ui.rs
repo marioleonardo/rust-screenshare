@@ -7,11 +7,21 @@ use egui_kittest::{
     Harness,
 };
 use screenshare::ui::App;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Le preferenze stanno in una cartella sola: una prova alla volta, e ognuna parte da zero.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::temp_dir().join("proj-prove-ui");
+    let _ = std::fs::remove_dir_all(&home);
+    std::env::set_var("PROJ_HOME", home);
+    one
+}
 
 fn app(size: [f32; 2], theme: egui::Theme) -> Harness<'static, App> {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    std::env::set_var("PROJ_HOME", std::env::temp_dir().join("proj-prove-ui"));
     let mut b = Harness::builder().with_size(Vec2::from(size)).with_theme(theme).with_max_steps(8);
     if std::env::var_os("SHOTS").is_some() {
         b = b.wgpu();
@@ -85,6 +95,7 @@ fn start(h: &mut Harness<'_, App>) {
 
 #[test]
 fn scegli_modulo_e_trasmetti() {
+    let _one = alone();
     let mut h = app([1000.0, 720.0], egui::Theme::Light);
     sees(&mut h, "Compressione: Riquadri, 20 fps");
     shot(&mut h, "home");
@@ -104,6 +115,7 @@ fn scegli_modulo_e_trasmetti() {
 
 #[test]
 fn disegna_ritaglia_annulla() {
+    let _one = alone();
     let mut h = app([1000.0, 720.0], egui::Theme::Dark);
     start(&mut h);
     let drag = |h: &mut Harness<'_, App>, a: [f32; 2], b: [f32; 2]| {
@@ -150,6 +162,7 @@ fn disegna_ritaglia_annulla() {
 
 #[test]
 fn guarda_con_link_e_scorciatoie() {
+    let _one = alone();
     let mut caster = app([420.0, 760.0], egui::Theme::Light);
     start(&mut caster);
     shot(&mut caster, "stretta");
@@ -192,6 +205,7 @@ fn guarda_con_link_e_scorciatoie() {
 
 #[test]
 fn cambia_una_scorciatoia() {
+    let _one = alone();
     let mut h = app([900.0, 640.0], egui::Theme::Dark);
     click(&mut h, "Scorciatoie");
     shot(&mut h, "scorciatoie");
