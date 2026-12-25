@@ -1,5 +1,5 @@
 //! Registrazione di una chiamata finta: uno schermo e due voci, poi si riapre il file con ffprobe.
-//! Con MODELLO=<file whisper> ed espeak-ng prova anche la trascrizione.
+//! Con MODELLO=<file del modello> ed espeak-ng prova anche la trascrizione.
 
 use screenshare::recording::{Packet, Plan, Recording, Source, Status};
 use std::path::{Path, PathBuf};

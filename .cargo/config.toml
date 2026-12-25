@@ -1,6 +1,6 @@
 [env]
-# whisper.cpp non deve adattarsi al computer che lo compila, ma andare bene per tutti.
-GGML_NATIVE = "OFF"
+# transcribe.cpp non deve adattarsi al computer che lo compila, ma andare bene per tutti.
+TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF"
 
 [target.wasm32-unknown-unknown]
 # WebCodecs in web-sys è ancora dietro questa opzione.

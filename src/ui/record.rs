@@ -119,12 +119,16 @@ impl Panel {
                 })
                 .response
                 .labelled_by(l.id);
+            let m: &'static Model = &MODELS[o.model];
+            if !m.knows(&o.language) {
+                o.language.clear();
+            }
             let name = LANGUAGES.iter().find(|l| l.0 == o.language).unwrap_or(&LANGUAGES[0]).1;
             let l = ui.weak("Lingua");
             egui::ComboBox::from_id_salt("lingua")
                 .selected_text(name)
                 .show_ui(ui, |ui| {
-                    for (code, name) in LANGUAGES {
+                    for (code, name) in LANGUAGES.into_iter().filter(|l| m.knows(l.0)) {
                         ui.selectable_value(&mut o.language, code.into(), name);
                     }
                 })

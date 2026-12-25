@@ -45,7 +45,7 @@ auto-launch = "0.6"
 cpal = "0.18"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 opus = "0.4"
-whisper-rs = "0.16"
+transcribe-cpp = "0.6"
 sha2 = "0.10"
 sonora = "0.3"
 enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
