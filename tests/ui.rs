@@ -66,10 +66,17 @@ fn start(h: &mut Harness<'_, App>) {
     until(h, "elenco sorgenti", |h| {
         h.query_by_label("Cerco gli schermi…").is_none() || h.query_by_value("Schermata di prova").is_some()
     });
-    if h.query_by_value("Schermata di prova").is_none() {
+    // Dove uno schermo c'è, l'elenco può cambiare proprio mentre si sceglie: conta cosa resta scelto.
+    for _ in 0..10 {
+        if h.query_by_value("Schermata di prova").is_some() {
+            break;
+        }
         h.get_all_by_role(Role::ComboBox).next().unwrap().click();
         click(h, "Schermata di prova");
+        h.run_ok();
     }
+    let chosen = h.get_all_by_role(Role::ComboBox).next().unwrap().value();
+    assert_eq!(chosen.as_deref(), Some("Schermata di prova"));
     click(h, "Inizia a trasmettere");
     sees(h, "In onda, non guarda ancora nessuno");
     sees(h, "1280×720");

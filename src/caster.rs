@@ -361,6 +361,9 @@ impl Extras {
     }
 }
 
+/// Senza permesso certi sistemi non danno errore: semplicemente non arriva nulla.
+const NO_IMAGE: Duration = Duration::from_secs(5);
+
 fn produce(shared: &Arc<Shared>, cfg: &Config, out: &UnboundedSender<Out>) -> Result<(), String> {
     let p = cfg.params.clone().sane();
     let mut enc = encoder(&p)?;
@@ -376,6 +379,7 @@ fn produce(shared: &Arc<Shared>, cfg: &Config, out: &UnboundedSender<Out>) -> Re
     // Immagine nuova non ancora partita: H.264 ne salta, e a schermo fermo resterebbe la vecchia.
     let mut pending = false;
     let mut extras = Extras::default();
+    let mut silent = Some(Instant::now());
     while !shared.stop.load(Relaxed) {
         let wait = next.saturating_duration_since(Instant::now());
         std::thread::sleep(wait);
@@ -415,6 +419,14 @@ fn produce(shared: &Arc<Shared>, cfg: &Config, out: &UnboundedSender<Out>) -> Re
             crop = new_crop;
         }
         fresh |= extras.tick(shared, out, state == State::Live) && state == State::Live;
+        if !raw.rgba.is_empty() {
+            silent = None;
+        } else if silent.is_some_and(|t| t.elapsed() > NO_IMAGE) {
+            silent = None;
+            let mac = " Controlla il permesso in Impostazioni > Privacy e sicurezza > Registrazione schermo.";
+            let hint = if cfg!(target_os = "macos") { mac } else { "" };
+            shared.update(|s| s.notice = Some(format!("Da questa sorgente non arriva nessuna immagine.{hint}")));
+        }
         if raw.rgba.is_empty() || state == State::Blank {
             continue;
         }
