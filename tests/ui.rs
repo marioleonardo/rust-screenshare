@@ -77,13 +77,14 @@ fn start(h: &mut Harness<'_, App>) {
     until(h, "elenco sorgenti", |h| {
         h.query_by_label("Cerco gli schermi…").is_none() || h.query_by_value("Schermata di prova").is_some()
     });
-    // Dove uno schermo c'è, l'elenco può cambiare proprio mentre si sceglie: conta cosa resta scelto.
     for _ in 0..10 {
         if h.query_by_value("Schermata di prova").is_some() {
             break;
         }
         h.get_all_by_role(Role::ComboBox).next().unwrap().click();
-        click(h, "Schermata di prova");
+        // Senza mouse: in un elenco lungo sta in fondo, e il clic cadrebbe su quello che c'è sotto.
+        sees(h, "Schermata di prova");
+        h.get_all_by_label("Schermata di prova").next().unwrap().click_accesskit();
         h.run_ok();
     }
     let chosen = h.get_all_by_role(Role::ComboBox).next().unwrap().value();
