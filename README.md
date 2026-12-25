@@ -17,7 +17,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, e si riprendono con un clic.
 - Più schermi insieme, schermi per alcuni soltanto, puntatori col nome, frecce e cerchi di chi guarda.
 - **Link aperto a tutti**: mentre trasmetti puoi crearne uno per chi non ha un account. Chi lo apre guarda e basta; spegnendolo smette subito di valere.
-- Attivando l'attesa a finestra chiusa resta solo un'icona: sul nostro Linux di prova 0 ms di CPU in un minuto e circa 3 MB di memoria propria.
+- Attivando l'attesa a finestra chiusa resta solo un'icona: collegato e in attesa, sul nostro Linux di prova, usa 0 ms di CPU in un minuto e circa 3 MB di memoria propria (20 MB contando il programma e le librerie). Si rifà con `scripts/idle.py`.
 
 ## Chat, chiamate e riunioni
 
