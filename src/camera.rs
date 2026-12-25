@@ -93,6 +93,10 @@ fn fake(s: &Shared) -> Result<(), String> {
 }
 
 fn real(s: &Shared, id: &str) -> Result<(), String> {
+    // Prima di chiedere permessi per una webcam che non c'è più.
+    if !list().iter().any(|c| c.0 == id) {
+        return Err("non è collegata".into());
+    }
     #[cfg(target_os = "macos")]
     {
         // Il permesso lo chiede il sistema, la prima volta.

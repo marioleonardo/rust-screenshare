@@ -11,6 +11,7 @@ use screenshare::login::{self, Prefs};
 use screenshare::{source::Target, ui::App};
 use std::sync::Arc;
 use std::time::Duration;
+use video::chat::*;
 use video::team::*;
 
 #[track_caller]
@@ -89,11 +90,14 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
         (addr, ws, fake)
     });
 
-    let mut b = Harness::builder().with_size(Vec2::new(1000.0, 720.0)).with_max_steps(8);
+    let mut b = Harness::builder().with_size(Vec2::new(1000.0, 720.0)).with_max_steps(8).allow_missing_glyphs();
     if std::env::var_os("SHOTS").is_some() {
         b = b.wgpu();
     }
-    let mut h = b.build_eframe(|cc| App::new(cc));
+    let mut h = b.build_eframe(|cc| {
+        cc.egui_ctx.add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
+        App::new(cc)
+    });
     sees(&mut h, "Bruno Prova");
     sees(&mut h, "Nessuno sta trasmettendo.");
     shot(&mut h, "team");
@@ -158,6 +162,64 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
 
     drop((first, second));
     sees(&mut h, "Nessuno sta trasmettendo.");
+
+    // Chat, calendario e chiamata.
+    let tag = rt.block_on(async {
+        say(&mut bruno, Ask::Inbox { keeps: true }).await;
+        hear(&mut bruno, |t| match t {
+            Tell::Contacts { contacts } => contacts.into_iter().find(|c| c.name == "Anna Prova").map(|c| c.tag),
+            _ => None,
+        })
+        .await
+    });
+    for (i, t) in ["Buongiorno 👋", "Guardi tu la prova di ieri?"].iter().enumerate() {
+        let body = Body::Text { text: t.to_string() };
+        rt.block_on(say(&mut bruno, Ask::Say { id: format!("m{i}"), to: tag.clone(), body }));
+    }
+    click(&mut h, "Chat (2)");
+    click(&mut h, "Bruno Prova (2)");
+    sees(&mut h, "Guardi tu la prova di ieri?");
+    h.get_by_role(eframe::egui::accesskit::Role::MultilineTextInput).focus();
+    h.run_ok();
+    h.get_by_role(eframe::egui::accesskit::Role::MultilineTextInput).type_text("Sì, la guardo adesso 🚀");
+    h.run_ok();
+    click(&mut h, "Invia");
+    let react = Body::React { to: "m1".into(), emoji: "👍".into() };
+    rt.block_on(say(&mut bruno, Ask::Say { id: "m3".into(), to: tag.clone(), body: react }));
+    let got = rt.block_on(hear(&mut bruno, |t| match t {
+        Tell::Said { said: Said { body: Body::Text { text }, .. }, .. } => Some(text),
+        _ => None,
+    }));
+    assert_eq!(got, "Sì, la guardo adesso 🚀");
+    sees(&mut h, "👍 1");
+    sees(&mut h, "inviato");
+    shot(&mut h, "chat");
+    click(&mut h, "Chiama");
+    sees(&mut h, "In chiamata: Anna Prova e Bruno Prova");
+    let call = rt.block_on(hear(&mut bruno, |t| match t {
+        Tell::Calls { calls } => calls.first().map(|c| c.id),
+        _ => None,
+    }));
+    rt.block_on(say(&mut bruno, Ask::Join { share: call }));
+    sees(&mut h, "Bruno Prova (muto)");
+    click(&mut h, "Calendario");
+    click(&mut h, "Nuova riunione");
+    h.get_by_label("Titolo").focus();
+    h.run_ok();
+    h.get_by_label("Titolo").type_text("Punto della settimana");
+    h.run_ok();
+    click(&mut h, "Link per chi non ha un account");
+    shot(&mut h, "riunione-nuova");
+    click(&mut h, "Crea riunione");
+    sees(&mut h, "Riunione salvata.");
+    sees(&mut h, "Copia link");
+    shot(&mut h, "calendario");
+    click(&mut h, "Esci dalla chiamata");
+    rt.block_on(say(&mut bruno, Ask::Leave { share: call }));
+    rt.block_on(say(&mut bruno, Ask::Call { title: "Bruno e Anna".into(), only: vec![tag], meeting: None }));
+    sees(&mut h, "Bruno Prova ti sta chiamando");
+    shot(&mut h, "squilla");
+    click(&mut h, "Ignora");
 
     // Dal team si può dare un link anche a chi non ha un account.
     click(&mut h, "Trasmetti");

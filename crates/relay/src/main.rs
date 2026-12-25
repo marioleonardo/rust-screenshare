@@ -43,6 +43,16 @@ async fn main() -> std::io::Result<()> {
         }),
         direct: var("DIRECT").unwrap_or(true),
         stun: var::<String>("STUN").iter().flat_map(|s| s.split(',')).map(|s| s.trim().into()).collect(),
+        data: var("DATA"),
+        amqp: var("AMQP_URL").map(relay::Secret),
+        max_file: var::<u64>("MAX_FILE_MB").map_or(base.max_file, |m| m << 20),
+        smtp: var::<String>("SMTP_URL").map(|url| {
+            let (Some(from), Some(server)) = (var("SMTP_FROM"), var("PUBLIC_URL")) else {
+                eprintln!("SMTP_URL richiede SMTP_FROM e PUBLIC_URL");
+                std::process::exit(2);
+            };
+            relay::Smtp { url: relay::Secret(url), from, server }
+        }),
         trust_proxy: var("TRUST_PROXY").unwrap_or(false),
         ..base
     };

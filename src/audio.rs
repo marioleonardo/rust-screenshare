@@ -187,12 +187,22 @@ mod pulse {
         (spec, map, RATE * channels as u32 * 4)
     }
 
+    /// Come `Client::from_env`, che però non guarda in `XDG_CONFIG_HOME` e lì resta senza permesso.
+    fn connect() -> Option<Client> {
+        let socket = std::os::unix::net::UnixStream::connect(pulseaudio::socket_path_from_env()?).ok()?;
+        let own = std::env::var_os("PULSE_COOKIE").map(std::path::PathBuf::from);
+        let config = dirs::config_dir().map(|d| d.join("pulse/cookie"));
+        let cookie = own.into_iter().chain(config).find_map(|p| std::fs::read(p).ok());
+        let cookie = cookie.or_else(|| std::fs::read(pulseaudio::cookie_path_from_env()?).ok());
+        Client::new_unix(c"proj", socket, cookie).ok()
+    }
+
     impl Server {
         pub fn find() -> Result<Server, Error> {
             // Un server bloccato non deve bloccare noi.
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || tx.send(Client::from_env(c"proj")));
-            let client = rx.recv_timeout(Duration::from_secs(3)).ok().and_then(Result::ok);
+            std::thread::spawn(move || tx.send(connect()));
+            let client = rx.recv_timeout(Duration::from_secs(3)).ok().flatten();
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
             Ok(Server { client: client.ok_or("serve PipeWire o PulseAudio")?, rt })
         }

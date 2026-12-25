@@ -3,8 +3,11 @@
 
 pub mod client;
 mod edge;
+mod files;
 mod gate;
+mod mail;
 pub mod oidc;
+mod post;
 mod room;
 mod session;
 mod team;
@@ -16,7 +19,7 @@ use axum::extract::{connect_info::ConnectInfo, ws::WebSocketUpgrade, Query, Stat
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
-use axum::{routing::get, Router};
+use axum::{body::Body, extract::DefaultBodyLimit, extract::Path, routing::get, routing::post, Router};
 use room::Rooms;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -24,6 +27,25 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+
+/// Contiene una password: non si stampa.
+#[derive(Clone)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Smtp {
+    /// `smtps://utente:password@host`, o `smtp://host:porta` per un server interno.
+    pub url: Secret,
+    pub from: String,
+    /// Indirizzo pubblico di questo server, per il link negli inviti.
+    pub server: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -48,6 +70,13 @@ pub struct Config {
     pub direct: bool,
     /// Server STUN da usare al posto di questo, `host:porta`.
     pub stun: Vec<String>,
+    /// Cartella per riunioni, caselle e file di passaggio. Senza, si perdono a ogni riavvio.
+    pub data: Option<std::path::PathBuf>,
+    /// RabbitMQ per i messaggi in attesa. Senza, stanno in memoria.
+    pub amqp: Option<Secret>,
+    pub smtp: Option<Smtp>,
+    /// Peso massimo di un file nella chat.
+    pub max_file: u64,
 }
 
 impl Default for Config {
@@ -64,6 +93,10 @@ impl Default for Config {
             linger: Duration::from_secs(120),
             direct: false,
             stun: Vec::new(),
+            data: None,
+            amqp: None,
+            smtp: None,
+            max_file: 100 << 20,
         }
     }
 }
@@ -99,6 +132,8 @@ pub fn router(cfg: Config) -> Router {
         .route("/ws", get(upgrade))
         .route("/team", get(join_team))
         .route("/team/config", get(login))
+        .route("/team/file", post(upload).layer(DefaultBodyLimit::disable()))
+        .route("/team/file/{id}", get(download))
         .route("/health", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
         .fallback(web::file)
@@ -120,6 +155,39 @@ async fn login(State(app): State<Arc<App>>) -> axum::Json<Option<video::team::Lo
         web_client_id: c.web_client_id.clone(),
         scopes: c.scopes.clone().unwrap_or(video::team::SCOPES.into()),
     }))
+}
+
+fn pass(headers: &HeaderMap) -> &str {
+    headers.get("authorization").and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or("")
+}
+
+/// Un file per la chat. Risponde col suo nome, da mettere nel messaggio.
+async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, body: Body) -> Response {
+    let Some(from) = app.team.owner(pass(&headers)).pop() else { return StatusCode::UNAUTHORIZED.into_response() };
+    match app.team.files.put(&from, body).await {
+        Ok(id) => id.into_response(),
+        Err(e) => (StatusCode::PAYLOAD_TOO_LARGE, e).into_response(),
+    }
+}
+
+async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let by = app.team.owner(pass(&headers));
+    if by.is_empty() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some((path, size)) = by.iter().find_map(|b| app.team.files.find(&id, b)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(f) = tokio::fs::File::open(path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let head = [
+        ("content-type", "application/octet-stream".to_string()),
+        ("content-length", size.to_string()),
+        // Mai aperto dal browser come se fosse una pagina di questo sito.
+        ("content-disposition", "attachment".into()),
+        ("x-content-type-options", "nosniff".into()),
+        ("cache-control", "no-store".into()),
+    ];
+    (head, Body::from_stream(tokio_util::io::ReaderStream::new(f))).into_response()
 }
 
 async fn join_team(

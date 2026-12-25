@@ -6,10 +6,10 @@ bin=$(realpath "$1"); T=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$T"' EXIT
 for c in a b; do
   mkdir -m 700 "$T/$c"
-  HOME=$T/$c XDG_RUNTIME_DIR=$T/$c pulseaudio -n --daemonize=no --exit-idle-time=-1 --disallow-exit \
+  HOME=$T/$c XDG_CONFIG_HOME=$T/$c/conf XDG_RUNTIME_DIR=$T/$c pulseaudio -n --daemonize=no --exit-idle-time=-1 --disallow-exit \
     -L "module-native-protocol-unix socket=$T/$c/s" -L "module-null-sink sink_name=casse" >/dev/null 2>&1 &
 done
-on() { c=$1; shift; HOME=$T/$c PULSE_SERVER=unix:$T/$c/s "$@"; }
+on() { c=$1; shift; HOME=$T/$c XDG_CONFIG_HOME=$T/$c/conf PULSE_SERVER=unix:$T/$c/s "$@"; }
 for c in a b; do for _ in $(seq 50); do on $c pactl info >/dev/null 2>&1 && break; sleep 0.2; done; done
 LISTEN=127.0.0.1:7979 "$bin/relay" >/dev/null 2>&1 &
 sleep 0.5

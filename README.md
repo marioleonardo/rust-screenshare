@@ -19,6 +19,15 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Link aperto a tutti**: mentre trasmetti puoi crearne uno per chi non ha un account. Chi lo apre guarda e basta; spegnendolo smette subito di valere.
 - Attivando l'attesa a finestra chiusa resta solo un'icona: sul nostro Linux di prova 0 ms di CPU in un minuto e circa 3 MB di memoria propria.
 
+## Chat, chiamate e riunioni
+
+- **Chat** con una persona o con tutto il team: emoji, reazioni, file fino a 100 MB, "arrivato" e "letto". I messaggi restano solo sui vostri computer. Il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni; i file al massimo 7.
+- **Chiamate** a una persona, che squillano, o a tutto il team. Lo schermo mostrato in chiamata lo vede solo chi c'è.
+- **Calendario**: riunioni con data, invitati e link. Dal link si entra dal browser senza account, ma solo quando la riunione è iniziata. Gli inviti partono per posta con l'allegato per Outlook, Google e Apple.
+- **Notifiche** del sistema anche a finestra chiusa, se è attiva l'attesa. "Non disturbare" le spegne.
+
+Dal browser ci sono chat, file fino a 20 MB, chiamate e riunioni già in calendario. Restano solo gli ultimi 300 messaggi, che si cancellano uscendo dal team.
+
 ## In due, senza server in mezzo
 
 Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si provano insieme rete locale, Tailscale, IPv6, porta aperta dal router (UPnP o NAT-PMP) e hole punching, e vince la strada più veloce. È cifrato tra i due computer. Se nessuna strada passa, o arriva una terza persona, si usa il server senza interruzioni.
@@ -102,7 +111,10 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 - L'accesso è provato con Zitadel 4.23. Gli altri provider seguono lo stesso standard ma non sono provati; quelli che per le app desktop vogliono un segreto, come Google, non funzionano.
 - L'audio del computer è provato con PulseAudio; su macOS serve la versione 14.6 o successiva. La webcam è provata solo con una finta. Trasmettendo dal browser non ci sono né audio del computer né webcam.
 - Mentre un collega parla l'audio del computer tace, o si sentirebbe da solo.
-- Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì.
+- Quando si passa dal server, lui vede le immagini. Voce, messaggi e file passano sempre di lì, e non sono cifrati da un capo all'altro.
+- Senza RabbitMQ i messaggi non ancora consegnati si perdono se il server si riavvia. L'app rimanda da sola quelli diretti a una persona, non quelli al team.
+- Le riunioni non si ripetono da sole. Registrazione e trascrizione non ci sono ancora.
+- Gli inviti sono provati con un server di posta finto, le notifiche non sono provate su Windows e macOS.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.
 - Chi ha il controllo del tuo computer può usare tutto tranne la finestra di quest'app da cui trasmetti: concedilo a chi ti fidi.

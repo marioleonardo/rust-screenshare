@@ -312,7 +312,13 @@ async fn run(
                     sleep(Duration::from_millis(1)).await;
                     continue;
                 };
-                if side == Side::Send && buf[0] & 0xc0 == 0xc0 && good.contains_key(&from) { break None }
+                if side == Side::Send && buf[0] & 0xc0 == 0xc0 && good.contains_key(&from) {
+                    // Il certificato arriva dal server: può metterci più del primo pacchetto.
+                    if !print.is_empty() { break None }
+                    sleep(Duration::from_millis(5)).await;
+                    while let Ok(m) = news.try_recv() { if print.is_empty() { print = m.cert } }
+                    continue;
+                }
                 let _ = sock.try_recv_from(&mut buf);
                 let b = &buf[..len];
                 if servers.contains(&from) {

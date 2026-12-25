@@ -89,6 +89,8 @@ async fn l_audio_passa_anche_senza_immagini() {
     let mut v = connect(&addr, Role::Viewer, "suono", "", "").await.unwrap();
     for i in 0..20 {
         p.send(Message::binary(pack_sound(i, &[7; 200]))).await.unwrap();
+        // Al passo di una trasmissione vera: chi riceve tutto insieme ne salta.
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     for i in 0..20 {
         let b = loop {

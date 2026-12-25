@@ -4,6 +4,7 @@ pub mod agent;
 mod audio;
 pub mod camera;
 pub mod caster;
+pub mod chat;
 pub mod control;
 pub mod direct;
 pub mod login;

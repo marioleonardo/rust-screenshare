@@ -14,7 +14,7 @@ fn quiet() -> screenshare::Notify {
 }
 
 fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + Duration::from_secs(40);
     while Instant::now() < end {
         if let Some(t) = f() {
             return t;

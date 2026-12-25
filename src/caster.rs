@@ -474,12 +474,14 @@ struct Pair {
     path: Path,
     attempt: Option<Attempt>,
     link: Option<(direct::Link, quinn::SendStream)>,
+    /// Tentativi andati male di fila.
+    failed: u32,
     again: Option<Instant>,
 }
 
 impl Pair {
     fn new() -> Self {
-        Pair { path: Path::Server, attempt: None, link: None, again: None }
+        Pair { path: Path::Server, attempt: None, link: None, again: None, failed: 0 }
     }
 
     fn leave(&mut self, shared: &Shared) {
@@ -507,10 +509,13 @@ impl Pair {
             None => None,
         };
         let (Some(l), Some(s)) = (link, stream) else {
-            // La rete può cambiare: ogni tanto si riprova.
-            self.again = Some(Instant::now() + Duration::from_secs(300));
+            // Un messaggio perso o la rete che cambia: si riprova, sempre più di rado.
+            self.failed += 1;
+            let wait = [4, 30, 300][self.failed.min(3) as usize - 1];
+            self.again = Some(Instant::now() + Duration::from_secs(wait));
             return;
         };
+        self.failed = 0;
         shared.update(|s| s.direct = Some(l.kind()));
         self.link = Some((l, s));
         self.path = Path::ToDirect;

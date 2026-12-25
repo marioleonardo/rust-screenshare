@@ -16,6 +16,8 @@ path = "src/main.rs"
 video = { path = "crates/video" }
 relay = { path = "crates/relay" }
 eframe = { version = "0.38", features = ["persistence"] }
+# Le emoji a colori del sistema, per la chat.
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 xcap = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 futures-util = "0.3"
@@ -37,6 +39,8 @@ ring = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 open = "5"
+notify-rust = "4.19"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 auto-launch = "0.6"
 cpal = "0.18"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
@@ -48,6 +52,7 @@ env_logger = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 fakeoidc = { path = "crates/fakeoidc" }
+egui_system_font_provider = "0.38"
 egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -34,33 +34,24 @@ impl App {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.tab == Tab::Chat {
+                // La chat scorre per conto suo.
+                ui.add_space(12.0);
+                self.tabs(ui);
+                return self.squad.chat(ui);
+            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let width = ui.available_width().min(560.0);
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.add_space(12.0);
-                        ui.heading("Condivisione schermo");
-                        ui.horizontal(|ui| {
-                            for (t, name) in [
-                                (Tab::Team, "Team"),
-                                (Tab::Cast, "Trasmetti"),
-                                (Tab::Watch, "Guarda"),
-                                (Tab::Shortcuts, "Scorciatoie"),
-                            ] {
-                                if ui.selectable_label(self.tab == t, name).clicked() {
-                                    self.tab = t;
-                                    self.editing = None;
-                                }
-                            }
-                        });
-                        if let Some(n) = &self.notice {
-                            alert(ui, n);
-                        }
+                        self.tabs(ui);
                         card(ui).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             match self.tab {
-                                Tab::Team => self.squad.form(ui),
+                                Tab::Team | Tab::Chat => self.squad.form(ui),
+                                Tab::Agenda => self.squad.calendar(ui),
                                 Tab::Cast => self.cast_form(ui, &ctx),
                                 Tab::Watch => self.watch_form(ui, &ctx),
                                 Tab::Shortcuts => self.settings.shortcuts.edit(ui, &mut self.editing),
@@ -71,6 +62,30 @@ impl App {
                 });
             });
         });
+    }
+
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Condivisione schermo");
+        let unread = self.squad.unread();
+        let chat = if unread > 0 { format!("Chat ({unread})") } else { "Chat".into() };
+        ui.horizontal_wrapped(|ui| {
+            for (t, name) in [
+                (Tab::Team, "Team"),
+                (Tab::Chat, &chat),
+                (Tab::Agenda, "Calendario"),
+                (Tab::Cast, "Trasmetti"),
+                (Tab::Watch, "Guarda"),
+                (Tab::Shortcuts, "Scorciatoie"),
+            ] {
+                if ui.selectable_label(self.tab == t, name).clicked() {
+                    self.tab = t;
+                    self.editing = None;
+                }
+            }
+        });
+        if let Some(n) = &self.notice {
+            alert(ui, n);
+        }
     }
 
     fn cast_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

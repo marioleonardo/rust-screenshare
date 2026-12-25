@@ -37,6 +37,13 @@ pub struct Squad {
     alone: bool,
     alerted: usize,
     autostart: Option<bool>,
+    talk: super::talk::Talk,
+    agenda: super::agenda::Agenda,
+    /// La chat è sullo schermo.
+    pub chatting: bool,
+    told: HashSet<(String, u64, bool)>,
+    /// Chiamate a cui si è detto di no.
+    ignored: HashSet<u32>,
 }
 
 /// Le finestre dell'app in pixel (None = posizione ignota), e se una ha la tastiera.
@@ -113,6 +120,11 @@ impl Squad {
             alone: false,
             alerted: 0,
             autostart: None,
+            talk: Default::default(),
+            agenda: Default::default(),
+            chatting: false,
+            told: HashSet::new(),
+            ignored: HashSet::new(),
         };
         s.connect(ctx);
         s
@@ -193,6 +205,23 @@ impl Squad {
         self.locate(ctx);
         let l = self.lobby.as_ref()?;
         let s = l.state();
+        let mut notes = l.take_notes();
+        let soon = crate::chat::remind(&s.meetings, &mut self.told);
+        let (focused, bell) = (ctx.input(|i| i.focused), !soon.is_empty());
+        if !focused || !self.chatting {
+            notes.extend(soon);
+        }
+        if !focused && !notes.is_empty() {
+            let kind = egui::UserAttentionType::Informational;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+        }
+        if !focused || bell {
+            notes.into_iter().for_each(|(t, n)| crate::chat::notify(t, n));
+        }
+        if !s.meetings.is_empty() {
+            // Per avvisare delle riunioni anche se non succede altro.
+            ctx.request_repaint_after(Duration::from_secs(20));
+        }
         if s.mic.is_some() && l.voice_status().failed {
             l.mic(None);
         }
@@ -254,16 +283,87 @@ impl Squad {
             ui.horizontal_wrapped(|ui| {
                 let me = s.me.as_ref().map(|m| m.id);
                 let of = match s.share(share) {
-                    Some(x) if Some(x.by.id) == me => " il tuo schermo".into(),
-                    Some(x) => format!(" lo schermo di {}", x.by.name),
-                    None => String::new(),
+                    _ if s.call == Some(share) => "chi è in chiamata".into(),
+                    Some(x) if Some(x.by.id) == me => "chi guarda il tuo schermo".into(),
+                    Some(x) => format!("chi guarda lo schermo di {}", x.by.name),
+                    None => "chi guarda".to_string(),
                 };
-                ui.colored_label(Color32::WHITE, format!("Il tuo microfono è aperto: ti sente chi guarda{of}."));
+                ui.colored_label(Color32::WHITE, format!("Il tuo microfono è aperto: ti sente {of}."));
                 if ui.button("Chiudi il microfono").clicked() {
                     l.mic(None);
                 }
             });
         });
+    }
+
+    /// Chi sta chiamando e la chiamata in corso, qualunque pagina sia aperta. `side`: la chat sta di lato.
+    pub fn call_bar(&mut self, ui: &mut egui::Ui, side: bool) {
+        let unread = self.unread();
+        let Some(l) = &self.lobby else { return };
+        let s = l.state();
+        let me = s.me.as_ref().map(|m| m.id);
+        self.ignored.retain(|i| s.calls.iter().any(|c| c.id == *i));
+        for c in s.calls.iter().filter(|c| c.ring && Some(c.by.id) != me && Some(c.id) != s.call) {
+            if self.ignored.contains(&c.id) || c.people.iter().any(|p| Some(p.person) == me) {
+                continue;
+            }
+            egui::Panel::top(egui::Id::unique(("squilla", c.id))).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{} ti sta chiamando", c.by.name));
+                    if ui.add(primary(ui, "Rispondi")).clicked() {
+                        l.enter(c.id);
+                    }
+                    if ui.button("Ignora").clicked() {
+                        self.ignored.insert(c.id);
+                    }
+                });
+            });
+        }
+        if let Some(c) = s.in_call() {
+            egui::Panel::top("chiamata").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("In chiamata: {}", c.title));
+                    super::wall::mic(ui, l, &s, c.id);
+                    if side && ui.selectable_label(self.talk.side, format!("Chat ({unread})")).clicked() {
+                        self.talk.side = !self.talk.side;
+                    }
+                    if ui.add(danger("Esci dalla chiamata")).clicked() {
+                        l.hang_up();
+                    }
+                    let mut all: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).collect();
+                    all.sort_by_key(|p| !p.mic);
+                    for p in &all {
+                        let talking = super::wall::talking(&s, c.id, p.person);
+                        let t = RichText::new(if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) });
+                        ui.label(if talking { t.color(accent(ui)).strong() } else { t });
+                    }
+                    if all.is_empty() {
+                        ui.weak("Per ora ci sei solo tu.");
+                    }
+                });
+            });
+            if side && self.talk.side {
+                egui::Panel::right("chat-di-lato").default_size(320.0).show(ui, |ui| self.talk.show(ui, l, true));
+            }
+        }
+    }
+
+    pub fn unread(&self) -> usize {
+        self.lobby.as_ref().and_then(|l| l.book(|b| b.unread())).unwrap_or(0)
+    }
+
+    pub fn chat(&mut self, ui: &mut egui::Ui) {
+        match &self.lobby {
+            Some(l) => self.talk.show(ui, l, ui.available_width() < 560.0),
+            None => drop(ui.label("Per scrivere ai colleghi entra prima nel team.")),
+        }
+    }
+
+    pub fn calendar(&mut self, ui: &mut egui::Ui) {
+        match &self.lobby {
+            Some(l) => self.agenda.show(ui, l),
+            None => drop(ui.label("Per vedere le riunioni entra prima nel team.")),
+        }
     }
 
     /// La mia trasmissione è finita: microfono chiuso e nessun comando in sospeso.
@@ -348,6 +448,10 @@ impl Squad {
     pub fn audience(&mut self, ui: &mut egui::Ui) {
         let Some(l) = &self.lobby else { return };
         let s = l.state();
+        if let Some(c) = s.in_call() {
+            ui.weak(format!("Lo vede solo chi è in chiamata: {}.", c.title));
+            return;
+        }
         let others: Vec<_> = s.people.iter().filter(|p| s.me.as_ref().is_none_or(|m| m.id != p.id)).collect();
         let away: Vec<(String, String)> = self.only.clone().into_iter().collect();
         let away: Vec<_> = away.into_iter().filter(|(t, _)| !others.iter().any(|p| p.tag == *t)).collect();
@@ -480,6 +584,23 @@ impl Squad {
                     }
                 }
                 ui.label(format!("{}: {}", x.by.name, x.title));
+            });
+        }
+
+        let calls: Vec<_> = s.calls.iter().filter(|c| Some(c.id) != s.call).collect();
+        if !calls.is_empty() {
+            ui.separator();
+            ui.strong("Chiamate in corso");
+        }
+        for c in calls {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(primary(ui, "Entra")).clicked() {
+                    if let Some(l) = &self.lobby {
+                        l.enter(c.id);
+                    }
+                }
+                let who: Vec<&str> = c.people.iter().map(|p| p.name.as_str()).collect();
+                ui.label(format!("{}: {}", c.title, who.join(", ")));
             });
         }
 

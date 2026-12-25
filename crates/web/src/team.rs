@@ -3,13 +3,14 @@
 use crate::dom::window;
 use crate::dom::*;
 use crate::{
-    caster,
+    caster, chat,
     home::{read, set_link},
     viewer, voice,
 };
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use video::chat::{Call, Meeting};
 use video::team::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -38,6 +39,12 @@ struct Team {
     pointers: HashMap<u32, ([f32; 2], f64)>,
     last: f64,
     scroll: (f64, f64),
+    calls: Vec<Call>,
+    meetings: Vec<Meeting>,
+    /// La chiamata in cui sono.
+    call: Option<u32>,
+    /// Entrato dal link di una riunione: riunione, PIN, nome.
+    guest: Option<(String, String, String)>,
 }
 
 thread_local! {
@@ -97,6 +104,9 @@ pub fn setup() {
         })
     });
     on("signout", "click", || {
+        set_mic(false);
+        chat::forget();
+        show("callbar", false);
         let _ = store().clear();
         with(|t| *t = Team { login: t.login.take(), ..Team::default() });
         show("inside", false);
@@ -117,6 +127,35 @@ pub fn setup() {
         }
     });
     on("mic", "click", || set_mic(!with(|t| t.mic)));
+    on("cmic", "click", || set_mic(!with(|t| t.mic)));
+    on("hangup", "click", hang_up);
+    on("ring", "click", || {
+        let (tag, name) = chat::chosen();
+        let me = with(|t| t.people.iter().find(|p| p.id == t.me).map(|p| p.name.clone())).unwrap_or_default();
+        let (title, only) = match tag.as_str() {
+            "" => ("Chiamata del team".to_string(), vec![]),
+            _ => (format!("{me} e {name}"), vec![tag]),
+        };
+        ask(Ask::Call { title, only, meeting: None });
+    });
+    on("enter", "submit", || {
+        let name = value("gname");
+        with(|t| {
+            if let Some(g) = &mut t.guest {
+                g.2 = name;
+            }
+        });
+        visit();
+    });
+    chat::setup();
+    if let Some((meeting, pin)) = invited() {
+        // Chi ha il link entra senza account: il resto della pagina non serve.
+        with(|t| (t.guest, t.listen) = (Some((meeting, pin, String::new())), true));
+        show("guest", true);
+        show("cards", false);
+        input();
+        return;
+    }
     on("yes", "click", || {
         show("ask", false);
         set_mic(true);
@@ -169,6 +208,110 @@ pub fn setup() {
             connect().await;
         }
     });
+}
+
+/// Riunione e PIN dal link: #riunione=…&pin=…
+fn invited() -> Option<(String, String)> {
+    let hash = window().location().hash().unwrap_or_default();
+    let q = |k: &str| hash.trim_start_matches('#').split('&').find_map(|p| Some(p.strip_prefix(k)?.to_string()));
+    Some((q("riunione=")?, q("pin=")?))
+}
+
+fn visit() {
+    let Some((meeting, pin, name)) = with(|t| t.guest.clone()) else { return };
+    text("gstate", "Collegamento…");
+    let hello = Ask::Guest { version: TEAM_VERSION, name, meeting, pin };
+    let s = Socket::raw("/team", json(&hello), event);
+    with(|t| t.socket = Some(s));
+}
+
+/// Giorno e ora nel fuso di chi guarda.
+pub fn when(secs: u64) -> String {
+    let d = js_sys::Date::new(&JsValue::from_f64(secs as f64 * 1000.0));
+    let two = |n: u32| format!("{n:02}");
+    let time = format!("{}:{}", two(d.get_hours()), two(d.get_minutes()));
+    let today = js_sys::Date::new_0();
+    match (d.get_date(), d.get_month()) == (today.get_date(), today.get_month()) {
+        true => time,
+        false => format!("{}/{} {time}", two(d.get_date()), two(d.get_month() + 1)),
+    }
+}
+
+fn enter(call: u32) {
+    set_mic(false);
+    with(|t| t.call = Some(call));
+    ask(Ask::Join { share: call });
+    // L'elenco con questa chiamata arriva subito dopo. Il microfono della trasmissione lascia il posto a quello della chiamata.
+    show("mic", false);
+}
+
+fn hang_up() {
+    set_mic(false);
+    if let Some(share) = with(|t| t.call.take()) {
+        ask(Ask::Leave { share });
+    }
+    voice::silence();
+    if with(|t| t.guest.take()).is_some() {
+        with(|t| t.socket = None);
+        viewer::stop();
+        home("Sei uscito dalla riunione.");
+        show("inside", false);
+        show("team", false);
+    }
+    calls();
+}
+
+/// Un elenco di pulsanti.
+fn buttons(id: &str, all: Vec<(String, Box<dyn FnOnce()>)>) {
+    let list: HtmlElement = get(id);
+    list.set_text_content(None);
+    for (label, f) in all {
+        let (Ok(li), Ok(b)) = (document().create_element("li"), document().create_element("button")) else { return };
+        b.set_text_content(Some(&label));
+        b.unchecked_ref::<HtmlElement>().set_onclick(Some(Closure::once_into_js(f).unchecked_ref()));
+        let _ = li.append_child(&b);
+        let _ = list.append_child(&li);
+    }
+}
+
+fn calls() {
+    // La chiamata è finita: il microfono non può restare aperto.
+    if with(|t| t.call.is_some_and(|c| !t.calls.iter().any(|x| x.id == c))) {
+        set_mic(false);
+        with(|t| t.call = None);
+        voice::silence();
+    }
+    let me = with(|t| t.me);
+    let now = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
+    show("callbar", now.is_some());
+    if let Some(c) = &now {
+        text("ctopic", &format!("In chiamata: {}", c.title));
+        let others = c.people.iter().filter(|p| p.person != me);
+        let names: Vec<_> = others.map(|p| if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) }).collect();
+        text("cpeople", &if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") });
+    }
+    let (all, plans) = with(|t| (t.calls.clone(), t.meetings.clone()));
+    let mut list: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
+    for c in all.iter().filter(|c| now.as_ref().is_none_or(|n| n.id != c.id)) {
+        let id = c.id;
+        let label = match c.ring && c.by.id != me {
+            true => format!("{} ti sta chiamando: rispondi", c.by.name),
+            false => format!("Entra: {} ({})", c.title, c.people.len()),
+        };
+        let go = move || {
+            enter(id);
+            calls();
+        };
+        list.push((label, Box::new(go)));
+    }
+    let today = (js_sys::Date::now() / 1000.0) as u64;
+    let soon = plans.into_iter().filter(|m| m.end() > today && !all.iter().any(|c| c.meeting.as_ref() == Some(&m.id)));
+    for m in soon.take(10) {
+        let label = format!("{}  {} ({} min): inizia", when(m.start), m.title, m.minutes);
+        let ask_it = move || ask(Ask::Call { title: String::new(), only: vec![], meeting: Some(m.id) });
+        list.push((label, Box::new(ask_it)));
+    }
+    buttons("calls", list);
 }
 
 async fn endpoints() -> Result<(Login, JsValue), String> {
@@ -263,7 +406,7 @@ async fn connect() {
     with(|t| (t.socket, t.listen) = (Some(s), true));
 }
 
-fn ask(a: Ask) {
+pub fn ask(a: Ask) {
     with(|t| {
         if let Some(s) = &t.socket {
             let _ = s.ws.send_with_str(&json(&a));
@@ -277,6 +420,10 @@ fn event(r: Raw) {
             // Il messaggio può arrivare mentre qualcun altro usa lo stato.
             return later(0, || {
                 with(|t| (t.socket, t.people, t.shares) = (None, Vec::new(), Vec::new()));
+                if with(|t| t.guest.is_some()) {
+                    later(4000, visit);
+                    return;
+                }
                 if saved("refresh").is_some() {
                     state("Connessione persa, riprovo…");
                     later(2000 + (js_sys::Math::random() * 3000.0) as i32, || spawn_local(connect()));
@@ -285,7 +432,7 @@ fn event(r: Raw) {
         }
         Raw::Binary(b) => {
             if let Ok((v, opus)) = unpack_voice(&b) {
-                if with(|t| t.listen && t.now == Some(v.share)) {
+                if with(|t| t.listen && (t.now == Some(v.share) || t.call == Some(v.share))) {
                     voice::play(v.by, v.seq.into(), opus);
                 }
             }
@@ -303,12 +450,19 @@ fn event(r: Raw) {
             show("signin", false);
             show("inside", true);
             with(|t| t.me = me.id);
+            if with(|t| t.guest.is_some()) {
+                show("team", true);
+                show("guest", false);
+                show("staff", false);
+            } else {
+                chat::signed_in(&me);
+                show("staff", true);
+            }
             // Dopo una caduta si rientra dove si era.
-            if let Some(share) = with(|t| t.now) {
-                ask(Ask::Join { share });
-                if with(|t| t.mic) {
-                    ask(Ask::Mic { share, on: true });
-                }
+            let (now, call) = with(|t| (t.now, t.call));
+            now.into_iter().chain(call).for_each(|share| ask(Ask::Join { share }));
+            if let (true, Some(share)) = (with(|t| t.mic), call.or(now)) {
+                ask(Ask::Mic { share, on: true });
             }
         }
         Tell::Error { message, again } => {
@@ -317,6 +471,12 @@ fn event(r: Raw) {
                 set_mic(false);
             }
             state(&message);
+            if with(|t| t.guest.is_some()) {
+                text("gstate", &if again { format!("{message}. Resta qui: si entra appena si può.") } else { message });
+                if !again {
+                    with(|t| t.guest = None);
+                }
+            }
         }
         Tell::People { people } => {
             let me = with(|t| t.me);
@@ -332,6 +492,20 @@ fn event(r: Raw) {
             });
             update();
         }
+        Tell::Called { share } => enter(share),
+        Tell::Calls { calls: all } => {
+            with(|t| t.calls = all);
+            calls();
+        }
+        Tell::Meetings { meetings } => {
+            with(|t| t.meetings = meetings);
+            calls();
+        }
+        m @ (Tell::Ready { .. }
+        | Tell::Contacts { .. }
+        | Tell::Said { .. }
+        | Tell::Sent { .. }
+        | Tell::Unsent { .. }) => chat::event(m),
         Tell::Granted { share, room, pin, key } => {
             with(|t| (t.asked, t.mine) = (Some(share), true));
             caster::start(room, pin, key, read(), false);
@@ -381,7 +555,7 @@ fn update() {
         (open, own)
     });
     // Lo schermo su cui si parlava non c'è più: il microfono non può restare aperto.
-    if with(|t| t.mic && t.now.is_some_and(|n| !t.shares.iter().any(|s| s.id == n))) {
+    if with(|t| t.mic && t.call.is_none() && t.now.is_some_and(|n| !t.shares.iter().any(|s| s.id == n))) {
         set_mic(false);
     }
     if let Some(id) = own {
@@ -392,20 +566,12 @@ fn update() {
     if let Some(id) = open {
         watch(id);
     }
-    let list: HtmlElement = get("live");
-    list.set_text_content(None);
-    let all: Vec<(u32, String)> = with(|t| {
-        let others = t.shares.iter().filter(|s| s.by.id != t.me);
-        others.map(|s| (s.id, format!("Guarda {}: {}", s.by.name, s.title))).collect()
+    let all = with(|t| t.shares.iter().filter(|s| s.by.id != t.me).cloned().collect::<Vec<_>>());
+    let watchable = all.into_iter().map(|s| {
+        let f: Box<dyn FnOnce()> = Box::new(move || watch(s.id));
+        (format!("Guarda {}: {}", s.by.name, s.title), f)
     });
-    for (id, label) in all {
-        let (Ok(li), Ok(b)) = (document().create_element("li"), document().create_element("button")) else { return };
-        b.set_text_content(Some(&label));
-        let click = Closure::once_into_js(move || watch(id));
-        b.unchecked_ref::<HtmlElement>().set_onclick(Some(click.unchecked_ref()));
-        let _ = li.append_child(&b);
-        let _ = list.append_child(&li);
-    }
+    buttons("live", watchable.collect());
     let on = driving();
     text("control", if on { "Restituisci il controllo" } else { "Chiedi il controllo" });
     let _ = get::<HtmlElement>("stage").class_list().toggle_with_force("driving", on);
@@ -421,7 +587,7 @@ fn watch(id: u32) {
 
 fn tools(on: bool) {
     let mine = with(|t| t.mine);
-    show("mic", on && voice::supported());
+    show("mic", on && voice::supported() && with(|t| t.call.is_none()));
     show("listen", on && voice::supported());
     show("control", on && !mine);
     show("open", on && mine);
@@ -439,22 +605,26 @@ pub fn left() {
     }) else {
         return tools(false);
     };
-    set_mic(false);
+    if with(|t| t.call.is_none()) {
+        set_mic(false);
+        voice::silence();
+    }
     ask(Ask::Leave { share });
     with(|t| t.pointers.clear());
     pointers();
-    voice::silence();
     show("ask", false);
     tools(false);
     update();
 }
 
 fn set_mic(on: bool) {
-    let Some(share) = with(|t| t.now).or(with(|t| t.mic.then_some(0))) else { return };
+    let Some(share) = with(|t| t.call.or(t.now)).or(with(|t| t.mic.then_some(0))) else { return };
     let label = |on: bool| {
         with(|t| t.mic = on);
-        text("mic", if on { "Microfono aperto" } else { "Microfono chiuso" });
-        pressed("mic", on);
+        for id in ["mic", "cmic"] {
+            text(id, if on { "Microfono aperto" } else { "Microfono chiuso" });
+            pressed(id, on);
+        }
     };
     if !on {
         voice::mute();
@@ -473,12 +643,16 @@ fn set_mic(on: bool) {
     };
     voice::speak(send, move |r| match r {
         // Intanto si è usciti: niente microfono.
-        Ok(()) if with(|t| t.now) != Some(share) => voice::mute(),
+        Ok(()) if with(|t| t.call.or(t.now)) != Some(share) => voice::mute(),
         Ok(()) => {
             ask(Ask::Mic { share, on: true });
             label(true);
         }
-        Err(e) => text("message", &format!("Il microfono non si apre: {e}")),
+        Err(e) => {
+            let e = format!("Il microfono non si apre: {e}");
+            text("message", &e);
+            state(&e);
+        }
     });
 }
 

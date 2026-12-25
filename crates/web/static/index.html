@@ -8,22 +8,45 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div id="callbar" hidden>
+  <strong id="ctopic"></strong> <span id="cpeople" class="hint"></span>
+  <button id="cmic" aria-pressed="false">Microfono chiuso</button>
+  <button id="hangup" class="danger">Esci dalla chiamata</button>
+</div>
 <main id="home">
   <h1>Condivisione schermo</h1>
   <p id="notice" role="status" aria-live="polite" hidden></p>
+  <div id="guest" hidden><form id="enter" class="card">
+    <h2>Sei invitato a una riunione</h2>
+    <label>Il tuo nome <input id="gname" required maxlength="40" autocomplete="name"></label>
+    <p id="gstate" role="status" aria-live="polite" class="hint"></p>
+    <button class="primary">Entra nella riunione</button>
+  </form></div>
   <section id="team" class="card" hidden>
     <h2 id="tname">Team</h2>
     <p id="tstate" role="status" aria-live="polite">Gli schermi dei colleghi, senza link né PIN.</p>
     <button id="signin" class="primary">Accedi</button>
     <div id="inside" hidden>
       <ul id="live"></ul>
+      <div id="staff">
+      <ul id="calls"></ul>
       <p id="people" class="hint"></p>
+      <section id="chat">
+        <h3 id="ctitle">Chat</h3>
+        <div class="row"><label>Con <select id="cwith"></select></label> <button id="ring" type="button">Chiama</button></div>
+        <ol id="log" aria-live="polite"></ol>
+        <form id="say" class="row"><input id="msg" aria-label="Messaggio" maxlength="6000" autocomplete="off" placeholder="Scrivi un messaggio"> <button class="primary">Invia</button></form>
+        <details><summary>Emoji</summary><div id="emoji"></div></details>
+        <label>Allega un file, fino a 20 MB <input id="file" type="file"></label>
+        <p id="cstate" class="hint" role="status" aria-live="polite">I messaggi restano in questo browser e si cancellano uscendo dal team.</p>
+      </section>
       <label class="check"><input id="auto" type="checkbox"> Apri subito gli schermi di chi trasmette</label>
       <button id="tshare">Trasmetti al team</button>
       <button id="signout">Esci dal team</button>
+      </div>
     </div>
   </section>
-  <div class="cards">
+  <div id="cards" class="cards">
     <form id="join" class="card">
       <h2>Guarda</h2>
       <label>Stanza <input id="room" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off" value="schermo"></label>

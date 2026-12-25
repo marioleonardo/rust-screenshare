@@ -1,6 +1,7 @@
 //! Messaggi del team: chi c'è, chi trasmette, voce, puntatori e controllo remoto.
 //! Passano da `/team`, separati dal video: un frame grosso non deve far aspettare la voce.
 
+use crate::chat::{Body, Call, Contact, Meeting, Said};
 use crate::proto::Shape;
 use crate::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -154,6 +155,40 @@ pub enum Ask {
         share: u32,
         input: Input,
     },
+    /// Al posto di `Hello`, per chi entra in una riunione dal link senza avere un account.
+    Guest {
+        version: u32,
+        name: String,
+        meeting: String,
+        pin: String,
+    },
+    /// Vuole i messaggi. `keeps`: questo computer li salva, e il server li mette da parte per lui.
+    Inbox {
+        keeps: bool,
+    },
+    Say {
+        id: String,
+        to: String,
+        body: Body,
+    },
+    /// Il messaggio numero `n` è al sicuro: il server può dimenticarlo.
+    Got {
+        n: u64,
+    },
+    /// Apre una chiamata, o quella di una riunione. `only` come in `Share`.
+    Call {
+        title: String,
+        only: Vec<String>,
+        #[serde(default)]
+        meeting: Option<String>,
+    },
+    /// Crea o cambia una riunione.
+    Plan {
+        meeting: Meeting,
+    },
+    Cancel {
+        meeting: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -217,6 +252,45 @@ pub enum Tell {
         share: u32,
         by: u32,
         input: Input,
+    },
+    /// La posta è aperta. `boot` cambia se il server riparte; `pass` serve per i file.
+    Ready {
+        boot: String,
+        pass: String,
+        max_file: u64,
+        /// Il server può mandare inviti per posta.
+        mail: bool,
+    },
+    Contacts {
+        contacts: Vec<Contact>,
+    },
+    Said {
+        n: u64,
+        said: Said,
+    },
+    Sent {
+        id: String,
+        at: u64,
+    },
+    Unsent {
+        id: String,
+        message: String,
+    },
+    /// La chiamata chiesta è aperta, e chi l'ha chiesta è già dentro.
+    Called {
+        share: u32,
+    },
+    /// Arriva sempre prima di `Shares`.
+    Calls {
+        calls: Vec<Call>,
+    },
+    Meetings {
+        meetings: Vec<Meeting>,
+    },
+    /// Com'è andata con una riunione, inviti compresi.
+    Planned {
+        message: String,
+        ok: bool,
     },
 }
 

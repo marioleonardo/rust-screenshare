@@ -1,9 +1,11 @@
 //! Interfaccia dell'app desktop.
 
+mod agenda;
 mod cast;
 mod home;
 mod shapes;
 mod shortcuts;
+mod talk;
 mod team;
 mod wall;
 mod watch;
@@ -60,6 +62,8 @@ impl Default for Settings {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Team,
+    Chat,
+    Agenda,
     Cast,
     Watch,
     Shortcuts,
@@ -275,6 +279,9 @@ impl eframe::App for App {
         let action = if self.editing.is_none() { self.settings.shortcuts.pressed(&ctx) } else { None };
         self.squad.open_mic(ui);
         self.squad.requests(ui, &ctx);
+        let home = matches!(self.page, Page::Home) && !self.squad.watching();
+        self.squad.call_bar(ui, !home);
+        self.squad.chatting = home && self.tab == Tab::Chat;
         if matches!(self.page, Page::Cast(_)) {
             // Mentre si trasmette, gli schermi degli altri stanno in una finestra a parte.
             self.squad.window(&ctx);

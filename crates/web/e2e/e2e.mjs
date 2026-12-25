@@ -131,7 +131,7 @@ for (const codec of ["Riquadri", "H.264", "MJPEG"]) {
     const room = "da-" + codec.replace(".", "");
     await caster.fill("#croom", room);
     await caster.fill("#cpin", "777");
-    await caster.click("summary");
+    await caster.click("#share summary");
     await caster.selectOption("#codec", { label: codec });
     await caster.click("#start");
     await caster.waitForFunction(
@@ -230,7 +230,7 @@ await test("audio del computer: stereo, solo se chi guarda lo vuole", async () =
 
 await test("telefono: niente scorrimento laterale, regolazioni coerenti", async () => {
   const page = await open(base, { viewport: { width: 360, height: 740 }, deviceScaleFactor: 2 });
-  await page.click("summary");
+  await page.click("#share summary");
   await page.selectOption("#preset", { label: "Video fluido" });
   assert.equal(await page.inputValue("#bitrate"), "6000");
   assert.ok(await page.isVisible("#lbitrate"));
@@ -329,6 +329,77 @@ await test("team: accesso, apertura automatica, voce, puntatore", async () => {
   await bruno.reload();
   await sleep(500);
   assert.ok(await bruno.isVisible("#signin"));
+});
+await test("chat, file, chiamata e ospite di una riunione", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cwith").textContent));
+  await anna.selectOption("#cwith", { label: "Bruno Prova" });
+  await anna.fill("#msg", "Ciao <b>Bruno</b>");
+  await anna.press("#msg", "Enter");
+  await bruno.waitForFunction(() => /\(1\)/.test(document.getElementById("ctitle").textContent));
+  await bruno.selectOption("#cwith", { label: "Anna Prova (1)" });
+  await bruno.waitForFunction(() => /Ciao <b>Bruno/.test(document.getElementById("log").textContent));
+  await anna.waitForFunction(() => /letto/.test(document.getElementById("log").textContent));
+  await anna.setInputFiles("#file", { name: "nota.txt", mimeType: "text/plain", buffer: Buffer.from("contenuto") });
+  const [file] = await Promise.all([bruno.waitForEvent("download"), bruno.click("text=Scarica nota.txt")]);
+  const { readFileSync } = await import("node:fs");
+  assert.equal(readFileSync(await file.path(), "utf8"), "contenuto");
+  if (shots) await bruno.screenshot({ path: `${shots}/chat.png`, fullPage: true });
+
+  // La chiamata squilla, e la voce passa solo quando uno la apre.
+  await anna.click("#ring");
+  await anna.waitForSelector("#callbar:not([hidden])");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cpeople").textContent));
+  assert.deepEqual([anna.voice.out, bruno.voice.out], [0, 0]);
+  await bruno.click("#cmic");
+  for (let i = 0; i < 40 && !anna.voice.in; i++) await sleep(100);
+  assert.ok(anna.voice.in > 0, "la voce non arriva");
+  if (shots) await anna.screenshot({ path: `${shots}/chiamata.png` });
+  await bruno.click("#hangup");
+  await anna.click("#hangup");
+
+  // Una riunione creata dall'app: qui basta il protocollo.
+  const link = await anna.evaluate(async () => {
+    const real = WebSocket.prototype.send;
+    const ws = await new Promise((ok) => {
+      WebSocket.prototype.send = function (d) {
+        ok(this);
+        return real.call(this, d);
+      };
+      document.getElementById("msg").value = "x";
+      document.getElementById("say").requestSubmit();
+    });
+    WebSocket.prototype.send = real;
+    const found = new Promise((ok) =>
+      ws.addEventListener("message", (e) => {
+        const m = typeof e.data === "string" && JSON.parse(e.data);
+        const all = m && Object.values(m).find((v) => Array.isArray(v) && v[0]?.minutes);
+        if (all) ok(`#riunione=${all[0].id}&pin=${all[0].link}`);
+      }),
+    );
+    const meeting = { title: "Punto", start: Math.floor(Date.now() / 1000), minutes: 30, link: "" };
+    ws.send(JSON.stringify({ t: "plan", meeting }));
+    return found;
+  });
+  const guest = await open(`${tbase}/${link}`);
+  await guest.fill("#gname", "Carla");
+  await guest.click("text=Entra nella riunione");
+  await guest.waitForFunction(() => /non è ancora iniziata/.test(document.getElementById("gstate").textContent));
+  if (shots) await guest.screenshot({ path: `${shots}/ospite-attesa.png` });
+  await anna.click("text=Punto");
+  await guest.waitForSelector("#callbar:not([hidden])", { timeout: 15000 });
+  await anna.waitForFunction(() => /Carla \(ospite\)/.test(document.getElementById("cpeople").textContent));
+  assert.ok(!(await guest.isVisible("#staff")), "un ospite non vede la chat del team");
+  if (shots) await guest.screenshot({ path: `${shots}/ospite.png` });
+  await anna.click("#tshare");
+  await waitPicture(guest);
+  await guest.close();
+  await anna.click("#leave");
+  await anna.click("#hangup");
+  await anna.click("#signout");
+  assert.equal(await anna.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("chat")).length), 0);
 });
 await loud.close();
 

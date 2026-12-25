@@ -4,8 +4,10 @@ RUN rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli -
 WORKDIR /src
 COPY . .
 RUN sh scripts/web.sh && cargo build --release --locked -p relay --bin relay
+RUN mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/relay /relay
+COPY --from=build --chown=nonroot:nonroot /data /data
 EXPOSE 7878 7878/udp 7879/udp
 ENTRYPOINT ["/relay"]

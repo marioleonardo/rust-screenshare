@@ -46,12 +46,14 @@ pub fn paint_pointers(ui: &egui::Ui, rect: Rect, all: &[Pointer]) {
     }
 }
 
-fn talking(s: &State, share: u32, person: u32) -> bool {
+pub fn talking(s: &State, share: u32, person: u32) -> bool {
     s.talking.get(&(share, person)).is_some_and(|t| t.elapsed() < TALK)
 }
 
 /// Microfono: si apre solo premendo qui, o accettando una richiesta.
-fn mic(ui: &mut egui::Ui, l: &Lobby, s: &State, share: u32) {
+pub fn mic(ui: &mut egui::Ui, l: &Lobby, s: &State, share: u32) {
+    // In chiamata si parla a tutta la chiamata, non solo a chi guarda.
+    let share = s.call.unwrap_or(share);
     let on = s.mic == Some(share);
     let v = l.voice_status();
     let text = if on { "Microfono aperto" } else { "Microfono chiuso" };

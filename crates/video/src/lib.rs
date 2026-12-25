@@ -1,5 +1,6 @@
 //! Moduli di compressione e protocollo, condivisi da app desktop, relay e versione web.
 
+pub mod chat;
 #[cfg(feature = "native")]
 mod ffmpeg;
 #[cfg(feature = "native")]

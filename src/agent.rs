@@ -1,6 +1,7 @@
 //! L'agente: resta in attesa con una sola connessione e apre la finestra quando qualcuno trasmette.
 //! Non carica interfaccia, codec né audio.
 
+use crate::chat;
 use crate::login::Prefs;
 use crate::team::{Lobby, Phase, State};
 use std::collections::HashSet;
@@ -37,6 +38,19 @@ pub fn choose(s: &State, p: &Prefs, quiet: bool, seen: &mut HashSet<String>) -> 
         }
     }
     found
+}
+
+/// Qualcuno mi sta chiamando adesso, e non lo sapevo.
+fn ringing(s: &State, rung: &mut HashSet<u32>) -> bool {
+    rung.retain(|r| s.calls.iter().any(|c| c.id == *r));
+    let me = s.me.as_ref().map(|m| m.id);
+    let new = |c: &&video::chat::Call| c.ring && Some(c.by.id) != me && !c.people.iter().any(|p| Some(p.person) == me);
+    // Senza fermarsi alla prima: vanno segnate tutte.
+    s.calls.iter().filter(new).filter(|c| rung.insert(c.id)).count() > 0
+}
+
+fn alive(child: &mut Option<Child>) -> bool {
+    child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
 }
 
 fn window(rooms: &[String], seen: &HashSet<String>) -> Option<Child> {
@@ -78,7 +92,8 @@ pub fn run() -> Result<(), String> {
 }
 
 fn work(rx: Receiver<Event>, tx: Sender<Event>, show: impl Fn(&str, bool)) {
-    let (mut quiet, mut seen) = (false, HashSet::new());
+    let (mut quiet, mut seen) = (chat::quiet(), HashSet::new());
+    let (mut rung, mut told) = (HashSet::new(), HashSet::new());
     let mut child: Option<Child> = None;
     loop {
         let mut read = changed();
@@ -108,7 +123,7 @@ fn work(rx: Receiver<Event>, tx: Sender<Event>, show: impl Fn(&str, bool)) {
             match e {
                 Ok(Event::News) => {}
                 Ok(Event::Open) => drop(window(&[], &seen)),
-                Ok(Event::Quiet) => quiet = !quiet,
+                Ok(Event::Quiet) => (quiet, _) = (!quiet, chat::set_quiet(!quiet)),
                 Ok(Event::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -116,18 +131,28 @@ fn work(rx: Receiver<Event>, tx: Sender<Event>, show: impl Fn(&str, bool)) {
                 match e {
                     Event::News => {}
                     Event::Open => drop(window(&[], &seen)),
-                    Event::Quiet => quiet = !quiet,
+                    Event::Quiet => (quiet, _) = (!quiet, chat::set_quiet(!quiet)),
                     Event::Quit => return,
                 }
             }
             let Some(l) = &lobby else { continue };
             let s = l.state();
             show(&describe(&s.phase, &s.team), quiet);
+            // Se c'è la finestra ci pensa lei.
+            let mut notes = l.take_notes();
+            notes.extend(chat::remind(&s.meetings, &mut told));
+            if !s.window && !quiet {
+                notes.into_iter().for_each(|(t, n)| chat::notify(t, n));
+            }
+            if ringing(&s, &mut rung) && !s.window && !quiet && !alive(&mut child) {
+                child = window(&[], &seen);
+                continue;
+            }
             if s.shares.is_empty() && seen.is_empty() {
                 continue;
             }
             // Preferenze rilette solo quando servono: la finestra può averle cambiate.
-            let running = child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            let running = alive(&mut child);
             if running && !s.window {
                 // La finestra si sta collegando: quello che è nuovo adesso lo troverà lei.
                 continue;
