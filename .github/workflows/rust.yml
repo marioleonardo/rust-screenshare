@@ -124,6 +124,19 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }} -p relay -p fakeoidc --bins --features relay/native
           python3 -m pip install --break-system-packages psutil
           python3 scripts/idle.py target/${{ matrix.target }}/release 60
+      # L'app vera deve aprire la finestra e restare in piedi, anche senza scheda video.
+      - if: runner.os == 'Windows'
+        run: |
+          $env:PROJ_HOME = "$env:RUNNER_TEMP\prova"
+          $p = Start-Process target/${{ matrix.target }}/release/proj.exe -PassThru
+          Start-Sleep 20
+          $p.Refresh()
+          if ($p.HasExited) { throw "caduta all'avvio: $($p.ExitCode)" }
+          if (-not ($p.Modules.ModuleName -match '^d3d12')) { throw "non usa DirectX 12" }
+          if ($p.Modules.ModuleName -match '^opengl32') { "attenzione: opengl32 caricata" }
+          "finestra: $($p.MainWindowTitle)"
+          if (-not $p.MainWindowTitle) { throw "nessuna finestra" }
+          Stop-Process $p
       - uses: actions/upload-artifact@v4
         with:
           name: proj-${{ matrix.name }}
