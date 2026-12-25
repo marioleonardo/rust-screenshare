@@ -1,4 +1,4 @@
-//! Dalla voce al testo, sul proprio computer: whisper.cpp con un modello scaricato una volta sola.
+//! Dalla voce al testo, sul proprio computer: transcribe.cpp con un modello scaricato una volta sola.
 //! Nessun audio esce da qui.
 
 use sha2::{Digest, Sha256};
@@ -6,39 +6,61 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use transcribe_cpp::{RunExtension, RunOptions, Session, SessionOptions, TimestampKind, WhisperRunOptions};
 
 pub const RATE: u32 = 16_000;
 
 pub struct Model {
     pub name: &'static str,
     pub hint: &'static str,
+    /// Cartella su Hugging Face, a una versione precisa.
+    from: &'static str,
     pub file: &'static str,
     pub megabytes: u32,
     pub sha256: &'static str,
+    /// Conosce solo le lingue europee.
+    pub european: bool,
 }
 
-pub const MODELS: [Model; 3] = [
+const WHISPER: &str = "ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1";
+const PARAKEET: &str = "handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9";
+
+pub const MODELS: [Model; 4] = [
     Model {
         name: "Leggero",
-        hint: "Per computer lenti, sbaglia di più",
+        hint: "Whisper piccolo: pesa poco, sbaglia di più",
+        from: WHISPER,
         file: "ggml-base-q5_1.bin",
         megabytes: 60,
         sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        european: false,
     },
     Model {
-        name: "Normale",
-        hint: "Il miglior compromesso",
-        file: "ggml-small-q5_1.bin",
-        megabytes: 190,
-        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        name: "Consigliato",
+        hint: "Parakeet Ultra di Moondream, da NVIDIA Parakeet (CC BY 4.0). Per 25 lingue europee",
+        from: PARAKEET,
+        file: "parakeet-ultra-Q5_K_M.gguf",
+        megabytes: 550,
+        sha256: "f6e3d8172547a3bb468e92ff395696e6d2e0371a9e52690a27741b4e8561c997",
+        european: true,
     },
     Model {
         name: "Preciso",
-        hint: "Per computer veloci",
+        hint: "Whisper grande: tutte le lingue, solo per computer veloci",
+        from: WHISPER,
         file: "ggml-large-v3-turbo-q5_0.bin",
         megabytes: 574,
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        european: false,
+    },
+    Model {
+        name: "Tutte le lingue",
+        hint: "Whisper medio: anche cinese e arabo",
+        from: WHISPER,
+        file: "ggml-small-q5_1.bin",
+        megabytes: 190,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        european: false,
     },
 ];
 
@@ -56,6 +78,10 @@ pub const LANGUAGES: [(&str, &str); 9] = [
 ];
 
 impl Model {
+    pub fn knows(&self, language: &str) -> bool {
+        !self.european || !["zh", "ar"].contains(&language)
+    }
+
     pub fn path(&self) -> PathBuf {
         crate::login::folder().join("modelli").join(self.file)
     }
@@ -68,7 +94,7 @@ impl Model {
     pub fn download(&self, progress: impl Fn(f32) -> bool) -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         rt.block_on(async {
-            let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", self.file);
+            let url = format!("https://huggingface.co/{}/{}", self.from, self.file);
             let fail = |e: reqwest::Error| format!("il modello non si scarica: {}", e.without_url());
             relay::client::tls();
             let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().map_err(fail)?;
@@ -170,9 +196,8 @@ impl Scribe {
 }
 
 pub struct Engine {
-    state: whisper_rs::WhisperState,
-    language: String,
-    threads: i32,
+    session: Session,
+    options: RunOptions,
 }
 
 impl Engine {
@@ -181,48 +206,47 @@ impl Engine {
         if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
             return Err("questo processore è troppo vecchio per la trascrizione".into());
         }
-        whisper_rs::install_logging_hooks();
-        let fail = |e: whisper_rs::WhisperError| format!("la trascrizione non parte: {e}");
-        let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default()).map_err(fail)?;
-        let state = ctx.create_state().map_err(fail)?;
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let mut e = Engine { state, language: language.into(), threads: (cores * 3 / 4).clamp(1, 6) as i32 };
-        if language.is_empty() {
-            // La prima volta riconoscere la lingua guarda 30 secondi interi: meglio farlo su un secondo di silenzio.
-            e.lines(String::new(), Duration::ZERO, vec![0.0; RATE as usize])?;
+        transcribe_cpp::disable_logging();
+        let fail = |e: transcribe_cpp::Error| format!("la trascrizione non parte: {e}");
+        let model = transcribe_cpp::Model::load(model).map_err(fail)?;
+        let known = model.capabilities().map_err(fail)?.languages;
+        if !language.is_empty() && !known.is_empty() && !known.iter().any(|l| l == language) {
+            return Err("questo modello non conosce la lingua scelta".into());
         }
-        Ok(e)
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let threads = SessionOptions { n_threads: (cores * 3 / 4).clamp(1, 6) as i32, ..Default::default() };
+        let session = model.session_with(&threads).map_err(fail)?;
+        // Whisper sul silenzio inventa parole e poi ritenta: se non sente voce, si lascia perdere.
+        let whisper = WhisperRunOptions {
+            temperature_inc: Some(0.0),
+            no_speech_thold: Some(0.6),
+            logprob_thold: Some(0.0),
+            ..Default::default()
+        };
+        let options = RunOptions {
+            language: (!language.is_empty()).then(|| language.into()),
+            timestamps: TimestampKind::Segment,
+            family: (model.arch() == "whisper").then_some(RunExtension::Whisper(whisper)),
+            ..Default::default()
+        };
+        Ok(Engine { session, options })
     }
 
     pub fn lines(&mut self, who: String, at: Duration, mut pcm: Vec<f32>) -> Result<Vec<Line>, String> {
-        let long = pcm.len();
+        let end = at + Duration::from_secs_f32(pcm.len() as f32 / RATE as f32);
         // Sotto il secondo il modello non risponde.
-        pcm.resize(long.max(RATE as usize) + RATE as usize / 5, 0.0);
-        let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        p.set_n_threads(self.threads);
-        p.set_language(Some(if self.language.is_empty() { "auto" } else { &self.language }));
-        p.set_no_context(true);
-        p.set_suppress_blank(true);
-        p.set_suppress_nst(true);
-        p.set_print_progress(false);
-        p.set_print_realtime(false);
-        p.set_print_special(false);
-        p.set_print_timestamps(false);
-        // Il modello lavora sempre su 30 secondi: per una frase breve se ne può guardare un pezzo.
-        let need = (pcm.len() as f32 / RATE as f32 * 50.0) as i32 + 64;
-        p.set_audio_ctx(need.clamp(512, 1500));
-        self.state.full(p, &pcm).map_err(|e| format!("trascrizione interrotta: {e}"))?;
-        let end = at + Duration::from_secs_f32(long as f32 / RATE as f32);
+        pcm.resize(pcm.len().max(RATE as usize) + RATE as usize / 5, 0.0);
+        let said = self.session.run(&pcm, &self.options).map_err(|e| format!("trascrizione interrotta: {e}"))?;
         let mut out = Vec::new();
-        for s in self.state.as_iter() {
-            let text = s.to_str_lossy().map_err(|e| e.to_string())?.trim().to_string();
+        for s in said.segments {
+            let text = s.text.trim().to_string();
             // "[Musica]", "(applausi)" e simili.
             let aside = text.starts_with(['[', '(', '*', '♪']) && text.ends_with([']', ')', '*', '♪']);
-            if text.is_empty() || aside || s.no_speech_probability() > 0.8 {
+            if text.is_empty() || aside {
                 continue;
             }
-            let t = |cs: i64| (at + Duration::from_millis(cs.max(0) as u64 * 10)).min(end);
-            out.push(Line { who: who.clone(), from: t(s.start_timestamp()), to: t(s.end_timestamp()), text });
+            let t = |ms: i64| (at + Duration::from_millis(ms.max(0) as u64)).min(end);
+            out.push(Line { who: who.clone(), from: t(s.t0_ms), to: t(s.t1_ms), text });
         }
         Ok(out)
     }
