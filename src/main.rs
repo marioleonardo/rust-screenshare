@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
+use eframe::{egui, egui_wgpu, egui_wgpu::wgpu};
 use screenshare::{agent, ui::App};
 
 fn main() -> eframe::Result<()> {
@@ -17,10 +17,16 @@ fn main() -> eframe::Result<()> {
         v.map(|v| v.split(',').filter(|r| !r.is_empty()).map(String::from).collect::<Vec<_>>())
     };
     let (watch, seen) = (list(agent::WATCH), list(agent::SEEN).unwrap_or_default());
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 720.0]).with_min_inner_size([420.0, 480.0]),
         ..Default::default()
     };
+    // Certi driver OpenGL di Intel fanno cadere l'app appena li si interroga: su Windows solo DirectX 12.
+    if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+        if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        }
+    }
     let start = |cc: &eframe::CreationContext<'_>| {
         let mut app = App::new(cc);
         if let Some(rooms) = watch {
