@@ -55,9 +55,11 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         a = seen(p)
         time.sleep(secs)
         b = seen(p)
-        m = p.memory_full_info()
-        print(f"{sys.platform}, {secs} s: {b[0] - a[0]} ms di CPU, {b[1] - a[1]} risvegli, {p.num_threads()} thread, "
-              f"{m.uss / 1e6:.1f} MB propri, {m.rss / 1e6:.1f} MB residenti")
+        # Il Mac non dice quanta memoria è solo sua; i risvegli si contano bene solo su Linux.
+        own = "" if sys.platform == "darwin" else f"{p.memory_full_info().uss / 1e6:.1f} MB propri, "
+        wakes = f"{b[1] - a[1]} risvegli, " if sys.platform == "linux" else ""
+        print(f"{sys.platform}, {secs} s: {b[0] - a[0]} ms di CPU, {wakes}{p.num_threads()} thread, "
+              f"{own}{p.memory_info().rss / 1e6:.1f} MB residenti")
         assert b[0] - a[0] < secs * 10, "a riposo usa più dell'1% di un processore"
     finally:
         for x in reversed(procs):
