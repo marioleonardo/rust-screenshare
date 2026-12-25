@@ -155,4 +155,8 @@ jobs:
           cd out && test "$(ls | wc -l)" = 4 && sha256sum * > SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --prerelease --title "$GITHUB_REF_NAME, di prova" --notes-file docs/release.md
+        # La release può esserci già, se l'etichetta è nata dal sito.
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null || gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "$GITHUB_REF_NAME, di prova"
+          gh release edit "$GITHUB_REF_NAME" --prerelease --notes-file docs/release.md
+          gh release upload "$GITHUB_REF_NAME" out/* --clobber
