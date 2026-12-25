@@ -7,5 +7,5 @@ RUN sh scripts/web.sh && cargo build --release --locked -p relay --bin relay
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/relay /relay
-EXPOSE 7878
+EXPOSE 7878 7878/udp 7879/udp
 ENTRYPOINT ["/relay"]

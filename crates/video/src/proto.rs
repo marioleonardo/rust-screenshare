@@ -83,6 +83,19 @@ pub struct Shape {
     pub text: String,
 }
 
+/// Come il router di qualcuno assegna le porte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Nat {
+    /// Indirizzi non visti da fuori, o non si sa.
+    #[default]
+    Unknown,
+    /// Sempre la stessa porta.
+    Easy,
+    /// Una porta diversa per ogni destinazione.
+    Hard,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
@@ -115,6 +128,21 @@ pub enum Msg {
     Shapes {
         shapes: Vec<Shape>,
     },
+    /// Siete in due: provate a collegarvi senza di me. `stun` sono `:porta` di questo server o `host:porta`.
+    Meet {
+        token: String,
+        stun: Vec<String>,
+    },
+    /// Dove trovarmi, e l'impronta del certificato da pretendere.
+    Peer {
+        token: String,
+        addrs: Vec<String>,
+        cert: String,
+        #[serde(default)]
+        nat: Nat,
+    },
+    /// Chi trasmette ha perso il collegamento diretto e vuole riprovare.
+    Again,
 }
 
 impl Msg {

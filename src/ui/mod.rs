@@ -173,6 +173,7 @@ impl App {
             key: self.key.trim().into(),
             port: self.port,
         };
+        let tailscale = if remote.is_none() { crate::direct::tailscale_ip() } else { None };
         let address = remote.unwrap_or_else(|| {
             let ip = local_ip_address::local_ip().map_or("127.0.0.1".into(), |i| i.to_string());
             if self.port == caster::PORT {
@@ -182,12 +183,15 @@ impl App {
             }
         });
         let link = relay::client::page_url(&address, &cfg.room, &cfg.pin);
+        let tailscale =
+            tailscale.map(|ip| relay::client::page_url(&format!("{ip}:{}", self.port), &cfg.room, &cfg.pin));
         let view = cast::View::new(
             ctx,
             Caster::start(cfg.clone(), calm_waker(ctx)),
             cfg,
             address,
             link,
+            tailscale,
             &self.settings.shortcuts,
         );
         self.notice = None;
@@ -207,7 +211,7 @@ impl App {
         let cfg = caster::Config { target, params, room, pin, server: Some(server), key, port: self.port };
         let caster = Caster::start(cfg.clone(), calm_waker(ctx));
         l.handle(Some((g.share, team::handler(target, caster.remote(), l, g.share, self.squad.own()))));
-        let mut view = cast::View::new(ctx, caster, cfg, String::new(), String::new(), &self.settings.shortcuts);
+        let mut view = cast::View::new(ctx, caster, cfg, String::new(), String::new(), None, &self.settings.shortcuts);
         view.team = Some(g.share);
         self.page = Page::Cast(Box::new(view));
     }

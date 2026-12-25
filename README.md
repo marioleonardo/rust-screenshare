@@ -18,6 +18,21 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - Più schermi insieme, schermi per alcuni soltanto, puntatori col nome, frecce e cerchi di chi guarda.
 - Attivando l'attesa a finestra chiusa resta solo un'icona: sul nostro Linux di prova 0 ms di CPU in un minuto e circa 3 MB di memoria propria.
 
+## In due, senza server in mezzo
+
+Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si provano insieme rete locale, Tailscale, IPv6, porta aperta dal router (UPnP o NAT-PMP) e hole punching, e vince la strada più veloce. È cifrato tra i due computer. Se nessuna strada passa, o arriva una terza persona, si usa il server senza interruzioni.
+
+| Provato con reti simulate | Esito |
+|---|---|
+| Due router normali | diretto in 0,5 s |
+| Uno dei due cambia porta ogni volta | diretto in 2-4 s |
+| Tutti e due così, uno con UPnP o NAT-PMP | diretto in 0,5 s |
+| Tutti e due così | server |
+| UDP vietato | server |
+| Tailscale vero | diretto in 0,3 s |
+
+Con Tailscale si può fare anche senza alcun server: l'app mostra il link da usare nella vostra rete.
+
 Su Linux servono `libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl-dev libgbm-dev libasound2-dev cmake nasm`.
 
 ## Quale modulo
@@ -59,13 +74,13 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 | [Slack](https://slack.com/help/articles/4402059015315-Use-huddles-in-Slack) | – | – | sì, app desktop | – |
 | [Teams](https://support.microsoft.com/en-us/office/present-content-in-microsoft-teams-meetings-fcc2bf59-aecd-4481-8f99-ce55dd836ce8) | – | su approvazione | [sì](https://support.microsoft.com/en-us/teams/meetings-events/use-annotation-while-sharing-your-screen-in-microsoft-teams) | – |
 
-"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Loro hanno in più webcam, cifratura da un capo all'altro (Tuple) e due cursori insieme (Tuple, Drovio): qui non ci sono.
+"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Loro hanno in più cifratura da un capo all'altro (Tuple) e due cursori insieme (Tuple, Drovio): qui non ci sono.
 
 ## Limiti noti
 
 - Provato dal vivo solo su Linux e nel browser. Su Windows e macOS la CI prova test e cattura dello schermo; voce, icona e controllo remoto vanno provati su macchine vere.
 - L'accesso è provato con Zitadel 4.23. Gli altri provider seguono lo stesso standard ma non sono provati; quelli che per le app desktop vogliono un segreto, come Google, non funzionano.
-- Il server vede immagini e voce: la cifratura è fino al server, non da un capo all'altro.
+- Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.
 - Chi ha il controllo del tuo computer può usare tutto tranne la finestra di quest'app da cui trasmetti: concedilo a chi ti fidi.
@@ -80,5 +95,6 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 ```sh
 cargo test --workspace --exclude web                          # tutto tranne il browser
 xvfb-run cargo test --test capture -- --ignored               # cattura vera
+sudo tests/rete/nat.sh <cartella>                             # router simulati; tailscale.sh per Tailscale
 cargo build --release -p relay -p fakeoidc --bins --features relay/native && node crates/web/e2e/e2e.mjs
 ```

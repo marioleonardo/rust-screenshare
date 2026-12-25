@@ -38,6 +38,8 @@ pub struct Prefs {
     pub favorites: Vec<String>,
     /// Sentire la voce di chi trasmette appena si apre il suo schermo.
     pub listen: bool,
+    /// In due, video senza passare dal server.
+    pub direct: bool,
 }
 
 impl Default for Prefs {
@@ -51,6 +53,7 @@ impl Default for Prefs {
             auto: Auto::default(),
             favorites: Vec::new(),
             listen: true,
+            direct: true,
         }
     }
 }

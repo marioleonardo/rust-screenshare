@@ -41,6 +41,8 @@ async fn main() -> std::io::Result<()> {
                 scopes: var("OIDC_SCOPES"),
             }
         }),
+        direct: var("DIRECT").unwrap_or(true),
+        stun: var::<String>("STUN").iter().flat_map(|s| s.split(',')).map(|s| s.trim().into()).collect(),
         trust_proxy: var("TRUST_PROXY").unwrap_or(false),
         ..base
     };

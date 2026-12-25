@@ -74,6 +74,10 @@ impl View {
                             s.rates.fps,
                             s.rates.mbps
                         ));
+                        if let Some((k, rtt)) = s.direct {
+                            ui.weak(format!("diretto: {k}, {:.0} ms", rtt.as_secs_f32() * 1000.0))
+                                .on_hover_text("Siete in due: il video non passa dal server.");
+                        }
                     }
                 });
                 if let Some(n) = &s.notice {

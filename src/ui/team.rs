@@ -514,6 +514,11 @@ impl Squad {
         });
         changed |= ui.checkbox(&mut self.prefs.listen, "Fammi sentire subito la voce").changed();
         ui.weak("Il tuo microfono resta chiuso finché non lo apri tu.");
+        let direct = ui.checkbox(&mut self.prefs.direct, "In due, collegati direttamente senza passare dal server");
+        if direct.on_hover_text("L'altro computer vede il tuo indirizzo di rete.").changed() {
+            changed = true;
+            crate::direct::ON.store(self.prefs.direct, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut on = *self
             .autostart
             .get_or_insert_with(|| crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false)));

@@ -277,3 +277,35 @@ fn registra_un_mp4_valido() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// In due il video va diretto, il terzo riporta tutti sul server, e poi si torna diretti.
+#[test]
+fn in_due_senza_server() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let l = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    rt.spawn(relay::serve(l, relay::Config { direct: true, ..Default::default() }, std::future::pending()));
+    let bytes = || {
+        let text = rt.block_on(async { reqwest::get(format!("http://{addr}/metrics")).await.unwrap().text().await });
+        let text = text.unwrap();
+        let line = text.lines().find(|l| l.starts_with("relay_bytes_in")).unwrap_or_else(|| panic!("{text}"));
+        line.rsplit(' ').next().unwrap().parse::<u64>().unwrap()
+    };
+    let c = cast(Config { server: Some(addr.clone()), ..config(Codec::H264, 0) });
+    let join = || Receiver::start(addr.clone(), caster::LAN_ROOM.into(), "1234".into(), quiet());
+    let r = join();
+    wait("diretto", || (r.status().direct.is_some() && c.status().direct.is_some()).then_some(()));
+    frames(&r, 5);
+    let before = bytes();
+    frames(&r, 20);
+    assert_eq!(bytes(), before, "il video passa ancora dal server");
+
+    let r2 = join();
+    wait("sul server", || (r.status().direct.is_none() && c.status().direct.is_none()).then_some(()));
+    frames(&r, 10);
+    frames(&r2, 10);
+    assert!(bytes() > before);
+    drop(r);
+    wait("di nuovo diretto", || r2.status().direct.is_some().then_some(()));
+    frames(&r2, 10);
+}

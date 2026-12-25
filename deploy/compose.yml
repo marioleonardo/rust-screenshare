@@ -7,10 +7,13 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ulimits: { nofile: 262144 }
+    # Servono solo a far collegare direttamente chi è in due.
+    ports: ["7878:7878/udp", "7879:7879/udp"]
     environment:
       PUBLISH_KEY: ${PUBLISH_KEY:?serve una chiave per trasmettere}
       MAX_VIEWERS: ${MAX_VIEWERS:-5000}
       TRUST_PROXY: "true"
+      DIRECT: ${DIRECT:-true}
       # Team con Zitadel, facoltativo: vedi docs/server.md
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}

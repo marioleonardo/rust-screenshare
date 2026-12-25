@@ -30,6 +30,9 @@ pub struct Room {
     pub live: AtomicBool,
     pub changed: Notify,
     pub key_wanted: Notify,
+    /// Segreto dell'incontro in corso tra chi trasmette e l'unico che guarda.
+    pub meet: Mutex<String>,
+    pub to_publisher: broadcast::Sender<Utf8Bytes>,
     last_key: Mutex<Option<Instant>>,
     sticky: Mutex<Sticky>,
 }
@@ -51,6 +54,8 @@ impl Room {
             live: AtomicBool::new(true),
             changed: Notify::new(),
             key_wanted: Notify::new(),
+            meet: Mutex::default(),
+            to_publisher: broadcast::channel(16).0,
             last_key: Mutex::new(None),
             sticky: Mutex::default(),
         }
@@ -66,6 +71,20 @@ impl Room {
             _ => {}
         }
         let _ = self.tx.send(Out::Text(json));
+    }
+
+    /// Un nuovo incontro, da annunciare a chi trasmette. Chi guarda lo riceve da qui.
+    pub fn introduce(&self, stun: &[String]) -> Utf8Bytes {
+        let token = format!("{:032x}", rand::random::<u128>());
+        self.meet.lock().unwrap().clone_from(&token);
+        let m = Utf8Bytes::from(Msg::Meet { token, stun: stun.to_vec() }.json());
+        let _ = self.tx.send(Out::Text(m.clone()));
+        m
+    }
+
+    /// Vero se è un indirizzo per l'incontro in corso, e non è spropositato.
+    pub fn fits(&self, m: &Msg, len: usize) -> bool {
+        matches!(m, Msg::Peer { token, .. } if len < 2048 && same(token, &self.meet.lock().unwrap()))
     }
 
     /// Si iscrive e legge lo stato insieme, così nessun messaggio va perso nel mezzo.

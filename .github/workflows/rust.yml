@@ -45,7 +45,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_LIBS miniupnpd-iptables
       - run: cargo build --release --locked -p relay --bins --features relay/native
+      - run: cargo build --release --locked --example coppia
       - run: sudo modprobe sch_netem || (sudo apt-get update && sudo apt-get install -y linux-modules-extra-$(uname -r) && sudo modprobe sch_netem)
       - name: Ritardo con rete buona e con pacchetti persi
         run: |
@@ -55,6 +57,12 @@ jobs:
           sudo tc qdisc add dev lo root netem delay 20ms 5ms loss 1%; try "20 ms a tratta, 1% perso"; try "come sopra, 2 Mbps" 2000
           sudo tc qdisc change dev lo root netem delay 40ms 10ms loss 3%; try "40 ms a tratta, 3% perso"
           sudo tc qdisc del dev lo root
+      - name: Collegamento diretto tra due router
+        run: |
+          mkdir bin && cp target/release/relay target/release/examples/coppia bin
+          sudo bash tests/rete/nat.sh bin
+      - name: Collegamento diretto con Tailscale
+        run: sudo bash tests/rete/tailscale.sh bin
 
   zitadel:
     needs: web

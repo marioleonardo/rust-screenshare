@@ -130,6 +130,8 @@ async fn publisher(app: &App, ws: WebSocket, name: &str, room: Arc<Room>, owner:
     let mut ended = false;
     let mut ping = interval(PING);
     let mut access = interval(ACCESS);
+    let mut inbox = room.to_publisher.subscribe();
+    let mut met = Instant::now();
     let mut heard = Instant::now();
     if tx.send(Message::text(Msg::Welcome.json())).await.is_ok() {
         room.text(&Msg::Status { state: State::Live });
@@ -146,6 +148,13 @@ async fn publisher(app: &App, ws: WebSocket, name: &str, room: Arc<Room>, owner:
                             match Msg::parse(&t) {
                                 Ok(Msg::Status { state: State::Ended }) => { ended = true; break }
                                 Ok(m @ (Msg::Status { .. } | Msg::Shapes { .. })) => room.text(&m),
+                                Ok(m) if room.fits(&m, t.len()) => { let _ = room.tx.send(Out::Text(t)); }
+                                Ok(Msg::Again) if app.cfg.direct && met.elapsed() > Duration::from_secs(3)
+                                    && room.viewers.load(Relaxed) == 1 => {
+                                    met = Instant::now();
+                                    let m = Message::Text(room.introduce(app.stun()));
+                                    if tx.send(m).await.is_err() { break }
+                                }
                                 _ => {}
                             }
                             continue
@@ -165,8 +174,17 @@ async fn publisher(app: &App, ws: WebSocket, name: &str, room: Arc<Room>, owner:
                     break
                 }
                 _ = room.changed.notified() => {
-                    Message::text(Msg::Viewers { count: room.viewers.load(Relaxed) }.json())
+                    let count = room.viewers.load(Relaxed);
+                    let m = Message::text(Msg::Viewers { count }.json());
+                    if count != 1 || !app.cfg.direct {
+                        m
+                    } else {
+                        if !matches!(timeout(SILENCE, tx.send(m)).await, Ok(Ok(()))) { break }
+                        met = Instant::now();
+                        Message::Text(room.introduce(app.stun()))
+                    }
                 }
+                Ok(m) = inbox.recv() => Message::Text(m),
                 _ = ping.tick() => {
                     if heard.elapsed() > SILENCE { break }
                     Message::Ping(Bytes::new())
@@ -210,6 +228,8 @@ async fn viewer(app: &App, ws: WebSocket, room: &Room) {
     // Chi resta sempre indietro chiede sempre meno, per non pesare sugli altri.
     let mut patience = Duration::from_secs(1);
     let mut asked = Instant::now();
+    // Quante volte ha detto dove si trova, per ogni incontro.
+    let mut said = (String::new(), 0);
     loop {
         let message = tokio::select! {
             f = frames.recv() => match f {
@@ -255,8 +275,14 @@ async fn viewer(app: &App, ws: WebSocket, room: &Room) {
                 match m {
                     Some(Ok(Message::Text(t))) => {
                         // Il decoder dello spettatore si è inceppato, o dietro c'è un altro relay.
-                        if matches!(Msg::parse(&t), Ok(Msg::NeedKey)) {
-                            room.key_wanted.notify_one();
+                        match Msg::parse(&t) {
+                            Ok(Msg::NeedKey) => room.key_wanted.notify_one(),
+                            Ok(m) if room.fits(&m, t.len()) => {
+                                let now = room.meet.lock().unwrap().clone();
+                                said = if said.0 == now { (now, said.1 + 1) } else { (now, 1) };
+                                if said.1 <= 8 { let _ = room.to_publisher.send(t); }
+                            }
+                            _ => {}
                         }
                         continue
                     }

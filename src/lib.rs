@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod caster;
 pub mod control;
+pub mod direct;
 pub mod login;
 mod mp4;
 pub mod receiver;
@@ -47,4 +48,9 @@ impl Meter {
         *self = Self::new();
         Some(r)
     }
+}
+
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_millis() as u64)
 }

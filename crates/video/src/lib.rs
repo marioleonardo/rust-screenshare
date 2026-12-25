@@ -7,6 +7,7 @@ mod h264;
 mod mjpeg;
 mod params;
 pub mod proto;
+pub mod stun;
 pub mod synth;
 pub mod team;
 mod tiles;

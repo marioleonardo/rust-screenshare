@@ -1,6 +1,7 @@
 //! Trasmissione: un thread cattura e comprime, uno tiene il collegamento col relay.
 //! In rete locale il relay gira dentro l'app, su `PORT`.
 
+use crate::direct::{self, Attempt, Side};
 use crate::source::{Source, Target};
 use crate::{Meter, Notify, Rates};
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -10,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
@@ -49,6 +50,8 @@ pub enum Phase {
 pub struct Status {
     pub phase: Phase,
     pub viewers: usize,
+    /// Strada usata se il video non passa dal server.
+    pub direct: Option<&'static str>,
     pub rates: Rates,
     /// Tempo medio di compressione.
     pub encode_ms: f32,
@@ -234,10 +237,6 @@ impl Drop for Caster {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
 fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<(), String> {
     let p = cfg.params.clone().sane();
     let mut enc = encoder(&p)?;
@@ -339,7 +338,7 @@ fn produce(shared: &Shared, cfg: &Config, out: &UnboundedSender<Out>) -> Result<
             if e.key {
                 shared.want_key.store(false, Relaxed);
             }
-            let data = pack(p.codec, seq, now_ms(), &e);
+            let data = pack(p.codec, seq, crate::now_ms(), &e);
             seq = seq.wrapping_add(1);
             meter.add(data.len());
             shared.queued.fetch_add(1, Relaxed);
@@ -354,6 +353,112 @@ async fn stopped(shared: &Shared) {
     while !shared.stop.load(Relaxed) {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+
+/// Da che parte sta andando il video. Si cambia solo su un'immagine completa.
+#[derive(PartialEq)]
+enum Path {
+    Server,
+    ToDirect,
+    Direct,
+    ToServer,
+}
+
+struct Pair {
+    path: Path,
+    attempt: Option<Attempt>,
+    link: Option<(direct::Link, quinn::SendStream)>,
+    again: Option<Instant>,
+}
+
+impl Pair {
+    fn new() -> Self {
+        Pair { path: Path::Server, attempt: None, link: None, again: None }
+    }
+
+    fn leave(&mut self, shared: &Shared) {
+        (self.attempt, self.link, self.again) = (None, None, None);
+        if self.path == Path::Direct {
+            self.path = Path::ToServer;
+            shared.want_key.store(true, Relaxed);
+        } else if self.path == Path::ToDirect {
+            self.path = Path::Server;
+        }
+        if shared.status.lock().unwrap().direct.is_some() {
+            shared.update(|s| s.direct = None);
+        }
+    }
+
+    fn lost(&mut self, shared: &Shared) {
+        self.leave(shared);
+        self.again = Some(Instant::now() + Duration::from_secs(5));
+    }
+
+    async fn joined(&mut self, shared: &Shared, link: Option<direct::Link>) {
+        self.attempt = None;
+        let stream = match &link {
+            Some(l) => l.conn.open_uni().await.ok(),
+            None => None,
+        };
+        let (Some(l), Some(s)) = (link, stream) else {
+            // La rete può cambiare: ogni tanto si riprova.
+            self.again = Some(Instant::now() + Duration::from_secs(300));
+            return;
+        };
+        shared.update(|s| s.direct = Some(l.kind()));
+        self.link = Some((l, s));
+        self.path = Path::ToDirect;
+        shared.want_key.store(true, Relaxed);
+    }
+
+    /// Manda per la strada diretta; restituisce il fotogramma se invece tocca al server.
+    async fn send(&mut self, shared: &Shared, v: Vec<u8>) -> Option<Vec<u8>> {
+        let key = v[2] == 1;
+        match self.path {
+            Path::ToDirect if key => self.path = Path::Direct,
+            Path::ToServer if key => self.path = Path::Server,
+            Path::ToServer => return None,
+            _ => {}
+        }
+        if self.path != Path::Direct {
+            return Some(v);
+        }
+        let (_, s) = self.link.as_mut()?;
+        if !matches!(timeout(Duration::from_secs(2), direct::write(s, &v)).await, Ok(Ok(()))) {
+            self.lost(shared);
+        }
+        None
+    }
+
+    /// Prossima cosa da fare per il collegamento diretto.
+    async fn next(&mut self) -> Step {
+        let again = self.again;
+        let wait = async move {
+            match again {
+                Some(t) => tokio::time::sleep_until(t.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        if let Some((l, _)) = &self.link {
+            l.conn.closed().await;
+            return Step::Lost;
+        }
+        if let Some(a) = &mut self.attempt {
+            return tokio::select! {
+                Some(m) = a.say.recv() => Step::Say(m),
+                l = a.done.recv() => Step::Joined(l.flatten()),
+            };
+        }
+        wait.await;
+        self.again = None;
+        Step::Say(Msg::Again)
+    }
+}
+
+enum Step {
+    Say(Msg),
+    Joined(Option<direct::Link>),
+    Lost,
 }
 
 async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>) -> Result<(), String> {
@@ -406,6 +511,7 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
         }
         let (mut tx, mut rx) = ws.split();
         let mut heard = Instant::now();
+        let mut pair = Pair::new();
         for m in [Msg::Status { state }, Msg::Shapes { shapes: shapes.clone() }] {
             let _ = timeout(PATIENCE, tx.send(Message::text(m.json()))).await;
         }
@@ -418,7 +524,10 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
                     let Some(o) = o else { return bye(tx).await };
                     remember(shared, &o, &mut state, &mut shapes);
                     let m = match o {
-                        Out::Video(v) => Message::binary(v),
+                        Out::Video(v) => match pair.send(shared, v).await {
+                            Some(v) => Message::binary(v),
+                            None => continue,
+                        },
                         Out::Msg(m) => Message::text(m.json()),
                     };
                     // Una rete bloccata non deve fermare anche lo stop.
@@ -431,15 +540,31 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
                 m = rx.next() => { heard = Instant::now(); match m {
                     Some(Ok(Message::Text(t))) => match Msg::parse(&t) {
                         Ok(Msg::NeedKey) => shared.want_key.store(true, Relaxed),
-                        Ok(Msg::Viewers { count }) => shared.update(|s| s.viewers = count),
+                        Ok(Msg::Viewers { count }) => {
+                            shared.update(|s| s.viewers = count);
+                            if count != 1 { pair.leave(shared) }
+                        }
+                        Ok(Msg::Meet { token, stun }) if direct::ON.load(Relaxed) => {
+                            pair.leave(shared);
+                            pair.attempt = Some(Attempt::start(Side::Send, token, &address, &stun));
+                        }
+                        Ok(Msg::Peer { token, addrs, cert, nat }) => {
+                            if let Some(a) = &pair.attempt { a.peer(&token, &addrs, cert, nat) }
+                        }
                         _ => {}
                     },
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 }},
+                step = pair.next() => match step {
+                    Step::Say(m) => if !matches!(timeout(PATIENCE, tx.send(Message::text(m.json()))).await, Ok(Ok(()))) { break },
+                    Step::Joined(l) => pair.joined(shared, l).await,
+                    Step::Lost => pair.lost(shared),
+                },
                 _ = stopped(shared) => return bye(tx).await,
             }
         }
+        pair.leave(shared);
         shared.live.store(false, Relaxed);
         shared.update(|s| s.phase = Phase::Retrying("connessione persa".into()));
     }

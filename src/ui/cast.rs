@@ -18,6 +18,8 @@ pub struct View {
     config: Config,
     address: String,
     link: String,
+    /// Lo stesso, per chi è nella stessa rete Tailscale.
+    tailscale: Option<String>,
     /// Trasmissione del team, se lo è: niente link, la vede chi può.
     pub team: Option<u32>,
     pointers: Vec<super::wall::Pointer>,
@@ -51,6 +53,7 @@ impl View {
         config: Config,
         address: String,
         link: String,
+        tailscale: Option<String>,
         keys: &Shortcuts,
     ) -> Self {
         Self {
@@ -60,6 +63,7 @@ impl View {
             config,
             address,
             link,
+            tailscale,
             team: None,
             pointers: Vec::new(),
             picture: Picture::default(),
@@ -120,7 +124,10 @@ impl View {
                     (_, State::Blank) => "Oscurato: chi guarda vede nero".to_string(),
                     _ => match s.viewers {
                         0 => "In onda, non guarda ancora nessuno".to_string(),
-                        1 => "In onda, 1 persona guarda".to_string(),
+                        1 => match s.direct {
+                            Some(k) => format!("In onda, 1 persona guarda (collegamento diretto: {k})"),
+                            None => "In onda, 1 persona guarda".to_string(),
+                        },
                         n => format!("In onda, {n} persone guardano"),
                     },
                 });
@@ -192,6 +199,15 @@ impl View {
             ui.ctx().copy_text(self.link.clone());
             self.copied = Some(now);
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+        }
+        if let Some(t) = &self.tailscale {
+            if ui
+                .button("Copia link per Tailscale")
+                .on_hover_text("Per chi è nella tua stessa rete Tailscale")
+                .clicked()
+            {
+                ui.ctx().copy_text(t.clone());
+            }
         }
         egui::Grid::new("accesso").num_columns(2).show(ui, |ui| {
             let mut rows = vec![("Indirizzo", &self.address), ("PIN", &self.config.pin)];

@@ -57,6 +57,7 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_WEB_CLIENT_ID` | Attivano il team, vedi sotto. |
 | `OIDC_ROLE` | Facoltativo: entra solo chi ha questo ruolo nel progetto. |
 | `OIDC_TEAM_CLAIM`, `OIDC_ROLE_CLAIM`, `OIDC_SCOPES` | Solo per provider diversi da Zitadel, vedi sotto. |
+| `DIRECT`, `STUN` | Collegamento diretto quando si è in due, vedi sotto. |
 | `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
 | `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
 
@@ -94,6 +95,10 @@ Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazion
 - `OIDC_TEAM_CLAIM`: il campo che dice di che team è una persona. Con `*` tutti quelli che riescono ad accedere vedono tutti: va bene solo per un provider aziendale, mai per uno pubblico.
 - `OIDC_ROLE_CLAIM`: dove stanno ruoli o gruppi, per esempio `groups`. Il campo deve arrivare da `userinfo`.
 - `OIDC_SCOPES`: di solito `openid profile offline_access`.
+
+**In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
+
+Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=false` spegne tutto, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.
 
 Il team vive nella memoria di un solo server: i relay in cascata servono per gli spettatori, non per l'accesso.
 

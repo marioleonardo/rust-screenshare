@@ -1,5 +1,6 @@
 //! Ricezione: un thread di rete e uno che decodifica (e registra, se richiesto).
 
+use crate::direct::{self, Attempt, Side};
 use crate::recorder::Recorder;
 use crate::{Meter, Notify, Rates};
 use futures_util::{SinkExt, StreamExt};
@@ -31,10 +32,14 @@ pub struct Status {
     pub state: State,
     pub codec: Option<Codec>,
     pub rates: Rates,
+    /// Dalla cattura all'immagine pronta. Vale solo se i due orologi sono d'accordo.
+    pub delay_ms: f32,
     pub shapes: Vec<Shape>,
     pub frame: Arc<Frame>,
     pub version: u64,
     pub recording: Option<PathBuf>,
+    /// Strada usata se il video non passa dal server, e quanto è lunga.
+    pub direct: Option<(&'static str, Duration)>,
     pub notice: Option<String>,
 }
 
@@ -75,10 +80,12 @@ impl Receiver {
                 state: State::Live,
                 codec: None,
                 rates: Rates::default(),
+                delay_ms: 0.0,
                 shapes: Vec::new(),
                 frame: Arc::default(),
                 version: 0,
                 recording: None,
+                direct: None,
                 notice: None,
             }),
             stop: AtomicBool::new(false),
@@ -132,6 +139,50 @@ async fn stopped(shared: &Shared) {
     }
 }
 
+/// Il video può arrivare dal server o direttamente: si cambia solo su un'immagine completa più nuova.
+#[derive(Default)]
+struct Paths {
+    direct: bool,
+    last: u32,
+}
+
+impl Paths {
+    fn take(&mut self, direct: bool, b: &[u8]) -> bool {
+        let Ok((h, _)) = unpack(b) else { return true };
+        if direct != self.direct {
+            if !h.key || h.seq.wrapping_sub(self.last) > u32::MAX / 2 {
+                return false;
+            }
+            self.direct = direct;
+        }
+        self.last = h.seq;
+        true
+    }
+}
+
+/// Una lettura che non c'è non arriva mai.
+async fn maybe<T>(rx: &mut Option<Rx<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+enum Step {
+    Say(Msg),
+    Joined(Option<direct::Link>),
+}
+
+async fn step(a: &mut Option<Attempt>) -> Step {
+    match a {
+        Some(a) => tokio::select! {
+            Some(m) = a.say.recv() => Step::Say(m),
+            l = a.done.recv() => Step::Joined(l.flatten()),
+        },
+        None => std::future::pending().await,
+    }
+}
+
 async fn network(
     shared: &Shared,
     address: &str,
@@ -166,11 +217,17 @@ async fn network(
         shared.update(|s| s.phase = Phase::Watching);
         let _ = frames.send(In::Reset).await;
         let mut heard = Instant::now();
+        let mut paths = Paths::default();
+        let mut attempt: Option<Attempt> = None;
+        let mut link: Option<direct::Link> = None;
+        let mut near: Option<Rx<Vec<u8>>> = None;
+        let mut gauge = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until((heard + SILENCE).into()) => break,
                 m = ws.next() => { heard = Instant::now(); match m {
                     Some(Ok(Message::Binary(b))) => {
+                        if !paths.take(false, &b) { continue }
                         tokio::select! {
                             _ = frames.send(In::Video(b)) => {}
                             _ = stopped(shared) => return Phase::Ended,
@@ -184,12 +241,48 @@ async fn network(
                                 let _ = frames.send(In::Blank).await;
                             }
                         }
+                        Ok(Msg::Meet { token, stun }) if direct::ON.load(Relaxed) => {
+                            attempt = Some(Attempt::start(Side::Watch, token, address, &stun));
+                        }
+                        Ok(Msg::Peer { token, addrs, cert, nat }) => {
+                            if let Some(a) = &attempt { a.peer(&token, &addrs, cert, nat) }
+                        }
                         Ok(Msg::Shapes { shapes }) => shared.update(|s| s.shapes = shapes),
                         _ => {}
                     },
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 }},
+                s = step(&mut attempt) => match s {
+                    Step::Say(m) => { let _ = timeout(SILENCE, ws.send(Message::text(m.json()))).await; }
+                    Step::Joined(l) => {
+                        attempt = None;
+                        if let Some(l) = l {
+                            let (tx, rx) = channel(2);
+                            tokio::spawn(direct::read(l.conn.clone(), tx));
+                            shared.update(|s| s.direct = Some((l.kind(), l.rtt())));
+                            (link, near) = (Some(l), Some(rx));
+                        }
+                    }
+                },
+                b = maybe(&mut near) => match b {
+                    Some(b) => {
+                        if !paths.take(true, &b) { continue }
+                        tokio::select! {
+                            _ = frames.send(In::Video(b.into())) => {}
+                            _ = stopped(shared) => return Phase::Ended,
+                        }
+                    }
+                    None => {
+                        (link, near) = (None, None);
+                        shared.update(|s| s.direct = None);
+                        let _ = timeout(SILENCE, ws.send(Message::text(Msg::NeedKey.json()))).await;
+                    }
+                },
+                _ = gauge.tick(), if link.is_some() => {
+                    let d = link.as_ref().map(|l| (l.kind(), l.rtt()));
+                    shared.status.lock().unwrap().direct = d;
+                }
                 Some(()) = asked.recv() => {
                     let _ = timeout(SILENCE, ws.send(Message::text(Msg::NeedKey.json()))).await;
                 }
@@ -199,7 +292,7 @@ async fn network(
                 }
             }
         }
-        shared.update(|s| s.phase = Phase::Retrying);
+        shared.update(|s| (s.phase, s.direct) = (Phase::Retrying, None));
     }
 }
 
@@ -224,6 +317,10 @@ fn decode(shared: &Shared, mut frames: Rx<In>, ask: UnboundedSender<()>) {
             In::Video(b) => match show(&b, &mut dec, &mut waiting, &mut out) {
                 Ok(new) => {
                     meter.add(b.len());
+                    if let Ok((h, _)) = unpack(&b) {
+                        let ms = crate::now_ms() as f64 - h.time_ms as f64;
+                        shared.status.lock().unwrap().delay_ms = ms as f32;
+                    }
                     new
                 }
                 Err(_) => {

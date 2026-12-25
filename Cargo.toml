@@ -23,6 +23,11 @@ serde = { version = "1", features = ["derive"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 global-hotkey = "0.11"
 local-ip-address = "0.6"
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+socket2 = "0.6"
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
 dirs = "6"

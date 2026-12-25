@@ -43,6 +43,11 @@ pub struct Config {
     pub recheck: Duration,
     /// Chi perde la linea del team continua a vedere e trasmettere per questo tempo, poi basta.
     pub linger: Duration,
+    /// Quando si è in due, fa conoscere i due computer così si collegano senza passare di qui.
+    /// Risponde anche in UDP, sulla stessa porta e su quella dopo.
+    pub direct: bool,
+    /// Server STUN da usare al posto di questo, `host:porta`.
+    pub stun: Vec<String>,
 }
 
 impl Default for Config {
@@ -57,6 +62,8 @@ impl Default for Config {
             oidc: None,
             recheck: Duration::from_secs(600),
             linger: Duration::from_secs(120),
+            direct: false,
+            stun: Vec::new(),
         }
     }
 }
@@ -77,6 +84,12 @@ pub(crate) struct App {
     pub metrics: Metrics,
     pub gate: Arc<gate::Gate>,
     pub team: Arc<team::Team>,
+}
+
+impl App {
+    fn stun(&self) -> &[String] {
+        &self.cfg.stun
+    }
 }
 
 pub fn router(cfg: Config) -> Router {
@@ -164,6 +177,7 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
 
 /// Serve finché `stop` non termina; al ritorno la porta è di nuovo libera.
 pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output = ()>) -> std::io::Result<()> {
+    let at = listener.local_addr()?;
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
         // Un buffer enorme nasconderebbe il ritardo degli spettatori lenti.
@@ -173,9 +187,42 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
         #[cfg(target_os = "linux")]
         let _ = s.set_tcp_notsent_lowat(32 * 1024);
     });
+    let mut cfg = cfg;
+    let mut udp = Vec::new();
+    if cfg.direct && cfg.stun.is_empty() {
+        // Con due porte si capisce anche che tipo di router c'è di là.
+        for port in [at.port(), at.port().saturating_add(1)] {
+            if let Ok(s) = tokio::net::UdpSocket::bind((at.ip(), port)).await {
+                udp.push(s);
+                cfg.stun.push(format!(":{port}"));
+            }
+        }
+    }
     let service = router(cfg).into_make_service_with_connect_info::<SocketAddr>();
     tokio::select! {
         r = async { axum::serve(listener, service).await } => r,
+        _ = where_am_i(udp) => Ok(()),
         _ = stop => Ok(()),
+    }
+}
+
+/// Dice a chi chiede da quale indirizzo si vede arrivare.
+async fn where_am_i(udp: Vec<tokio::net::UdpSocket>) {
+    futures_util::future::join_all(udp.into_iter().map(answer)).await;
+    std::future::pending().await
+}
+
+async fn answer(udp: tokio::net::UdpSocket) {
+    let mut b = [0u8; 1500];
+    loop {
+        // Un errore riguarda un singolo mittente: si va avanti.
+        match udp.recv_from(&mut b).await {
+            Ok((n, from)) => {
+                if let Some(r) = video::stun::reply(&b[..n], from) {
+                    let _ = udp.try_send_to(&r, from);
+                }
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
     }
 }
