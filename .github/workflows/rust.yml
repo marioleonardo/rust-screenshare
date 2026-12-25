@@ -118,6 +118,12 @@ jobs:
         continue-on-error: ${{ runner.os == 'macOS' }}
         run: cargo test --locked --test capture -- --ignored --nocapture
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - if: matrix.name != 'macos-amd64'
+        shell: bash
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p relay -p fakeoidc --bins --features relay/native
+          python3 -m pip install --break-system-packages psutil
+          python3 scripts/idle.py target/${{ matrix.target }}/release 60
       - uses: actions/upload-artifact@v4
         with:
           name: proj-${{ matrix.name }}

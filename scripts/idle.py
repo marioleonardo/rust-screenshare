@@ -1,6 +1,7 @@
-"""Quanto costa l'agente in attesa, solo Linux. Uso: idle.py <cartella eseguibili> [secondi].
-Servono proj, relay e fakeoidc. Se c'è, dbus-run-session gli dà un posto per icona e notifiche."""
+"""Quanto costa l'agente in attesa. Uso: idle.py <cartella eseguibili> [secondi].
+Servono proj, relay, fakeoidc e psutil. Su Linux, se c'è, dbus-run-session gli dà un posto per icona e notifiche."""
 import base64, hashlib, http.client, json, os, pathlib, shutil, subprocess, sys, tempfile, time, urllib.parse
+import psutil
 
 run, secs = pathlib.Path(sys.argv[1]).resolve(), int(sys.argv[2]) if len(sys.argv) > 2 else 60
 OIDC, RELAY, BACK = 9391, 9392, "http://127.0.0.1:1/"
@@ -23,21 +24,17 @@ def sign_in(home):
     (home / "accesso").write_text(json.dumps(dict(server=server, issuer=issuer, client_id="app", token=t["refresh_token"])))
     (home / "team.json").write_text(json.dumps(dict(server=server, issuer=issuer, client_id="app", signed_in=True, device="0" * 32)))
 
-def agent():
-    """Il processo vero, sotto dbus-run-session."""
-    for p in pathlib.Path("/proc").glob("[0-9]*"):
-        try:
-            if (p / "exe").resolve() == run / "proj" and str(home).encode() in (p / "environ").read_bytes():
-                return p
-        except OSError:
-            pass
+def tree(p):
+    try:
+        return [p, *p.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return []
 
 def seen(p):
-    s = (p / "stat").read_text().rsplit(")", 1)[1].split()
-    wakes = sum(int(l.split()[1]) for t in (p / "task").glob("*/status") for l in t.read_text().splitlines() if "ctxt" in l)
-    return (int(s[11]) + int(s[12])) * 1000 // os.sysconf("SC_CLK_TCK"), wakes
+    t, c = p.cpu_times(), p.num_ctx_switches()
+    return round((t.user + t.system) * 1000), c.voluntary + c.involuntary
 
-with tempfile.TemporaryDirectory() as d:
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     home, procs = pathlib.Path(d) / "casa", []
     home.mkdir()
     env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower() and k not in ("DISPLAY", "WAYLAND_DISPLAY")}
@@ -50,24 +47,20 @@ with tempfile.TemporaryDirectory() as d:
         sign_in(home)
         bus = ["dbus-run-session", "--"] if shutil.which("dbus-run-session") else []
         procs.append(subprocess.Popen([*bus, run / "proj", "--agente"], env=env | dict(PROJ_HOME=str(home), HOME=str(home)),
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         time.sleep(10)
-        p = agent()
+        p = next(x for x in tree(psutil.Process(procs[-1].pid)) if x.name().startswith("proj"))
         # Collegato davvero, altrimenti si misura un agente che non fa niente.
-        mine = {os.readlink(f) for f in (p / "fd").iterdir()}
-        rows = [l.split() for l in pathlib.Path("/proc/net/tcp").read_text().splitlines()[1:]]
-        assert any(r[2].endswith(f":{RELAY:04X}") and r[3] == "01" and f"socket:[{r[9]}]" in mine for r in rows), "non è collegato"
+        assert any(c.raddr and c.raddr.port == RELAY and c.status == "ESTABLISHED" for c in p.net_connections()), "non è collegato"
         a = seen(p)
         time.sleep(secs)
         b = seen(p)
-        mem = {l.split()[0]: int(l.split()[1]) for l in (p / "smaps_rollup").read_text().splitlines()[1:]}
-        own = mem["Private_Clean:"] + mem["Private_Dirty:"]
-        print(f"{secs} s: {b[0] - a[0]} ms di CPU, {max(b[1] - a[1], 0)} risvegli, {len(list((p / 'task').iterdir()))} thread, "
-              f"{mem['Private_Dirty:'] / 1024:.1f} MB scritti da lui, {own / 1024:.1f} MB col programma caricato, "
-              f"{mem['Rss:'] / 1024:.1f} MB residenti")
+        m = p.memory_full_info()
+        print(f"{sys.platform}, {secs} s: {b[0] - a[0]} ms di CPU, {b[1] - a[1]} risvegli, {p.num_threads()} thread, "
+              f"{m.uss / 1e6:.1f} MB propri, {m.rss / 1e6:.1f} MB residenti")
+        assert b[0] - a[0] < secs * 10, "a riposo usa più dell'1% di un processore"
     finally:
-        if len(procs) == 3:
-            os.killpg(procs[2].pid, 15)
         for x in reversed(procs):
-            x.terminate()
+            for y in reversed(tree(psutil.Process(x.pid)) if x.poll() is None else []):
+                y.terminate()
             x.wait()
