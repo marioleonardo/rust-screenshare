@@ -66,6 +66,8 @@ pub struct Status {
     pub rates: Rates,
     /// Tempo medio di compressione.
     pub encode_ms: f32,
+    /// Metodo di cattura e millisecondi per immagine.
+    pub capture: (&'static str, f32),
     pub skipped: u32,
     /// Chi sta comprimendo davvero (per esempio "nvenc").
     pub engine: String,
@@ -374,7 +376,7 @@ fn produce(shared: &Arc<Shared>, cfg: &Config, out: &UnboundedSender<Out>) -> Re
     let mut raw = Frame::default();
     let mut current = Arc::new(Frame::default());
     let (mut seq, mut failures, mut skipped) = (0u32, 0, 0);
-    let (mut meter, mut busy) = (Meter::new(), (0.0f32, 0u32));
+    let (mut meter, mut busy, mut grabbed) = (Meter::new(), (0.0f32, 0u32), (0.0f32, 0u32));
     let (mut state, mut crop) = (State::Live, FULL);
     // Immagine nuova non ancora partita: H.264 ne salta, e a schermo fermo resterebbe la vecchia.
     let mut pending = false;
@@ -406,12 +408,15 @@ fn produce(shared: &Arc<Shared>, cfg: &Config, out: &UnboundedSender<Out>) -> Re
         }
         if let Some(r) = meter.tick() {
             let ms = busy.0 / busy.1.max(1) as f32;
-            busy = (0.0, 0);
-            shared.update(|s| (s.rates, s.encode_ms, s.skipped) = (r, ms, skipped));
+            let capture = (source.describe(), grabbed.0 / grabbed.1.max(1) as f32);
+            (busy, grabbed) = ((0.0, 0), (0.0, 0));
+            shared.update(|s| (s.rates, s.encode_ms, s.skipped, s.capture) = (r, ms, skipped, capture));
         }
         fresh &= state == State::Live;
         if state == State::Live {
+            let t = Instant::now();
             if let Some(f) = source.grab(Duration::from_millis(1))? {
+                grabbed = (grabbed.0 + t.elapsed().as_secs_f32() * 1000.0, grabbed.1 + 1);
                 raw = f;
                 fresh = true;
             }

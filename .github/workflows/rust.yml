@@ -113,10 +113,11 @@ jobs:
         run: cargo test --workspace --exclude web --locked
       - if: runner.os == 'Linux'
         run: xvfb-run -s "-screen 0 1280x720x24" cargo test --locked --test capture -- --ignored
+      # Una prova alla volta: Windows non duplica due volte lo stesso schermo.
       # Lo schermo vero della macchina di prova. Sul Mac può mancare il permesso: non blocca.
       - if: runner.os == 'Windows' || matrix.name == 'macos-arm64'
         continue-on-error: ${{ runner.os == 'macOS' }}
-        run: cargo test --locked --test capture -- --ignored --nocapture
+        run: cargo test --locked --test capture -- --ignored --nocapture --test-threads=1
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - if: matrix.name != 'macos-amd64'
         shell: bash
