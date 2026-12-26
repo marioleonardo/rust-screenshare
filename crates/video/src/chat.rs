@@ -344,6 +344,64 @@ pub struct Meeting {
     pub link: Option<String>,
     /// Quante volte è cambiata: serve ai calendari.
     pub version: u32,
+    pub every: Every,
+    /// Il fuso di chi l'ha creata, come "Europe/Rome": una riunione alle 9 resta alle 9 anche con l'ora legale.
+    pub zone: String,
+    /// Secondi da aggiungere a `start` per avere l'ora in quel fuso. Lo calcola il server.
+    pub offset: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Every {
+    #[default]
+    Never,
+    Day,
+    Workday,
+    Week,
+    TwoWeeks,
+    Month,
+}
+
+impl Every {
+    pub const ALL: [Every; 6] = [Every::Never, Every::Day, Every::Workday, Every::Week, Every::TwoWeeks, Every::Month];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Every::Never => "No",
+            Every::Day => "Ogni giorno",
+            Every::Workday => "Dal lunedì al venerdì",
+            Every::Week => "Ogni settimana",
+            Every::TwoWeeks => "Ogni due settimane",
+            Every::Month => "Ogni mese",
+        }
+    }
+
+    /// Il giorno della volta dopo; i giorni si contano dal 1970.
+    pub fn after(self, day: i64) -> Option<i64> {
+        // Il 1970 è cominciato di giovedì.
+        let weekday = |d: i64| (d + 3).rem_euclid(7);
+        Some(match self {
+            Every::Never => return None,
+            Every::Day => day + 1,
+            Every::Workday => (day + 1..).find(|d| weekday(*d) < 5)?,
+            Every::Week => day + 7,
+            Every::TwoWeeks => day + 14,
+            // Il 31 salta i mesi che non ce l'hanno, come nei calendari.
+            Every::Month => (day + 28..day + 62).find(|d| date(*d).2 == date(day).2)?,
+        })
+    }
+
+    fn rule(self) -> Option<&'static str> {
+        Some(match self {
+            Every::Never => return None,
+            Every::Day => "FREQ=DAILY",
+            Every::Workday => "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            Every::Week => "FREQ=WEEKLY",
+            Every::TwoWeeks => "FREQ=WEEKLY;INTERVAL=2",
+            Every::Month => "FREQ=MONTHLY",
+        })
+    }
 }
 
 impl Meeting {
@@ -355,6 +413,18 @@ impl Meeting {
     pub fn url(&self, server: &str) -> Option<String> {
         let pin = self.link.as_ref()?;
         Some(format!("{}/#riunione={}&pin={pin}", server.trim_end_matches('/'), self.id))
+    }
+
+    fn time(&self, name: &str, secs: u64) -> String {
+        match self.every {
+            // Una serie va scritta nel suo fuso, o con l'ora legale si sposta.
+            Every::Never => format!("{name}:{}", utc(secs)),
+            _ if self.zone.is_empty() => format!("{name}:{}", utc(secs)),
+            _ => {
+                let t = utc(secs.saturating_add_signed(self.offset.into()));
+                format!("{name};TZID={}:{}", self.zone, t.trim_end_matches('Z'))
+            }
+        }
     }
 
     /// Per i calendari: Outlook, Google, Apple e simili. `organizer` è l'indirizzo di chi manda.
@@ -376,12 +446,13 @@ impl Meeting {
             format!("UID:{}@condivisione-schermo", self.id),
             format!("SEQUENCE:{}", self.version),
             format!("DTSTAMP:{}", utc(self.start)),
-            format!("DTSTART:{}", utc(self.start)),
-            format!("DTEND:{}", utc(self.end())),
+            self.time("DTSTART", self.start),
+            self.time("DTEND", self.end()),
             format!("SUMMARY:{}", escape(&self.title)),
             format!("DESCRIPTION:{}", escape(&note)),
             format!("STATUS:{}", if cancelled { "CANCELLED" } else { "CONFIRMED" }),
         ];
+        l.extend(self.every.rule().map(|r| format!("RRULE:{r}")));
         l.extend(url.map(|u| format!("URL:{u}")));
         if let Some(o) = organizer {
             let name: String = self.by.name.chars().filter(|c| !matches!(c, '"' | ';' | ':' | ',')).collect();
@@ -437,6 +508,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn la_volta_dopo() {
+        let day = |y, m, d| (0..40_000).find(|n| date(*n) == (y, m, d)).unwrap();
+        let next = |e: Every, y, m, d| date(e.after(day(y, m, d)).unwrap());
+        assert_eq!(next(Every::Workday, 2027, 1, 1), (2027, 1, 4), "dal venerdì al lunedì");
+        assert_eq!(next(Every::Week, 2026, 12, 30), (2027, 1, 6));
+        assert_eq!(next(Every::Month, 2027, 1, 31), (2027, 3, 31));
+        assert_eq!(next(Every::Month, 2027, 2, 28), (2027, 3, 28));
+        assert_eq!(Every::Never.after(0), None);
+    }
+
+    #[test]
     fn invito_per_i_calendari() {
         let m = Meeting {
             id: "ab".into(),
@@ -457,6 +539,9 @@ mod tests {
         assert!(flat.contains("https://x.example/#riunione=ab&pin=77"));
         assert!(flat.contains("CN=\"Anna Prova\":mailto:team@example.com"));
         assert!(m.ics("", None, true).contains("METHOD:CANCEL"));
+        let m = Meeting { every: Every::Workday, zone: "Europe/Rome".into(), offset: 3600, ..m };
+        let i = m.ics("", None, false);
+        assert!(i.contains("DTSTART;TZID=Europe/Rome:20261225T100000\r\n") && i.contains("BYDAY=MO,TU,WE,TH,FR"));
         assert_eq!((date(0), date(19_782), date(-1)), ((1970, 1, 1), (2024, 2, 29), (1969, 12, 31)));
     }
 }

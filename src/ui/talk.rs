@@ -285,6 +285,7 @@ impl Talk {
         let mut act = None;
         let area = egui::ScrollArea::vertical().id_salt(with).auto_shrink(false).stick_to_bottom(true);
         area.show(ui, |ui| {
+            ui.add_space(8.0);
             let far = kept && find.is_none() && s.more.get(with) == Some(&true);
             if (more || far) && ui.button("Messaggi precedenti").clicked() {
                 self.shown += PAGE;
@@ -834,7 +835,9 @@ impl Bubble<'_> {
             }
             ui.weak(RichText::new(info.join(" · ")).small());
             if !matches!(m.content, Content::Gone) {
-                ui.menu_button(RichText::new("•••").small(), |ui| self.menu(ui, act)).response.on_hover_text("Altro");
+                let dots = egui::Button::new(RichText::new("•••").small().weak()).frame(false);
+                let r = egui::containers::menu::MenuButton::from_button(dots).ui(ui, |ui| self.menu(ui, act)).0;
+                r.on_hover_text("Altro");
             }
         });
         if let Some((id, of)) = &self.quote {

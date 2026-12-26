@@ -47,6 +47,14 @@ struct Team {
     guest: Option<(String, String, String)>,
 }
 
+impl Team {
+    /// Ho la mano alzata.
+    fn hand(&self) -> bool {
+        let call = self.calls.iter().find(|c| Some(c.id) == self.call);
+        call.is_some_and(|c| c.people.iter().any(|p| p.person == self.me && p.hand))
+    }
+}
+
 thread_local! {
     static TEAM: RefCell<Team> = RefCell::default();
 }
@@ -111,16 +119,12 @@ pub fn setup() {
         with(|t| *t = Team { login: t.login.take(), ..Team::default() });
         show("inside", false);
         show("signin", true);
+        ["tshare", "orlink", "newmeeting", "plan"].into_iter().for_each(|i| show(i, false));
+        fill(&get("meetings"), []);
+        text("mstate", "Per vedere le riunioni entra prima nel team.");
         state("Sei uscito dal team.");
     });
     on("tshare", "click", || ask(Ask::Share { title: "Schermo dal browser".into(), only: Vec::new() }));
-    on("auto", "change", || {
-        let on = get::<HtmlInputElement>("auto").checked();
-        let _ = window().local_storage().map(|s| s.map(|s| s.set_item("auto", if on { "1" } else { "0" })));
-        update();
-    });
-    let auto = window().local_storage().ok().flatten().and_then(|s| s.get_item("auto").ok().flatten());
-    get::<HtmlInputElement>("auto").set_checked(auto.as_deref() != Some("0"));
     on("open", "click", || {
         if let Some(share) = with(|t| t.now) {
             ask(Ask::OpenLink { share, on: !with(|t| t.open) });
@@ -129,14 +133,9 @@ pub fn setup() {
     on("mic", "click", || set_mic(!with(|t| t.mic)));
     on("cmic", "click", || set_mic(!with(|t| t.mic)));
     on("hangup", "click", hang_up);
-    on("ring", "click", || {
-        let (tag, name) = chat::chosen();
-        let me = with(|t| t.people.iter().find(|p| p.id == t.me).map(|p| p.name.clone())).unwrap_or_default();
-        let (title, only) = match tag.as_str() {
-            "" => ("Chiamata del team".to_string(), vec![]),
-            _ => (format!("{me} e {name}"), vec![tag]),
-        };
-        ask(Ask::Call { title, only, meeting: None });
+    on("hand", "click", || {
+        let Some(share) = with(|t| t.call) else { return };
+        ask(Ask::Hand { share, on: !with(|t| t.hand()) });
     });
     on("enter", "submit", || {
         let name = value("gname");
@@ -148,11 +147,12 @@ pub fn setup() {
         visit();
     });
     chat::setup();
+    crate::plan::setup();
     if let Some((meeting, pin)) = invited() {
         // Chi ha il link entra senza account: il resto della pagina non serve.
         with(|t| (t.guest, t.listen) = (Some((meeting, pin, String::new())), true));
         show("guest", true);
-        show("cards", false);
+        crate::look::bare();
         input();
         return;
     }
@@ -194,6 +194,10 @@ pub fn setup() {
         };
         with(|t| t.login = Some(login));
         show("team", true);
+        show("noteam", false);
+        if document().get_element_by_id("stage").is_some_and(|s| s.has_attribute("hidden")) {
+            crate::look::go(video::look::Tab::Team);
+        }
         let q = UrlSearchParams::new_with_str(&window().location().search().unwrap_or_default());
         let q = |k: &str| q.as_ref().ok().and_then(|q| q.get(k));
         if q("state").is_some() {
@@ -304,10 +308,21 @@ fn calls() {
     if let Some(c) = &now {
         text("ctopic", &format!("In chiamata: {}", c.title));
         let others = c.people.iter().filter(|p| p.person != me);
-        let names: Vec<_> = others.map(|p| if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) }).collect();
+        let names = others.map(|p| {
+            let hand = if p.hand { "✋ " } else { "" };
+            if p.mic {
+                format!("{hand}{}", p.name)
+            } else {
+                format!("{hand}{} (muto)", p.name)
+            }
+        });
+        let names: Vec<_> = names.collect();
+        let up = with(|t| t.hand());
+        pressed("hand", up);
+        text("hand", if up { "Abbassa la mano" } else { "Alza la mano" });
         text("cpeople", &if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") });
     }
-    let (all, plans) = with(|t| (t.calls.clone(), t.meetings.clone()));
+    let all = with(|t| t.calls.clone());
     let mut list: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
     for c in all.iter().filter(|c| now.as_ref().is_none_or(|n| n.id != c.id)) {
         let id = c.id;
@@ -321,14 +336,23 @@ fn calls() {
         };
         list.push((label, Box::new(go)));
     }
-    let today = (js_sys::Date::now() / 1000.0) as u64;
-    let soon = plans.into_iter().filter(|m| m.end() > today && !all.iter().any(|c| c.meeting.as_ref() == Some(&m.id)));
-    for m in soon.take(10) {
-        let label = format!("{}  {} ({} min): inizia", when(m.start), m.title, m.minutes);
-        let ask_it = move || ask(Ask::Call { title: String::new(), only: vec![], meeting: Some(m.id) });
-        list.push((label, Box::new(ask_it)));
-    }
     buttons("calls", list);
+}
+
+/// Entra nella riunione se è già cominciata, altrimenti la comincia.
+pub fn begin(meeting: &str) {
+    match with(|t| t.calls.iter().find(|c| c.meeting.as_deref() == Some(meeting)).map(|c| c.id)) {
+        Some(id) => {
+            enter(id);
+            calls();
+        }
+        None => ask(Ask::Call { title: String::new(), only: vec![], meeting: Some(meeting.into()) }),
+    }
+}
+
+fn plans() {
+    let (all, me) = with(|t| (t.meetings.clone(), t.people.iter().find(|p| p.id == t.me).map(|p| p.tag.clone())));
+    crate::plan::draw(&all, &me.unwrap_or_else(|| chat::office().1.tag));
 }
 
 async fn endpoints() -> Result<(Login, JsValue), String> {
@@ -474,6 +498,8 @@ fn event(r: Raw) {
             } else {
                 chat::signed_in(&me);
                 show("staff", true);
+                show("tshare", true);
+                show("orlink", true);
             }
             // Dopo una caduta si rientra dove si era.
             let (now, call) = with(|t| (t.now, t.call));
@@ -497,9 +523,12 @@ fn event(r: Raw) {
         }
         Tell::People { people } => {
             let me = with(|t| t.me);
-            let names: Vec<_> = people.iter().filter(|p| p.id != me).map(|p| p.name.as_str()).collect();
-            let list = if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") };
-            text("people", &list);
+            chat::people(&people);
+            let mut all: Vec<_> = people.iter().filter(|p| p.id != me).map(chat::person).collect();
+            if all.is_empty() {
+                all.push(el("li", "hint", "Per ora ci sei solo tu."));
+            }
+            fill(&get("people"), all);
             with(|t| t.people = people);
         }
         Tell::Shares { shares } => {
@@ -516,12 +545,26 @@ fn event(r: Raw) {
         }
         Tell::Meetings { meetings } => {
             with(|t| t.meetings = meetings);
+            plans();
             calls();
+        }
+        Tell::Planned { message, ok } => crate::plan::planned(&message, ok),
+        Tell::Cards { cards } => {
+            chat::event(Tell::Cards { cards });
+            let me = with(|t| t.me);
+            let people = with(|t| t.people.clone());
+            if people.len() > 1 {
+                fill(&get("people"), people.iter().filter(|p| p.id != me).map(chat::person));
+            }
         }
         m @ (Tell::Ready { .. }
         | Tell::Contacts { .. }
         | Tell::Said { .. }
         | Tell::Sent { .. }
+        | Tell::Office { .. }
+        | Tell::Typing { .. }
+        | Tell::Past { .. }
+        | Tell::Notice { .. }
         | Tell::Unsent { .. }) => chat::event(m),
         Tell::Granted { share, room, pin, key } => {
             with(|t| (t.asked, t.mine) = (Some(share), true));
@@ -539,7 +582,7 @@ fn event(r: Raw) {
         }
         Tell::Refused { message } => state(&format!("Impossibile trasmettere: {message}")),
         Tell::VoiceAsked { by, .. } => {
-            text("question", &format!("{} ti invita a parlare. Aprire il microfono?", by.name));
+            text("question2", &format!("{} ti invita a parlare. Aprire il microfono?", by.name));
             show("ask", true);
         }
         Tell::Pointed { by, at, .. } => {
@@ -557,9 +600,9 @@ fn driving() -> bool {
 }
 
 /// Allinea la pagina a chi trasmette adesso, e apre gli schermi nuovi se si vuole così.
-fn update() {
+pub fn update() {
     recording();
-    let auto = get::<HtmlInputElement>("auto").checked();
+    let auto = crate::setup::auto();
     let (open, own) = with(|t| {
         let mut open = None;
         for s in &t.shares {

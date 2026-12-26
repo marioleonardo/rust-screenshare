@@ -3319,6 +3319,7 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
@@ -5906,6 +5907,7 @@ dependencies = [
  "base64 0.22.1",
  "fakeoidc",
  "futures-util",
+ "jiff",
  "lapin",
  "lettre",
  "object_store",
@@ -7889,6 +7891,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
+ "seal",
  "serde",
  "video",
  "wasm-bindgen",

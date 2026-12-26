@@ -5,6 +5,9 @@ mod caster;
 mod chat;
 mod dom;
 mod home;
+mod look;
+mod plan;
+mod setup;
 mod team;
 mod viewer;
 mod voice;
@@ -13,6 +16,7 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(start)]
 pub fn start() {
+    look::setup();
     home::setup();
     team::setup();
 }

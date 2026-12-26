@@ -476,6 +476,21 @@ impl Inner {
     }
 
     /// Crea o cambia un gruppo.
+    /// Le riunioni che si ripetono, finite da un po', passano alla volta dopo.
+    fn advance(&mut self, now: u64) {
+        let busy: Vec<String> = self.shares.values().filter_map(|l| l.meeting.clone()).collect();
+        let mut moved = false;
+        for p in self.meetings.iter_mut().filter(|p| !busy.contains(&p.meeting.id)) {
+            while p.meeting.end() + 600 < now && again(&mut p.meeting).is_some() {
+                moved = true;
+            }
+        }
+        if moved {
+            self.dirty = true;
+            self.refresh();
+        }
+    }
+
     fn group(&mut self, id: u64, g: Group) {
         let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
         let (org, me) = (s.org.clone(), s.me.tag.clone());
@@ -1372,6 +1387,9 @@ impl Team {
             emails,
             link,
             version: before.as_ref().map_or(0, |b| b.version + 1),
+            every: m.every,
+            offset: local(&m.zone, m.start).map_or(0, |z| z.offset().seconds()),
+            zone: local(&m.zone, m.start).map_or(String::new(), |_| m.zone),
         };
         if new.link.is_none() {
             i.dismiss(&new.id);
@@ -1743,6 +1761,25 @@ struct Letter {
 }
 
 /// I lavori da fare ogni tanto: salvare, mandare gli avvisi, buttare il vecchio.
+/// L'ora in quel fuso. None se il fuso non esiste.
+fn local(zone: &str, secs: u64) -> Option<jiff::ZonedDateTime> {
+    let fine = !zone.is_empty() && zone.len() <= 64;
+    let tz = fine.then(|| jiff::tz::TimeZone::get(zone).ok()).flatten()?;
+    Some(jiff::Timestamp::from_second(secs as i64).ok()?.to_zoned_datetime(tz))
+}
+
+/// Porta una riunione che si ripete alla prossima volta, alla stessa ora di chi l'ha creata.
+fn again(m: &mut Meeting) -> Option<()> {
+    let z = local(&m.zone, m.start).or_else(|| local("UTC", m.start))?;
+    let zero = jiff::civil::date(1970, 1, 1);
+    let day = m.every.after((z.date() - zero).get_days().into())?;
+    let (year, month, d) = video::chat::date(day);
+    let date = jiff::civil::Date::new(year as i16, month as i8, d as i8).ok()?;
+    let next = date.to_datetime(z.time()).to_zoned_datetime(z.time_zone().clone()).ok()?;
+    (m.start, m.offset) = (next.timestamp().as_second() as u64, next.offset().seconds());
+    Some(())
+}
+
 pub async fn chores(team: Arc<Team>) {
     let mut tick = interval(Duration::from_secs(1));
     let mut n = 0u64;
@@ -1758,6 +1795,9 @@ pub async fn chores(team: Arc<Team>) {
             }
         }
         n += 1;
+        if n.is_multiple_of(30) {
+            team.inner.lock().unwrap().advance(now() / 1000);
+        }
         if let Some(mail) = &team.mail {
             for (to, from) in team.overdue() {
                 if let Err(e) = mail.unread(&to, &from).await {
@@ -1824,4 +1864,22 @@ fn planned(team: &Arc<Team>, id: u64, m: Meeting, cancel: bool) {
             ok,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn le_nove_restano_le_nove() {
+        let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second() as u64;
+        // La domenica in mezzo comincia l'ora legale.
+        let start = at("2027-03-26T09:00:00+01:00");
+        let mut m = Meeting { start, every: Every::Workday, zone: "Europe/Rome".into(), ..Meeting::default() };
+        again(&mut m).unwrap();
+        assert_eq!((m.start, m.offset), (at("2027-03-29T09:00:00+02:00"), 7200));
+        m.every = Every::Never;
+        assert!(again(&mut m).is_none());
+        assert!(local("Marte/Olimpo", 0).is_none() && local("../../etc/passwd", 0).is_none());
+    }
 }

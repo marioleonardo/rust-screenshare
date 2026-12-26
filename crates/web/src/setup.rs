@@ -1,0 +1,347 @@
+//! Le impostazioni nel browser, con le stesse voci dell'app.
+
+use crate::chat;
+use crate::dom::*;
+use crate::look::{change, look};
+use crate::team::ask;
+use seal::Standing;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use video::chat::{Rule, Status};
+use video::look::*;
+use video::team::Ask;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement, HtmlInputElement, Notification, NotificationOptions, NotificationPermission};
+
+const TOPICS: [&str; 5] = ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio", "Privacy"];
+
+/// Lavoro che il browser fa sul microfono.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    pub noise: bool,
+    pub echo: bool,
+    pub gain: bool,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Sound { noise: true, echo: true, gain: true }
+    }
+}
+
+pub fn sound() -> Sound {
+    kept("audio").unwrap_or_default()
+}
+
+/// Aprire subito gli schermi di chi trasmette.
+pub fn auto() -> bool {
+    kept::<u8>("auto") != Some(0)
+}
+
+thread_local! {
+    static TOPIC: RefCell<(usize, bool)> = const { RefCell::new((1, false)) };
+}
+
+fn label(t: &str) -> Element {
+    el("strong", "", t)
+}
+
+fn hint(t: &str) -> Element {
+    el("span", "hint", t)
+}
+
+fn check(name: &str, on: bool, f: impl Fn(bool) + 'static) -> Element {
+    let l = el("label", "check", "");
+    let i = el("input", "", "");
+    let _ = i.set_attribute("type", "checkbox");
+    i.unchecked_ref::<HtmlInputElement>().set_checked(on);
+    let c = i.clone();
+    click(&i, move || f(c.unchecked_ref::<HtmlInputElement>().checked()));
+    let _ = l.append_child(&i);
+    let _ = l.append_with_str_1(name);
+    l
+}
+
+fn pick<T: PartialEq + Copy + 'static>(
+    now: T,
+    all: &[T],
+    name: impl Fn(T) -> &'static str,
+    set: impl Fn(T) + Clone + 'static,
+) -> Element {
+    let row = el("div", "chips", "");
+    for v in all.iter().copied() {
+        let set = set.clone();
+        let b = button("", name(v), move || {
+            set(v);
+            draw();
+        });
+        let _ = b.set_attribute("aria-pressed", if v == now { "true" } else { "false" });
+        let _ = row.append_child(&b);
+    }
+    row
+}
+
+pub fn draw() {
+    let now = TOPIC.with_borrow(|t| t.0);
+    let topics = TOPICS.iter().enumerate().map(|(i, t)| {
+        let b = button("", t, move || {
+            TOPIC.set((i, false));
+            text("sstate", "");
+            draw();
+        });
+        let _ = b.set_attribute("aria-pressed", if i == now { "true" } else { "false" });
+        b
+    });
+    fill(&get("topics"), topics);
+    // Chi sta scrivendo un codice o una frase non deve perderli.
+    let busy = document().active_element().is_some_and(|a| a.tag_name() == "INPUT" && a.id().starts_with("s-"));
+    if busy && get::<HtmlElement>("topic").get_attribute("data-n") == Some(now.to_string()) {
+        return;
+    }
+    let _ = get::<HtmlElement>("topic").set_attribute("data-n", &now.to_string());
+    let all = match now {
+        0 => profile(),
+        1 => looks(),
+        2 => messages(),
+        3 => audio(),
+        _ => privacy(),
+    };
+    fill(&get("topic"), all);
+}
+
+fn looks() -> Vec<Element> {
+    let l = look();
+    let step = |name: &str, n: i32| {
+        button("", name, move || {
+            change(|l| l.zoom = l.zoom.saturating_add_signed(n).clamp(*Look::ZOOM.start(), *Look::ZOOM.end()));
+            draw();
+        })
+    };
+    let size = el("div", "chips", "");
+    let _ = size.append_child(&step("Più piccolo", -10));
+    let _ = size.append_child(&step("Più grande", 10));
+    let _ = size.append_child(&hint(&format!("{}%", l.zoom)));
+    let mut out = vec![
+        label("Tema"),
+        pick(l.theme, Theme::ALL, Theme::label, |v| change(|l| l.theme = v)),
+        label("Colore"),
+        pick(l.accent, Accent::ALL, Accent::label, |v| change(|l| l.accent = v)),
+        label("Spazio"),
+        pick(l.density, Density::ALL, Density::label, |v| change(|l| l.density = v)),
+        label("Grandezza"),
+        size,
+        label("Messaggi"),
+        pick(l.shape, Shape::ALL, Shape::label, |v| change(|l| l.shape = v)),
+        label("Ora"),
+        pick(l.clock, Clock::ALL, Clock::label, |v| change(|l| l.clock = v)),
+        label("Cosa mostrare"),
+    ];
+    out.extend(Part::ALL.iter().copied().map(|p| check(p.label(), l.shows(p), move |on| change(|l| l.set(p, on)))));
+    out.push(button("", "Torna com'era all'inizio", || {
+        change(|l| *l = Look { enter: l.enter, preview: l.preview, ..Look::default() });
+        draw();
+    }));
+    out
+}
+
+fn profile() -> Vec<Element> {
+    let (o, me, _) = chat::office();
+    if me.tag.is_empty() {
+        return vec![hint("Per il profilo entra prima nel team, dalla sezione Team.")];
+    }
+    let card = o.cards.iter().find(|c| c.tag == me.tag).cloned().unwrap_or_default();
+    let note = el("input", "", "");
+    note.set_id("s-note");
+    for (k, v) in
+        [("maxlength", "80"), ("placeholder", "In riunione fino alle 15"), ("aria-label", "Una frase per gli altri")]
+    {
+        let _ = note.set_attribute(k, v);
+    }
+    note.unchecked_ref::<HtmlInputElement>().set_value(&card.note);
+    let status = card.status;
+    let save = button("", "Salva la frase", move || {
+        ask(Ask::Status { status, note: value("s-note") });
+        text("sstate", "Salvata.");
+    });
+    vec![
+        label(&me.name),
+        label("Stato"),
+        pick(status, &Status::ALL, Status::label, |status| ask(Ask::Status { status, note: value("s-note") })),
+        hint("Con \"Non disturbare\" non arrivano notifiche."),
+        hint("Una frase per gli altri"),
+        note,
+        save,
+        check("Apri subito gli schermi di chi trasmette", auto(), |on| {
+            keep("auto", &(on as u8));
+            crate::team::update();
+        }),
+    ]
+}
+
+fn messages() -> Vec<Element> {
+    let l = look();
+    let mut out = vec![
+        check("Invio manda il messaggio", l.enter, |on| change(|l| l.enter = on)),
+        hint("Altrimenti lo manda Ctrl+Invio."),
+    ];
+    if js_sys::Reflect::has(&web_sys::window().unwrap(), &"Notification".into()).unwrap_or(false) {
+        let on = Notification::permission() == NotificationPermission::Granted && kept::<u8>("avvisi") == Some(1);
+        out.push(check("Notifiche del browser", on, |on| {
+            keep("avvisi", &(on as u8));
+            if on {
+                let _ = Notification::request_permission();
+            }
+        }));
+        out.push(check("Mostra il testo nelle notifiche", l.preview, |on| change(|l| l.preview = on)));
+    }
+    let (o, me, _) = chat::office();
+    if me.tag.is_empty() {
+        return out;
+    }
+    out.push(label("Avvisi per posta"));
+    if !o.rules.mail {
+        out.push(hint("Il server non ha la posta configurata."));
+    } else if !o.email {
+        out.push(hint("Il tuo accesso non dice un indirizzo di posta verificato."));
+    } else {
+        let now = o.mine.mail;
+        out.push(check("Scrivimi se non leggo un messaggio e non sono collegato", now.is_some(), |on| {
+            chat::prefer(|w| w.mail = on.then_some(30));
+            draw();
+        }));
+        if let Some(m) = now {
+            let name = |m| match m {
+                5 => "5 minuti",
+                30 => "Mezz'ora",
+                120 => "2 ore",
+                _ => "8 ore",
+            };
+            out.push(pick(m, &[5, 30, 120, 480], name, |m| chat::prefer(|w| w.mail = Some(m))));
+            out.push(hint("L'avviso dice solo chi ha scritto, non cosa."));
+        }
+    }
+    out
+}
+
+fn audio() -> Vec<Element> {
+    let s = sound();
+    let set = |f: fn(&mut Sound, bool)| {
+        move |on| {
+            let mut s = sound();
+            f(&mut s, on);
+            keep("audio", &s);
+            text("sstate", "Vale dalla prossima volta che apri il microfono.");
+        }
+    };
+    vec![
+        check("Riduzione del rumore", s.noise, set(|s, on| s.noise = on)),
+        check("Togli l'eco", s.echo, set(|s, on| s.echo = on)),
+        check("Volume automatico", s.gain, set(|s, on| s.gain = on)),
+        hint("Qui ci pensa il browser. Nell'app si sceglie anche quanto, e quale microfono usare."),
+    ]
+}
+
+fn ruled(out: &mut Vec<Element>, r: Rule, name: &str, what: &str, on: bool, f: impl Fn(bool) + 'static) {
+    out.push(match r {
+        Rule::Choice => check(name, on, f),
+        Rule::Off => hint(&format!("{what}: spenta da chi gestisce il server.")),
+        Rule::On => hint(&format!("{what}: sempre attiva, lo ha deciso chi gestisce il server.")),
+    });
+}
+
+fn privacy() -> Vec<Element> {
+    let (o, me, standing) = chat::office();
+    if me.tag.is_empty() {
+        return vec![hint("Queste scelte valgono nel team: entra prima dalla sezione Team.")];
+    }
+    let mut out = vec![label("Cronologia sul server")];
+    ruled(&mut out, o.rules.history, "Conserva tutte le mie conversazioni", "Cronologia", o.mine.keep_all, |on| {
+        chat::prefer(|w| w.keep_all = on)
+    });
+    if o.rules.history != Rule::Off {
+        let t = format!("Serve per ritrovare i messaggi da un altro computer o dal browser. Restano {} giorni. Si può accendere anche per una sola conversazione, dal suo menu Altro.", o.rules.days);
+        out.push(hint(&t));
+    }
+    out.push(label("Cifratura completa"));
+    ruled(&mut out, o.rules.seal, "Cifra tutte le mie conversazioni", "Cifratura", o.mine.seal_all, |on| {
+        chat::prefer(|w| w.seal_all = on)
+    });
+    if o.rules.seal == Rule::Off {
+        return out;
+    }
+    out.push(hint(
+        "Vale anche per chi ti scrive: il server non può leggere nulla. Il canale di tutto il team resta in chiaro.",
+    ));
+    let stay = || checked("s-stay");
+    let remember = check("Ricorda il codice in questo browser", false, |_| {});
+    if let Some(i) = remember.first_element_child() {
+        i.set_id("s-stay");
+    }
+    match standing {
+        Standing::Elsewhere => {
+            let i = el("input", "", "");
+            i.set_id("s-code");
+            for (k, v) in
+                [("aria-label", "Codice di recupero"), ("autocomplete", "off"), ("placeholder", "Codice di recupero")]
+            {
+                let _ = i.set_attribute(k, v);
+            }
+            out.push(hint("Scrivi il codice di recupero che hai creato nell'app: serve per leggere e scrivere i messaggi cifrati."));
+            out.push(i);
+            out.push(remember);
+            out.push(button("primary", "Usa questo codice", move || {
+                let r = chat::enter_code(&value("s-code"), stay());
+                text(
+                    "sstate",
+                    &r.err().unwrap_or_else(|| "Fatto: adesso i messaggi cifrati si leggono anche qui.".into()),
+                );
+                let _ = document().active_element().map(|a| a.unchecked_into::<HtmlElement>().blur());
+                draw();
+            }));
+        }
+        Standing::Missing => {
+            out.push(hint("Non hai ancora un codice di recupero. Se usi anche l'app, lo crea lei al primo accesso."));
+            out.push(remember);
+            out.push(button("primary", "Crea il mio codice", move || {
+                chat::new_code(stay());
+                TOPIC.with_borrow_mut(|t| t.1 = true);
+                draw();
+            }));
+        }
+        _ => {
+            if let Some(c) = chat::code() {
+                let open = TOPIC.with_borrow(|t| t.1);
+                out.push(label("Il tuo codice di recupero"));
+                out.push(hint("Scrivilo in un posto sicuro: se lo perdi non lo può recuperare nessuno."));
+                if open {
+                    out.push(el("code", "", &c));
+                }
+                out.push(button("", if open { "Nascondi" } else { "Mostra" }, move || {
+                    TOPIC.with_borrow_mut(|t| t.1 = !open);
+                    draw();
+                }));
+            }
+        }
+    }
+    if standing == Standing::Elsewhere {
+        out.push(button("", "Ho perso il codice", move || {
+            let q = "Con un codice nuovo i messaggi cifrati di prima non si leggono più, e gli altri dovranno ricontrollare le cifre con te. Farlo?";
+            if web_sys::window().unwrap().confirm_with_message(q).unwrap_or(false) {
+                chat::new_code(stay());
+                TOPIC.with_borrow_mut(|t| t.1 = true);
+                draw();
+            }
+        }));
+    }
+    out
+}
+
+pub fn notify(title: &str, body: &str) {
+    if kept::<u8>("avvisi") != Some(1) || Notification::permission() != NotificationPermission::Granted {
+        return;
+    }
+    let o = NotificationOptions::new();
+    o.set_body(body);
+    let _ = Notification::new_with_options(title, &o);
+}

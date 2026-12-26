@@ -2,8 +2,8 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Condivisione schermo</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rustrovo</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -12,10 +12,12 @@
 <div id="callbar" hidden>
   <strong id="ctopic"></strong> <span id="cpeople" class="hint"></span>
   <button id="cmic" aria-pressed="false">Microfono chiuso</button>
+  <button id="hand" aria-pressed="false">Alza la mano</button>
   <button id="hangup" class="danger">Esci dalla chiamata</button>
 </div>
-<main id="home">
-  <h1>Condivisione schermo</h1>
+<div id="home">
+  <nav id="rail" aria-label="Sezioni"></nav>
+  <main>
   <p id="notice" role="status" aria-live="polite" hidden></p>
   <div id="guest" hidden><form id="enter" class="card">
     <h2>Sei invitato a una riunione</h2>
@@ -23,39 +25,87 @@
     <p id="gstate" role="status" aria-live="polite" class="hint"></p>
     <button class="primary">Entra nella riunione</button>
   </form></div>
-  <section id="team" class="card" hidden>
-    <h2 id="tname">Team</h2>
-    <p id="tstate" role="status" aria-live="polite">Gli schermi dei colleghi, senza link né PIN.</p>
-    <button id="signin" class="primary">Accedi</button>
-    <div id="inside" hidden>
-      <ul id="live"></ul>
-      <div id="staff">
-      <ul id="calls"></ul>
-      <p id="people" class="hint"></p>
-      <section id="chat">
-        <h3 id="ctitle">Chat</h3>
-        <div class="row"><label>Con <select id="cwith"></select></label> <button id="ring" type="button">Chiama</button></div>
-        <ol id="log" aria-live="polite"></ol>
-        <form id="say" class="row"><input id="msg" aria-label="Messaggio" maxlength="6000" autocomplete="off" placeholder="Scrivi un messaggio"> <button class="primary">Invia</button></form>
-        <details><summary>Emoji</summary><div id="emoji"></div></details>
-        <label>Allega un file, fino a 20 MB <input id="file" type="file"></label>
-        <p id="cstate" class="hint" role="status" aria-live="polite">I messaggi restano in questo browser e si cancellano uscendo dal team.</p>
-      </section>
-      <label class="check"><input id="auto" type="checkbox"> Apri subito gli schermi di chi trasmette</label>
-      <button id="tshare">Trasmetti al team</button>
-      <button id="signout">Esci dal team</button>
+
+  <section id="p-team" class="page" hidden>
+    <header><h1>Team</h1><span>Rustrovo</span></header>
+    <div id="team" class="card" hidden>
+      <h2 id="tname">Team</h2>
+      <p id="tstate" role="status" aria-live="polite">Gli schermi dei colleghi, senza link né PIN.</p>
+      <button id="signin" class="primary">Accedi</button>
+      <div id="inside" hidden>
+        <h3>In onda adesso</h3>
+        <ul id="live"></ul>
+        <div id="staff">
+          <h3>Chiamate</h3>
+          <ul id="calls"></ul>
+          <h3>Persone collegate</h3>
+          <ul id="people"></ul>
+          <button id="signout">Esci dal team</button>
+        </div>
       </div>
     </div>
+    <p id="noteam" class="card">Questo server non ha un team. Puoi guardare e trasmettere con stanza e PIN.</p>
   </section>
-  <div id="cards" class="cards">
-    <form id="join" class="card">
-      <h2>Guarda</h2>
-      <label>Stanza <input id="room" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off" value="schermo"></label>
-      <label>PIN <input id="pin" maxlength="64" autocomplete="off" inputmode="numeric" placeholder="Lo trovi da chi trasmette"></label>
-      <button class="primary">Entra</button>
+
+  <section id="p-chat" class="wide" hidden>
+    <aside id="list">
+      <div class="row"><input id="query" type="search" placeholder="Cerca" aria-label="Cerca persone e gruppi"> <button id="newgroup" title="Crea un gruppo o un canale">Nuovo</button></div>
+      <ul id="talks"></ul>
+    </aside>
+    <div id="thread" hidden>
+      <header id="chead"></header>
+      <ol id="log" aria-live="polite"></ol>
+      <footer>
+        <p id="cstate" class="hint" role="status" aria-live="polite"></p>
+        <div id="context" class="row" hidden><span id="about"></span> <button id="nocontext" type="button">Annulla</button></div>
+        <div id="names" class="chips"></div>
+        <form id="say"><textarea id="msg" aria-label="Messaggio" rows="2" maxlength="6000" placeholder="Scrivi un messaggio, @ per nominare"></textarea>
+          <div class="chips"><button class="primary">Invia</button>
+          <button id="showemoji" type="button">Emoji</button>
+          <label class="button">Allega file<input id="file" type="file"></label>
+          <button id="showpoll" type="button">Sondaggio</button></div></form>
+        <div id="emoji" hidden></div>
+        <form id="poll" class="stack" hidden>
+          <label>Domanda <input id="question" required maxlength="200"></label>
+          <label>Risposte, una per riga <textarea id="options" rows="3" required></textarea></label>
+          <label class="check"><input id="many" type="checkbox"> Si può scegliere più di una risposta</label>
+          <div class="chips"><button class="primary">Manda sondaggio</button> <button id="nopoll" type="button">Lascia stare</button></div>
+        </form>
+      </footer>
+    </div>
+    <form id="group" class="stack" hidden>
+      <h2 id="gtitle">Nuovo gruppo</h2>
+      <label>Nome <input id="gtopic" required maxlength="60"></label>
+      <p class="hint">Senza scegliere nessuno diventa un canale aperto a tutto il team.</p>
+      <div id="members" class="chips"></div>
+      <div class="chips"><button class="primary">Salva</button> <button id="nogroup" type="button">Lascia stare</button></div>
     </form>
+    <p id="nochat" class="hint">Per scrivere ai colleghi entra prima nel team.</p>
+  </section>
+
+  <section id="p-calendar" class="page" hidden>
+    <header><h1>Calendario</h1><span>Rustrovo</span></header>
+    <div class="card">
+      <p id="mstate" class="hint" role="status" aria-live="polite">Per vedere le riunioni entra prima nel team.</p>
+      <ul id="meetings"></ul>
+      <button id="newmeeting" class="primary" hidden>Nuova riunione</button>
+      <form id="plan" class="stack" hidden>
+        <label>Titolo <input id="mtitle" required maxlength="120"></label>
+        <label>Quando <input id="mwhen" type="datetime-local" required></label>
+        <label>Durata in minuti <input id="mlong" type="number" min="5" max="1440" value="30" required></label>
+        <label>Si ripete <select id="mevery"></select></label>
+        <label>Note <textarea id="mnote" rows="2" maxlength="2000"></textarea></label>
+        <label id="lmlink" class="check"><input id="mlink" type="checkbox"> Link per chi non ha un account</label>
+        <div class="chips"><button class="primary">Crea riunione</button> <button id="noplan" type="button">Lascia stare</button></div>
+      </form>
+    </div>
+  </section>
+
+  <section id="p-cast" class="page" hidden>
+    <header><h1>Trasmetti</h1><span>Rustrovo</span></header>
     <form id="share" class="card">
-      <h2>Trasmetti</h2>
+      <button id="tshare" type="button" class="primary" hidden>Trasmetti al team</button>
+      <p id="orlink" class="hint" hidden>Oppure con stanza e PIN, anche a chi non è nel team:</p>
       <label>Stanza <input id="croom" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off"></label>
       <label>PIN <input id="cpin" maxlength="64" autocomplete="off"></label>
       <label>Ottimizza per
@@ -74,10 +124,25 @@
       <p id="noshare" class="hint" hidden></p>
       <button id="start" class="primary">Scegli lo schermo</button>
     </form>
-  </div>
-</main>
+  </section>
+
+  <section id="p-watch" class="page" hidden>
+    <header><h1>Guarda</h1><span>Rustrovo</span></header>
+    <form id="join" class="card">
+      <label>Stanza <input id="room" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off" value="schermo"></label>
+      <label>PIN <input id="pin" maxlength="64" autocomplete="off" inputmode="numeric" placeholder="Lo trovi da chi trasmette"></label>
+      <button class="primary">Entra</button>
+    </form>
+  </section>
+
+  <section id="p-settings" class="page" hidden>
+    <header><h1>Impostazioni</h1><span>Rustrovo</span></header>
+    <div class="card"><div id="topics" class="chips"></div><p id="sstate" role="status" aria-live="polite"></p><div id="topic" class="stack"></div></div>
+  </section>
+  </main>
+</div>
 <section id="stage" hidden>
-  <p id="ask" role="alertdialog" aria-live="assertive" hidden><span id="question"></span>
+  <p id="ask" role="alertdialog" aria-live="assertive" hidden><span id="question2"></span>
     <button id="yes" class="primary">Apri il microfono</button> <button id="no">No</button></p>
   <div id="view">
     <canvas id="screen" width="2" height="2"></canvas>

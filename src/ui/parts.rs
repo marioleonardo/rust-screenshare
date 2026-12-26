@@ -44,6 +44,7 @@ pub fn theme(ctx: &egui::Context, l: &Look) {
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = 8.into();
         }
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, rgb(c.line));
         ctx.set_visuals_of(t, v);
     }
     let (gap, pad, high) = match l.density {

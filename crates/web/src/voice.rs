@@ -192,8 +192,9 @@ async fn open(send: impl Fn(Vec<u8>) + 'static) -> Result<Mic, JsValue> {
     let ctx = AUDIO.with_borrow_mut(context)?;
     let ask = MediaStreamConstraints::new();
     let audio = js_sys::Object::new();
-    for k in ["echoCancellation", "noiseSuppression", "autoGainControl"] {
-        js_sys::Reflect::set(&audio, &k.into(), &JsValue::TRUE)?;
+    let s = crate::setup::sound();
+    for (k, on) in [("echoCancellation", s.echo), ("noiseSuppression", s.noise), ("autoGainControl", s.gain)] {
+        js_sys::Reflect::set(&audio, &k.into(), &on.into())?;
     }
     ask.set_audio(&audio);
     let media = window().navigator().media_devices()?;
