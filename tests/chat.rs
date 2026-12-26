@@ -270,8 +270,13 @@ async fn messaggi_e_file_restano_sui_computer() {
     let p = path().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), b"foto");
     assert!(p.starts_with(login::folder()), "{p:?}");
-    let big = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body(vec![0; 2 << 20]).send().await.unwrap();
-    assert_eq!(big.status(), 413);
+    // Più volte e più grande dei buffer: chi spedisce deve leggere il motivo, non una linea caduta.
+    for _ in 0..5 {
+        let r = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body(vec![0; 12 << 20]).send().await;
+        let r = r.unwrap();
+        assert_eq!(r.status(), 413);
+        assert!(r.text().await.unwrap().contains("supera"));
+    }
 
     // Un'altra organizzazione non può scrivere qui.
     say(&mut dario, Ask::Say { id: "x".into(), to: me.tag.clone(), body: text("no") }).await;
