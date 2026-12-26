@@ -8,6 +8,7 @@ use relay::tokio_tungstenite::tungstenite::Message;
 use screenshare::chat::{Content, Tick};
 use screenshare::login;
 use screenshare::team::{Lobby, Phase, State};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -70,7 +71,10 @@ async fn smtp() -> (u16, Arc<Mutex<Vec<String>>>) {
 }
 
 async fn server() -> Server {
-    let dir = std::env::temp_dir().join(format!("proj-messaggi-{}", std::process::id()));
+    // Una cartella per server: quello di prima può salvare ancora mentre si chiude.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("proj-messaggi-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::env::set_var("PROJ_HOME", dir.join("app"));
     let fake = Fake::start(0).await;
