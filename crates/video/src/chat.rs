@@ -38,6 +38,9 @@ pub enum Body {
         /// Per aprirlo, se la conversazione è cifrata.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        /// È un messaggio vocale, lungo tanti secondi.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<u32>,
     },
     /// Cambia un messaggio proprio.
     Edit {

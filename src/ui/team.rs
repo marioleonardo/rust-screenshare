@@ -425,6 +425,8 @@ impl Squad {
                 egui::Panel::right("lavagna-di-lato").default_size(half).show(ui, |ui| self.stage.board(ui, l, &s));
             }
             if side && self.talk.side {
+                self.talk.speech = self.record.speech();
+                self.talk.sound.clone_from(&self.prefs.sound);
                 egui::Panel::right("chat-di-lato").default_size(320.0).show(ui, |ui| self.talk.show(ui, l, true));
             }
         }
@@ -447,6 +449,8 @@ impl Squad {
     }
 
     pub fn chat(&mut self, ui: &mut egui::Ui) {
+        self.talk.speech = self.record.speech();
+        self.talk.sound.clone_from(&self.prefs.sound);
         match &self.lobby {
             Some(l) => self.talk.show(ui, l, ui.available_width() < 600.0),
             None => drop(ui.label("Per scrivere ai colleghi entra prima nel team.")),

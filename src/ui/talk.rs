@@ -4,6 +4,7 @@ use super::parts::{self, Row};
 use super::*;
 use crate::chat::{self, Content, Message};
 use crate::team::{Phase, State};
+use crate::voice::{Player, Recorder, Tuning};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -35,6 +36,13 @@ pub struct Talk {
     typed: Option<Instant>,
     /// Quando mandare quello che si sta scrivendo.
     later: super::later::When,
+    /// Messaggio vocale che si sta registrando, e per chi.
+    recorder: Option<(String, Recorder)>,
+    /// Quello che si sta ascoltando.
+    player: Option<(String, Player)>,
+    /// Come trascrivere: modello e lingua, li mette chi disegna la chat.
+    pub speech: Option<(PathBuf, String)>,
+    pub sound: Tuning,
     /// Conversazioni di cui si è già chiesta la cronologia.
     asked: HashSet<String>,
     /// Di lato, mentre si è in chiamata.
@@ -71,6 +79,9 @@ enum Act {
     Jump(String),
     /// Promemoria a me stesso: testo e quando.
     Remind(String, u64),
+    /// Ascolta un vocale, o lo ferma.
+    Hear(String, PathBuf),
+    Write(String),
 }
 
 struct Line {
@@ -117,6 +128,10 @@ impl Talk {
 
     pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby, narrow: bool) {
         let s = l.state();
+        if let Some((_, p)) = self.player.as_ref().filter(|p| p.1.done()) {
+            let e = p.error.lock().unwrap().take();
+            (self.error, self.player) = (e.or(self.error.take()), None);
+        }
         for e in [self.error.clone(), s.notice.clone()].into_iter().flatten() {
             ui.horizontal(|ui| {
                 if ui.button("Ho capito").clicked() {
@@ -375,7 +390,9 @@ impl Talk {
                     let of = l.book(|b| b.thread(with)?.find(r).map(|m| (m.from.name.clone(), m.preview()))).flatten();
                     (r.clone(), of)
                 });
-                let b = Bubble { m, with, me, names: &names, look: &look, same, quote, to: &to, sealed };
+                let play = self.player.as_ref().filter(|p| p.0 == m.id).map(|p| p.1.part());
+                let writing = s.writing.contains(&m.id);
+                let b = Bubble { m, with, me, names: &names, look: &look, same, quote, to: &to, sealed, play, writing };
                 let r = b.show(ui, &mut act);
                 if self.jump.as_ref() == Some(&m.id) {
                     r.scroll_to_me(Some(egui::Align::Center));
@@ -423,6 +440,21 @@ impl Talk {
                 let me = l.state().me.map(|m| m.tag).unwrap_or_default();
                 l.say_later(&me, Body::text(text), at)
             }
+            Act::Hear(id, path) => {
+                if self.player.take().is_none_or(|p| p.0 != id) {
+                    let packets = std::fs::read(path).map_err(|e| format!("il messaggio non si legge: {e}"))?;
+                    let packets = video::ogg::read(&packets).map_err(|e| e.to_string())?;
+                    self.player = Some((id, Player::start(packets, self.sound.clone(), l.notify())));
+                }
+                Ok(())
+            }
+            Act::Write(id) => match &self.speech {
+                Some((model, language)) => {
+                    l.transcribe(with, &id, model.clone(), language.clone());
+                    Ok(())
+                }
+                None => Err("prima scarica un modello: in Impostazioni, Audio, Trascrizione".into()),
+            },
             Act::Jump(id) => {
                 (self.jump, self.find) = (Some(id), None);
                 Ok(())
@@ -697,6 +729,9 @@ impl Talk {
             ui.weak("Questa conversazione è cifrata: per scrivere serve il tuo codice di recupero, in Impostazioni, Privacy.");
         }
         super::later::list(ui, l, s, with);
+        if self.recorder.is_some() {
+            return self.record(ui, l);
+        }
         if self.poll.is_some() {
             return self.new_poll(ui, l, with);
         }
@@ -745,7 +780,7 @@ impl Talk {
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let w = (ui.available_width() - 5.0 * 36.0 - 8.0).max(60.0);
+                let w = (ui.available_width() - 6.0 * 36.0 - 8.0).max(60.0);
                 let max = ctx.content_rect().height() * 0.3;
                 let area = egui::ScrollArea::vertical().id_salt("testo").max_height(max).max_width(w);
                 let edit = egui::TextEdit::multiline(draft).id(id).desired_rows(1).char_limit(MAX_MESSAGE_CHARS);
@@ -772,6 +807,9 @@ impl Talk {
                 }
                 if parts::tool(ui, Icon::Poll, "Sondaggio", false).clicked() {
                     self.poll = Some((String::new(), vec![String::new(); 2], false));
+                }
+                if parts::tool(ui, Icon::Mic, "Messaggio vocale", false).clicked() {
+                    self.recorder = Some((with.into(), Recorder::start(self.sound.clone())));
                 }
                 let edit = matches!(self.answer, Some(Answer::Edit(_)));
                 let ready = !draft.trim().is_empty();
@@ -807,6 +845,33 @@ impl Talk {
                 draft.clear();
                 (self.answer, self.typed) = (None, None);
             }
+        }
+    }
+
+    /// Al posto del testo, mentre si registra un vocale. Va a chi si aveva davanti all'inizio.
+    fn record(&mut self, ui: &mut egui::Ui, l: &Lobby) {
+        let Some((to, r)) = &self.recorder else { return };
+        let (level, error) = r.status();
+        if let Some(e) = error {
+            (self.recorder, self.error) = (None, Some(e));
+            return;
+        }
+        let (mut send, mut drop) = (false, false);
+        ui.horizontal(|ui| {
+            let n = r.since.elapsed().min(Recorder::LONG).as_secs();
+            let name = l.state().title(to).unwrap_or("me".into());
+            ui.colored_label(RED, "●");
+            ui.label(format!("Vocale per {name}, {}:{:02}", n / 60, n % 60));
+            ui.add(egui::ProgressBar::new(level.sqrt()).desired_width(80.0).desired_height(6.0));
+            send = ui.add(primary(ui, "Manda vocale")).clicked();
+            drop = ui.button("Butta via").clicked();
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        if !send && !drop {
+            return;
+        }
+        if let Some((to, r)) = self.recorder.take().filter(|_| send) {
+            self.error = l.send_voice(&to, &r.finish()).err();
         }
     }
 
@@ -871,6 +936,10 @@ struct Bubble<'a> {
     /// A chi si può inoltrare.
     to: &'a [(&'a str, &'a str)],
     sealed: bool,
+    /// Quanto è avanti l'ascolto, se è questo.
+    play: Option<f32>,
+    /// Si sta trascrivendo.
+    writing: bool,
 }
 
 impl Bubble<'_> {
@@ -1042,6 +1111,31 @@ impl Bubble<'_> {
                 }
                 let more = if *many { ", anche più di una risposta" } else { "" };
                 ui.weak(format!("Risposte: {total}{more}"));
+            }
+            Content::File { path: Some(p), voice: Some(n), .. } if p.is_file() => {
+                ui.horizontal(|ui| {
+                    let (icon, name) = match self.play {
+                        Some(_) => (Icon::Stop, "Ferma"),
+                        None => (Icon::Play, "Ascolta"),
+                    };
+                    if parts::tool(ui, icon, name, self.play.is_some()).clicked() {
+                        *act = Some(Act::Hear(m.id.clone(), p.clone()));
+                    }
+                    let w = (ui.available_width() - 50.0).clamp(40.0, 200.0);
+                    ui.add(egui::ProgressBar::new(self.play.unwrap_or(0.0)).desired_width(w).desired_height(6.0));
+                    ui.weak(format!("{}:{:02}", n / 60, n % 60));
+                    if self.play.is_some() {
+                        ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    }
+                });
+                match &m.heard {
+                    Some(t) => text(ui, t),
+                    None if self.writing => drop(ui.weak("Lo sto trascrivendo…")),
+                    None if ui.small_button("Trascrivi").on_hover_text("Lo fa questo computer").clicked() => {
+                        *act = Some(Act::Write(m.id.clone()));
+                    }
+                    None => {}
+                }
             }
             Content::File { name, size, path, .. } => {
                 ui.horizontal_wrapped(|ui| {

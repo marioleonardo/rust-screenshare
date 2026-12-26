@@ -47,6 +47,8 @@ pub enum Content {
         file: String,
         key: Option<String>,
         path: Option<PathBuf>,
+        /// Secondi, se è un messaggio vocale.
+        voice: Option<u32>,
     },
     Poll {
         question: String,
@@ -70,6 +72,8 @@ pub struct Message {
     pub sealed: bool,
     pub tick: Tick,
     pub error: Option<String>,
+    /// Cosa dice, se è un vocale già trascritto.
+    pub heard: Option<String>,
     pub reply: Option<String>,
     pub mentions: Vec<String>,
     pub edited: bool,
@@ -94,6 +98,7 @@ impl Message {
     pub fn preview(&self) -> String {
         let t = match &self.content {
             Content::Text(t) => t.clone(),
+            Content::File { voice: Some(n), .. } => format!("Messaggio vocale, {}:{:02}", n / 60, n % 60),
             Content::File { name, .. } => format!("File: {name}"),
             Content::Poll { question, .. } => format!("Sondaggio: {question}"),
             Content::Gone => "Messaggio eliminato".into(),
@@ -115,7 +120,7 @@ impl Message {
     pub fn has(&self, low: &str) -> bool {
         let text = match &self.content {
             Content::Text(t) => t,
-            Content::File { name, .. } => name,
+            Content::File { name, .. } => self.heard.as_ref().unwrap_or(name),
             Content::Poll { question, .. } => question,
             _ => return false,
         };
@@ -132,6 +137,7 @@ pub enum Line {
     Sent { id: String, at: u64 },
     Path { id: String, path: PathBuf },
     Read { at: u64 },
+    Heard { id: String, text: String },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,6 +199,11 @@ impl Thread {
                     *path = Some(p);
                 }
             }
+            Line::Heard { id, text } => {
+                if let Some(m) = self.find_mut(&id) {
+                    m.heard = Some(text);
+                }
+            }
             Line::Read { at } => self.read = self.read.max(at),
             Line::Said { said } => self.said(me, ring, said),
         }
@@ -223,7 +234,7 @@ impl Thread {
                 (reply, mentions) = (r, m);
                 Content::Text(text)
             }
-            Body::File { name, size, file, key } => Content::File { name, size, file, key, path: None },
+            Body::File { name, size, file, key, voice } => Content::File { name, size, file, key, path: None, voice },
             Body::Poll { question, options, many } => Content::Poll { question, options, many },
             Body::Seen { ids, read } => return self.seen(mine, ids, read),
             _ => return,
@@ -240,6 +251,7 @@ impl Thread {
             sealed,
             tick: Tick::Waiting,
             error: None,
+            heard: None,
             reply,
             mentions,
             edited: false,

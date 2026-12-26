@@ -263,7 +263,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     // Bruno manda un file: si scarica da solo e il server lo dimentica.
     let r = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body("foto").send().await.unwrap();
     let id = r.text().await.unwrap();
-    let body = Body::File { name: "../../foto.png".into(), size: 4, file: id, key: None };
+    let body = Body::File { name: "../../foto.png".into(), size: 4, file: id, key: None, voice: None };
     say(&mut bruno, Ask::Say { id: b_id("4"), to: me.tag.clone(), body }).await;
     let path = || match find(&b_id("4"))?.content {
         Content::File { path, .. } => path,
@@ -514,6 +514,11 @@ async fn una_chat_cifrata_la_leggono_solo_loro() {
     assert!(!json(&said).contains("segreto"), "il server lo vede");
     let open = |said: &Said| ring.unwrap(said).ok().unwrap();
     assert!(matches!(open(&said), Body::Text { text, .. } if text == "segreto"));
+
+    anna.send_voice(&b, &vec![vec![0xf8, 0xff, 0xfe]; 60]).unwrap();
+    let (_, said) = letter(&mut bruno).await;
+    let Body::File { name, key: Some(_), voice: Some(2), .. } = open(&said) else { panic!("non è un vocale") };
+    assert!(name.starts_with("vocale-") && name.ends_with(".ogg"));
 
     let file = std::env::temp_dir().join(format!("proj-segreto-{}.txt", std::process::id()));
     std::fs::write(&file, "dentro").unwrap();

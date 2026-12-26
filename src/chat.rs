@@ -80,6 +80,16 @@ impl Book {
         b
     }
 
+    /// Riletto da capo. Le chiavi restano quelle: un portachiavi che non risponde non deve toglierle.
+    pub fn again(self) -> Book {
+        let mut b = Self::open(&self.server, self.me, false);
+        if b.ring.public().is_none() && self.ring.public().is_some() {
+            b.ring = self.ring;
+            b.reload();
+        }
+        b
+    }
+
     fn at(dir: PathBuf, server: &str, me: Contact, light: bool) -> Book {
         Book {
             dir,
@@ -343,6 +353,11 @@ impl Book {
 
     pub fn saved(&mut self, with: &str, id: &str, path: PathBuf) {
         self.write(with, Line::Path { id: id.into(), path });
+    }
+
+    /// Cosa dice un messaggio vocale.
+    pub fn heard(&mut self, with: &str, id: &str, text: String) {
+        self.write(with, Line::Heard { id: id.into(), text });
     }
 
     fn place(&self, id: &str) -> Option<String> {

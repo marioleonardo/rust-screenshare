@@ -8,6 +8,7 @@ mod ffmpeg;
 mod h264;
 pub mod look;
 mod mjpeg;
+pub mod ogg;
 mod params;
 pub mod proto;
 pub mod stun;

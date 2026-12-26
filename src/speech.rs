@@ -252,6 +252,26 @@ impl Engine {
     }
 }
 
+/// Il testo di un messaggio vocale.
+pub fn note(packets: &[Vec<u8>], model: &std::path::Path, language: &str) -> Result<String, String> {
+    use video::team::{RATE as FULL, SAMPLES};
+    let mut dec = opus::Decoder::new(FULL, opus::Channels::Mono).map_err(|e| e.to_string())?;
+    let mut thin = crate::audio::Resampler::new(FULL, RATE, 1);
+    let mut pcm: Vec<f32> = Vec::new();
+    for p in packets {
+        let mut out = vec![0.0; SAMPLES];
+        dec.decode_float(p, &mut out, false).map_err(|e| e.to_string())?;
+        thin.run(&out, &mut pcm);
+    }
+    let mut engine = Engine::load(model, language)?;
+    let mut text = Vec::new();
+    // A pezzi: i modelli vedono al massimo mezzo minuto.
+    for c in pcm.chunks(28 * RATE as usize) {
+        text.extend(engine.lines(String::new(), Duration::ZERO, c.to_vec())?.into_iter().map(|l| l.text));
+    }
+    Ok(text.join(" "))
+}
+
 fn clock(d: Duration, sep: char) -> String {
     let ms = d.as_millis();
     format!("{:02}:{:02}:{:02}{sep}{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)

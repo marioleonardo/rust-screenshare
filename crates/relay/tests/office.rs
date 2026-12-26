@@ -169,7 +169,7 @@ async fn cronologia_solo_se_qualcuno_la_vuole() {
     let url = format!("http://{}/team/file", s.addr);
     let r = web.post(&url).bearer_auth(&anna.pass).body("foto").send().await.unwrap();
     let file = r.text().await.unwrap();
-    let body = Body::File { name: "a.png".into(), size: 4, file: file.clone(), key: None };
+    let body = Body::File { name: "a.png".into(), size: 4, file: file.clone(), key: None, voice: None };
     anna.say("5", &b, body).await.unwrap();
     // Riaprendo la posta torna tutto quello che non ha confermato.
     bruno.ask(Ask::Inbox { keeps: false }).await;

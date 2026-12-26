@@ -93,6 +93,8 @@ pub struct State {
     pub board: (u32, Arc<Board>),
     /// I miei messaggi programmati.
     pub later: Vec<Said>,
+    /// Vocali che si stanno trascrivendo.
+    pub writing: HashSet<String>,
     /// La posta è aperta: PIN per i file, peso massimo, inviti per posta.
     pub post: Option<(String, u64, bool)>,
     /// Regole, gruppi, preferenze e chiavi.
@@ -269,6 +271,11 @@ impl Lobby {
         let _ = self.tx.send(Cmd::Ask(a));
     }
 
+    /// Per farsi ridisegnare da un altro thread.
+    pub fn notify(&self) -> Notify {
+        self.shared.notify.clone()
+    }
+
     /// Per chiedere da un altro thread.
     pub fn asker(&self) -> impl Fn(Ask) + Send + 'static {
         let tx = self.tx.clone();
@@ -399,7 +406,24 @@ impl Lobby {
         Ok(())
     }
 
+    /// Manda un messaggio vocale: i pacchetti Opus di `voice::Recorder`.
+    pub fn send_voice(&self, to: &str, packets: &[Vec<u8>]) -> Result<(), String> {
+        if packets.is_empty() {
+            return Err("non si è sentita nessuna voce".into());
+        }
+        let name = format!("vocale-{}.ogg", jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S"));
+        let path = self.book(|b| b.place_for(&chat::new_id(), &name)).ok_or("non ti sei ancora collegato al team")?;
+        let save = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&path, video::ogg::write(packets)));
+        save.map_err(|e| format!("il messaggio non si salva: {e}"))?;
+        self.send(to, path, Some(name), Some(video::ogg::seconds(packets.len())))
+    }
+
     pub fn send_file(&self, to: &str, path: PathBuf) -> Result<(), String> {
+        self.send(to, path, None, None)
+    }
+
+    fn send(&self, to: &str, path: PathBuf, name: Option<String>, voice: Option<u32>) -> Result<(), String> {
         let size = std::fs::metadata(&path).map_err(|e| format!("il file non si legge: {e}"))?;
         if !size.is_file() {
             return Err("si possono mandare solo file, non cartelle".into());
@@ -407,10 +431,10 @@ impl Lobby {
         if let Some((_, max, _)) = self.state().post.filter(|p| size.len() > p.1) {
             return Err(format!("il file supera i {} MB", max >> 20));
         }
-        let name = chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy());
+        let name = name.unwrap_or_else(|| chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy()));
         let id = chat::new_id();
         let ready = self.book(|b| {
-            let body = Body::File { name, size: size.len(), file: String::new(), key: None };
+            let body = Body::File { name, size: size.len(), file: String::new(), key: None, voice };
             b.dress(to, &id, &body)?;
             b.add(Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body });
             b.saved(to, &id, path.clone());
@@ -419,6 +443,32 @@ impl Lobby {
         ready.unwrap_or(Err("non ti sei ancora collegato al team".into()))?;
         let _ = self.tx.send(Cmd::Upload(to.into(), id, path));
         Ok(())
+    }
+
+    /// Mette per iscritto un messaggio vocale, su questo computer.
+    pub fn transcribe(&self, with: &str, id: &str, model: PathBuf, language: String) {
+        let path = |b: &mut Book| match &b.thread(with)?.find(id)?.content {
+            Content::File { path: Some(p), .. } => Some(p.clone()),
+            _ => None,
+        };
+        let Some(path) = self.book(path).flatten() else { return };
+        self.shared.update(|s| _ = s.writing.insert(id.into()));
+        let (shared, with, id) = (self.shared.clone(), with.to_string(), id.to_string());
+        std::thread::spawn(move || {
+            let run = || {
+                let packets = video::ogg::read(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+                crate::speech::note(&packets, &model, &language).map_err(Into::into)
+            };
+            let r: Result<String, Box<dyn std::error::Error + Send + Sync>> = run();
+            if let (Ok(t), Some(b)) = (&r, shared.book.lock().unwrap().as_mut()) {
+                let t = if t.is_empty() { "(non si capisce nessuna parola)" } else { t };
+                b.heard(&with, &id, t.into());
+            }
+            shared.update(|s| {
+                s.writing.remove(&id);
+                s.notice = r.err().map(|e| format!("Trascrizione non riuscita: {e}")).or(s.notice.take());
+            });
+        });
     }
 
     /// Rimanda un messaggio che non è partito.
@@ -734,7 +784,7 @@ async fn connected(
                                 if shared.kind == Kind::Window {
                                     // L'agente può averci scritto mentre ci si collegava.
                                     let mut b = shared.book.lock().unwrap();
-                                    *b = b.take().map(|b| Book::open(&shared.server, b.me, false));
+                                    *b = b.take().map(Book::again);
                                 }
                                 shared.update(|s| s.post = Some((pass, max_file, mail)));
                                 resend(shared, back, &boot);
@@ -838,6 +888,7 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
     let text = match &open {
         Ok(Body::Text { text, .. }) if called => Some(format!("Ti ha nominato: {text}")),
         Ok(Body::Text { text, .. }) => Some(text.clone()),
+        Ok(Body::File { voice: Some(_), .. }) => Some("Ti ha mandato un messaggio vocale".into()),
         Ok(Body::File { name, .. }) => Some(format!("Ti ha mandato {name}")),
         Ok(Body::Poll { question, .. }) => Some(format!("Sondaggio: {question}")),
         Err(_) if said.body.letter() => Some("Messaggio cifrato".into()),
@@ -908,7 +959,13 @@ async fn fetch(shared: Arc<Shared>, with: String, id: String, file: String, key:
 async fn send_file(shared: Arc<Shared>, back: UnboundedSender<Cmd>, to: String, id: String, path: PathBuf) {
     let Some((pass, ..)) = shared.state.lock().unwrap().post.clone() else { return };
     let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-    let name = chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy());
+    let note = |b: &Book| match &b.thread(&to)?.find(&id)?.content {
+        Content::File { name, voice, .. } => Some((name.clone(), *voice)),
+        _ => None,
+    };
+    let known = shared.book.lock().unwrap().as_ref().and_then(note);
+    let (name, voice) =
+        known.unwrap_or_else(|| (chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy()), None));
     let sealed = shared.book.lock().unwrap().as_ref().is_some_and(|b| b.sealed(&to));
     let key = sealed.then(seal::new_file_key);
     let r = chat::upload(&shared.server, &pass, path, key.clone()).await.and_then(|file| {
@@ -918,7 +975,7 @@ async fn send_file(shared: Arc<Shared>, back: UnboundedSender<Cmd>, to: String, 
         if b.sealed(&to) != sealed {
             return Err("la conversazione è cambiata: riprova".into());
         }
-        b.dress(&to, &id, &Body::File { name, size, file, key })
+        b.dress(&to, &id, &Body::File { name, size, file, key, voice })
     });
     match r {
         Ok(body) => drop(back.send(Cmd::Ask(Ask::Say { id, to, body }))),

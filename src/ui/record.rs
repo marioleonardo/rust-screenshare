@@ -107,6 +107,31 @@ impl Panel {
             .on_hover_text("La fa questo computer: l'audio non va da nessuna parte");
         let mut ready = o.video && screen || o.audio || o.text;
         if o.text {
+            ready = self.model(ui);
+        }
+        if team {
+            ui.weak("Tutti vedranno che stai registrando.");
+        }
+        let start = ui.add_enabled(ready, primary(ui, "Avvia")).clicked();
+        if start {
+            ui.close();
+        }
+        start
+    }
+
+    /// Modello e lingua, se il modello c'è già su questo computer.
+    pub fn speech(&self) -> Option<(std::path::PathBuf, String)> {
+        let o = &self.options;
+        let m = MODELS.get(o.model).filter(|m| m.ready()).or_else(|| MODELS.iter().find(|m| m.ready()))?;
+        let language = if m.knows(&o.language) { o.language.clone() } else { String::new() };
+        Some((m.path(), language))
+    }
+
+    /// Con che modello e in che lingua trascrivere. Vero se è tutto pronto.
+    pub fn model(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut ready = true;
+        let o = &mut self.options;
+        {
             o.model = o.model.min(MODELS.len() - 1);
             let l = ui.weak("Modello");
             egui::ComboBox::from_id_salt("modello")
@@ -157,14 +182,7 @@ impl Panel {
                 }
             }
         }
-        if team {
-            ui.weak("Tutti vedranno che stai registrando.");
-        }
-        let start = ui.add_enabled(ready, primary(ui, "Avvia")).clicked();
-        if start {
-            ui.close();
-        }
-        start
+        ready
     }
 
     /// Da chiamare a ogni giro: raccoglie quello che è finito.

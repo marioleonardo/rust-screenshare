@@ -249,8 +249,13 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     sees(&mut h, "Nessuno sta trasmettendo.");
 
     // Chat, calendario e chiamata.
+    let mut file = String::new();
     let tag = rt.block_on(async {
         say(&mut bruno, Ask::Inbox { keeps: true }).await;
+        let pass = hear(&mut bruno, |t| if let Tell::Ready { pass, .. } = t { Some(pass) } else { None }).await;
+        let voice = dir.join("voce.ogg");
+        std::fs::write(&voice, video::ogg::write(&vec![vec![0xf8, 0xff, 0xfe]; 350])).unwrap();
+        file = screenshare::chat::upload(&addr, &pass, voice, None).await.unwrap();
         hear(&mut bruno, |t| match t {
             Tell::Contacts { contacts } => contacts.into_iter().find(|c| c.name == "Anna Prova").map(|c| c.tag),
             _ => None,
@@ -261,7 +266,17 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
         let body = Body::text(*t);
         rt.block_on(say(&mut bruno, Ask::Say { id: format!("m{i}"), to: tag.clone(), body }));
     }
-    click(&mut h, "Chat (2)");
+    let name = "vocale.ogg".to_string();
+    let body = Body::File { name, size: 1000, file, key: None, voice: Some(7) };
+    rt.block_on(say(&mut bruno, Ask::Say { id: "vocale".into(), to: EVERYONE.into(), body }));
+    click(&mut h, "Chat (3)");
+    click(&mut h, "Tutto il team (1)");
+    sees(&mut h, "0:07");
+    sees(&mut h, "Ascolta");
+    click(&mut h, "Trascrivi");
+    sees(&mut h, "prima scarica un modello");
+    shot(&mut h, "vocale");
+    click(&mut h, "Ho capito");
     click(&mut h, "Bruno Prova (2)");
     sees(&mut h, "Guardi tu la prova di ieri?");
     h.get_by_role(eframe::egui::accesskit::Role::MultilineTextInput).focus();

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sonora::config::{EchoCanceller, GainController2, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, StreamConfig};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -317,6 +317,128 @@ pub fn rehearse(t: &Tuning, mut tell: impl FnMut(Rehearsal)) {
     };
     let r = run();
     tell(r.map_or_else(|e| Rehearsal::Failed(e.to_string()), |_| Rehearsal::Done));
+}
+
+/// Un messaggio vocale che si sta registrando.
+pub struct Recorder {
+    now: Arc<Mutex<(Vec<Vec<u8>>, f32, Option<String>)>>,
+    stop: Arc<AtomicBool>,
+    pub since: Instant,
+}
+
+impl Recorder {
+    /// Dieci minuti, poi si ferma da solo.
+    pub const LONG: Duration = Duration::from_secs(600);
+
+    pub fn start(t: Tuning) -> Recorder {
+        let (now, stop) = (Arc::new(Mutex::new((Vec::new(), 0.0, None))), Arc::new(AtomicBool::new(false)));
+        let (n, end) = (now.clone(), stop.clone());
+        let since = Instant::now();
+        std::thread::spawn(move || {
+            let run = || -> Result<(), Error> {
+                let mut mouth = Mouth::new(&t)?;
+                let mut d = audio::microphone(t.mic.as_deref())?;
+                let mut waiting = VecDeque::new();
+                while !end.load(Relaxed) && since.elapsed() < Self::LONG {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let raw: Vec<f32> = d.ring.lock().unwrap().drain(..).collect();
+                    d.resampler.run(&raw, &mut waiting);
+                    while waiting.len() >= TEN_MS {
+                        let ten: Vec<f32> = waiting.drain(..TEN_MS).collect();
+                        let new = mouth.say(&ten);
+                        n.lock().unwrap().0.extend(new);
+                    }
+                    n.lock().unwrap().1 = mouth.level;
+                    if d.broken.load(Relaxed) {
+                        return Err("si è scollegato".into());
+                    }
+                }
+                Ok(())
+            };
+            if let Err(e) = run() {
+                n.lock().unwrap().2 = Some(format!("Il microfono non va: {e}."));
+            }
+        });
+        Recorder { now, stop, since }
+    }
+
+    /// Volume di adesso, ed eventuale errore.
+    pub fn status(&self) -> (f32, Option<String>) {
+        let n = self.now.lock().unwrap();
+        ((n.1 * 6.0).min(1.0), n.2.clone())
+    }
+
+    pub fn finish(self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.now.lock().unwrap().0)
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+/// Un messaggio vocale che si sta ascoltando.
+pub struct Player {
+    /// Pacchetti già suonati, e vero quando ha finito.
+    now: Arc<(AtomicUsize, AtomicBool)>,
+    stop: Arc<AtomicBool>,
+    pub len: usize,
+    pub error: Arc<Mutex<Option<String>>>,
+}
+
+impl Player {
+    pub fn start(packets: Vec<Vec<u8>>, t: Tuning, notify: crate::Notify) -> Player {
+        let (now, stop, error) = <(Arc<(AtomicUsize, AtomicBool)>, Arc<AtomicBool>, Arc<Mutex<_>>)>::default();
+        let len = packets.len();
+        let (n, end, wrong) = (now.clone(), stop.clone(), error.clone());
+        std::thread::spawn(move || {
+            let run = || -> Result<(), Error> {
+                let mut dec = opus::Decoder::new(RATE, opus::Channels::Mono)?;
+                let mut o = audio::speakers(1, t.speaker.as_deref())?;
+                for p in packets {
+                    while o.ring.lock().unwrap().len() > o.rate as usize / 5 {
+                        if end.load(Relaxed) || o.broken.load(Relaxed) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let mut out = vec![0.0; SAMPLES];
+                    dec.decode_float(&p, &mut out, false)?;
+                    out.iter_mut().for_each(|v| *v = (*v * t.volume).clamp(-1.0, 1.0));
+                    let mut ready = Vec::new();
+                    o.resampler.run(&out, &mut ready);
+                    o.ring.lock().unwrap().extend(ready);
+                    n.0.fetch_add(1, Relaxed);
+                }
+                // Quello che resta in coda si deve ancora sentire.
+                std::thread::sleep(Duration::from_millis(350));
+                Ok(())
+            };
+            if let Err(e) = run() {
+                *wrong.lock().unwrap() = Some(format!("Non riesco a farlo sentire: {e}."));
+            }
+            n.1.store(true, Relaxed);
+            notify();
+        });
+        Player { now, stop, len, error }
+    }
+
+    /// Quanto è avanti, da 0 a 1.
+    pub fn part(&self) -> f32 {
+        self.now.0.load(Relaxed) as f32 / self.len.max(1) as f32
+    }
+
+    pub fn done(&self) -> bool {
+        self.now.1.load(Relaxed)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
 }
 
 enum Do {

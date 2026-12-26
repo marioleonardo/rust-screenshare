@@ -379,6 +379,13 @@ impl Setup {
             }
         });
         c.response.labelled_by(label.id);
+        ui.strong("Trascrizione");
+        ui.weak("Per i messaggi vocali e le registrazioni. La fa questo computer: l'audio non va da nessuna parte.");
+        if q.lobby.is_none() {
+            q.record.tidy(None);
+        }
+        q.record.model(ui);
+        q.record.captions(ui);
         let t = &q.prefs.sound;
         let (now, changed) = (t.clone(), *t != before || q.prefs.camera != cam);
         if changed {
