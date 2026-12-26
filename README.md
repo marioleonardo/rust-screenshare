@@ -26,6 +26,9 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Cifratura completa**, allo stesso modo: basta che la accenda uno e quella chat è cifrata per tutti e due. Per leggerla altrove serve il codice di recupero, che conosci solo tu.
 - **Chiamate** a una persona, che squillano, o a tutto il team, con la mano alzata. Lo schermo mostrato in chiamata lo vede solo chi c'è. Rumore, eco e volume del microfono si regolano nelle impostazioni.
 - **Calendario**: riunioni con data, invitati e link, anche ogni giorno, settimana o mese. Dal link si entra dal browser senza account, ma solo quando la riunione è iniziata. Gli inviti partono per posta con l'allegato per Outlook, Google e Apple.
+- **Webcam** di tutti in una griglia, **lavagna** da disegnare insieme e salvare, **stanze separate** in cui dividersi e poi tornare. Microfono e webcam li apri sempre tu, anche quando cambi stanza.
+- **Messaggi vocali**, che l'app sa mettere per iscritto. **Messaggi programmati** e promemoria, che partono anche a computer spento.
+- **Organizzazioni**: chi le amministra invita, disattiva ed elimina le persone dalle impostazioni, e la modifica arriva in Zitadel. [Come si attiva](docs/server.md#organizzazioni).
 - **Ctrl+K** cerca persone, gruppi, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
 - **Notifiche** del sistema anche a finestra chiusa, se è attiva l'attesa. "Non disturbare" le spegne.
 
@@ -47,6 +50,8 @@ La trascrizione la fa il tuo computer: riconosce la lingua, sa chi parla e scriv
 Misurato su 4 core, senza scheda video, con 200 frasi lette da persone in italiano, inglese, francese, tedesco e spagnolo ([FLEURS](https://huggingface.co/datasets/google/fleurs)); *solo 30 frasi. Si rifà con `scripts/speech.py`. Il consigliato conosce 25 lingue europee; cinese e arabo li fanno gli altri, e lì non è misurato nessuno. Con Whisper le frasi brevissime costano quanto quelle lunghe.
 
 [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) è di Moondream, da [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) di NVIDIA, [convertito](https://huggingface.co/handy-computer/parakeet-ultra-gguf) da handy-computer: licenza CC BY 4.0.
+
+**Riassumi** ricava dalla trascrizione un riassunto, le decisioni e le cose da fare, sempre sul tuo computer. Il modello ([Qwen3 1.7B](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF), Apache 2.0) pesa 1,8 GB e vuole circa 6 GB di memoria liberi. Su 4 core una riunione breve richiede circa mezzo minuto, una da più di un'ora anche dieci o più. Può sbagliare nomi, date e importi, soprattutto nelle riunioni lunghe: segnala da solo le cifre che nella trascrizione non trova, ma va riletto.
 
 ## In due, senza server in mezzo
 
@@ -147,7 +152,9 @@ Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scor
 - Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì. Messaggi e file li può leggere, se la chat non è cifrata.
 - La cifratura delle chat non è stata controllata da esperti esterni. Se qualcuno ruba il codice di recupero legge anche i messaggi vecchi. Il server vede comunque chi scrive a chi e quando. Dal browser bisogna fidarsi del server, che manda la pagina: per cose riservate usa l'app.
 - Senza RabbitMQ i messaggi non ancora consegnati si perdono se il server si riavvia. L'app rimanda da sola quelli diretti a una persona, non quelli al team.
-- Dal browser non si registra e non si trascrive. Nelle chiamate non ci sono ancora le webcam di tutti insieme.
+- Dal browser non si registra, non si trascrive e non si riassume. I vocali si sentono solo nei browser che leggono Ogg Opus.
+- Le webcam arrivano a 360p e passano dal server; in tanti diventano più piccole. Al massimo 16 accese insieme.
+- I messaggi programmati di una chat non cifrata il server può leggerli finché non partono.
 - Gli inviti sono provati con un server di posta finto, le notifiche non sono provate su Windows e macOS.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.

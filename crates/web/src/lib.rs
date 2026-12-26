@@ -1,13 +1,17 @@
 #![cfg(target_arch = "wasm32")]
 //! Versione web: guarda e trasmette dal browser, con gli stessi moduli dell'app desktop.
 
+mod board;
+mod camera;
 mod caster;
 mod chat;
 mod dom;
 mod home;
 mod jump;
 mod look;
+mod people;
 mod plan;
+mod rooms;
 mod setup;
 mod team;
 mod viewer;

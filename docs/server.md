@@ -56,6 +56,7 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `UPSTREAM` | Relay da cui prendere le stanze (`wss://…`). |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_WEB_CLIENT_ID` | Attivano il team, vedi sotto. |
 | `OIDC_ROLE` | Facoltativo: entra solo chi ha questo ruolo nel progetto. |
+| `ZITADEL_TOKEN` o `ZITADEL_TOKEN_FILE`, `ZITADEL_PROJECT` | Gestire le persone dall'app, vedi [Organizzazioni](#organizzazioni). |
 | `OIDC_TEAM_CLAIM`, `OIDC_ROLE_CLAIM`, `OIDC_SCOPES` | Solo per provider diversi da Zitadel, vedi sotto. |
 | `DIRECT`, `STUN` | Collegamento diretto quando si è in due, vedi sotto. |
 | `DATA` | Cartella per riunioni e file di passaggio. Senza, si perdono al riavvio. |
@@ -108,6 +109,19 @@ Nella console di Zitadel, in un progetto, due applicazioni con PKCE e senza segr
 In tutte e due attiva **Refresh Token**, altrimenti l'accesso va rifatto ogni volta. In `OIDC_ISSUER` va l'indirizzo di Zitadel, con `https://`.
 
 Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazioni non si vedono. Nomi e ruoli arrivano dai [claim](https://zitadel.com/docs/apis/openidoauth/claims) e dagli [scope](https://zitadel.com/docs/apis/openidoauth/scopes) di Zitadel. Chi viene disattivato perde tutto, anche il video che sta guardando o trasmettendo, entro 12 minuti circa.
+
+### Organizzazioni
+
+Facoltativo: chi amministra gestisce le persone da Impostazioni, Organizzazione, senza aprire Zitadel.
+
+1. Nel progetto crea i ruoli `admin` e `owner`. Il primo gestisce la propria organizzazione; il secondo crea ed elimina anche le altre, e vale solo in quella che possiede il progetto.
+2. Dai `owner` alla prima persona, dalla console di Zitadel. Le altre poi si nominano dall'app. Se condividi a mano il progetto con un'altra organizzazione, non includere `owner`.
+3. Crea un account di servizio con i soli incarichi `IAM_ORG_MANAGER` e `IAM_USER_MANAGER`, e un suo token. Non serve quello di chi amministra tutto Zitadel.
+4. Metti il token in un file leggibile solo dal server e indicalo in `ZITADEL_TOKEN_FILE`; in `ZITADEL_PROJECT` va l'id del progetto.
+
+Il token resta sul server: app e browser non lo vedono mai. Gli inviti li manda Zitadel, che deve avere la posta configurata. Per eliminare bisogna riscrivere il nome; chi ha incarichi in Zitadel da qui non si tocca. Ogni modifica finisce in `registro.log`, nella cartella `DATA`, con i soli identificativi.
+
+I ruoli possono avere altri nomi: `OIDC_ADMIN_ROLE` e `OIDC_OWNER_ROLE`.
 
 **Con un altro provider OIDC** servono le stesse due applicazioni, senza segreto e con refresh token. In più:
 

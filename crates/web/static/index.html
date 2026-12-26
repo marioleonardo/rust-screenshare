@@ -18,8 +18,27 @@
 <div id="callbar" hidden>
   <div id="cwho"><strong id="ctopic"></strong> <span id="cpeople"></span></div>
   <button id="cmic" aria-pressed="false">Microfono chiuso</button>
+  <button id="ccam" aria-pressed="false"><span>Webcam</span></button>
   <button id="hand" aria-pressed="false">Alza la mano</button>
+  <button id="cboard" aria-pressed="false"><span>Lavagna</span></button>
+  <button id="crooms" aria-pressed="false" hidden><span>Stanze</span></button>
   <button id="hangup" class="danger"><span>Esci</span></button>
+  <div id="rooms" class="stack" role="group" aria-label="Stanze" hidden></div>
+</div>
+<div id="meet" hidden>
+  <div id="faces" hidden></div>
+  <div id="board" hidden>
+    <div class="chips">
+      <span id="colors" class="chips"></span>
+      <button id="btext" aria-pressed="false" title="Poi premi dove vuoi scrivere">Scritta</button>
+      <button id="bundo">Annulla l'ultimo</button>
+      <button id="bclear">Cancella tutto</button>
+      <button id="bsave">Salva</button>
+      <button id="bclose">Chiudi lavagna</button>
+    </div>
+    <div id="sheet"><canvas id="paper" width="1600" height="900" role="img" aria-label="Foglio della lavagna"></canvas>
+      <input id="bwrite" maxlength="200" placeholder="Scrivi e premi Invio" aria-label="Scritta sulla lavagna" autocomplete="off" hidden></div>
+  </div>
 </div>
 <dialog id="jump" aria-label="Cerca o vai a">
   <input id="where" type="search" placeholder="Persone, gruppi, messaggi, sezioni" aria-label="Cerca" autocomplete="off">
@@ -69,12 +88,21 @@
       <footer>
         <p id="cstate" class="hint" role="status" aria-live="polite"></p>
         <div id="context" class="row" hidden><span id="about"></span> <button id="nocontext" type="button">Annulla</button></div>
+        <div id="planned"></div>
+        <div id="memo" class="row" role="status" hidden><span id="lasting"></span> <button id="nomemo" type="button">Butta via</button> <button id="sendmemo" type="button" class="primary">Manda vocale</button></div>
         <div id="names" class="chips"></div>
         <form id="say"><textarea id="msg" aria-label="Messaggio" rows="1" maxlength="6000" placeholder="Scrivi un messaggio, @ per nominare"></textarea>
           <div class="tools"><button id="showemoji" class="tool" type="button" aria-label="Emoji"></button>
           <label id="clip" class="tool"><input id="file" type="file" aria-label="Allega file"></label>
           <button id="showpoll" class="tool" type="button" aria-label="Sondaggio"></button>
+          <button id="showmemo" class="tool" type="button" aria-label="Messaggio vocale"></button>
+          <button id="showlater" class="tool" type="button" aria-label="Manda più tardi"></button>
           <button id="send" class="tool" aria-label="Invia"></button></div></form>
+        <form id="when" class="stack" hidden>
+          <div id="times" class="chips"></div>
+          <label>Oppure in un altro momento <input id="at" type="datetime-local" required></label>
+          <div class="chips"><button class="primary">Programma</button> <button id="nowhen" type="button">Lascia stare</button></div>
+        </form>
         <div id="emoji" hidden></div>
         <form id="poll" class="stack" hidden>
           <label>Domanda <input id="question" required maxlength="200"></label>

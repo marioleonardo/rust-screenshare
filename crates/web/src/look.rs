@@ -35,8 +35,13 @@ pub fn setup() {
         ("showemoji", Icon::Emoji, "Emoji"),
         ("clip", Icon::Clip, "Allega file"),
         ("showpoll", Icon::Poll, "Sondaggio"),
+        ("showmemo", Icon::Mic, "Messaggio vocale"),
+        ("showlater", Icon::Clock, "Manda più tardi"),
         ("send", Icon::Send, "Invia"),
         ("cmic", Icon::Muted, "Microfono chiuso"),
+        ("ccam", Icon::Camera, "Webcam"),
+        ("cboard", Icon::Board, "Lavagna"),
+        ("crooms", Icon::Rooms, "Stanze"),
         ("hand", Icon::Hand, "Alza la mano"),
         ("hangup", Icon::Hang, "Esci"),
     ] {

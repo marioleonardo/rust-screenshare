@@ -13,7 +13,8 @@ use video::team::Ask;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, HtmlInputElement, Notification, NotificationOptions, NotificationPermission};
 
-const TOPICS: [&str; 5] = ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio", "Privacy"];
+/// L'ultima è solo per gli amministratori.
+const TOPICS: [&str; 6] = ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio", "Privacy", "Organizzazione"];
 
 /// Lavoro che il browser fa sul microfono.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -51,7 +52,7 @@ fn hint(t: &str) -> Element {
     el("span", "hint", t)
 }
 
-fn check(name: &str, on: bool, f: impl Fn(bool) + 'static) -> Element {
+pub fn check(name: &str, on: bool, f: impl Fn(bool) + 'static) -> Element {
     let l = el("label", "check", "");
     let i = el("input", "", "");
     let _ = i.set_attribute("type", "checkbox");
@@ -83,8 +84,9 @@ fn pick<T: PartialEq + Copy + 'static>(
 }
 
 pub fn draw() {
-    let now = TOPIC.with_borrow(|t| t.0);
-    let topics = TOPICS.iter().enumerate().map(|(i, t)| {
+    let last = TOPICS.len() - !chat::office().0.admin as usize;
+    let now = TOPIC.with_borrow(|t| t.0.min(last - 1));
+    let topics = TOPICS[..last].iter().enumerate().map(|(i, t)| {
         let b = button("", t, move || {
             TOPIC.set((i, false));
             text("sstate", "");
@@ -105,6 +107,7 @@ pub fn draw() {
         1 => looks(),
         2 => messages(),
         3 => audio(),
+        5 => crate::people::draw(),
         _ => privacy(),
     };
     fill(&get("topic"), all);

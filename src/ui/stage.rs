@@ -8,7 +8,7 @@ use std::time::Duration;
 use video::board::{Op, Stroke, COLORS, LETTERS, TALL, WIDE};
 use video::chat::Call;
 use video::look::Icon;
-use video::team::Ask;
+use video::team::{camera_fits, Ask};
 
 #[derive(Default)]
 pub struct Stage {
@@ -29,23 +29,6 @@ pub struct Stage {
     rooms: usize,
     /// In che stanza va ogni persona.
     places: HashMap<u32, usize>,
-}
-
-/// Le dimensioni di un JPEG, senza aprirlo: da un collega arrivano solo immagini piccole.
-fn small(jpeg: &[u8]) -> bool {
-    let mut at = 2;
-    while let Some(h) = jpeg.get(at..at + 9) {
-        let size = u16::from_be_bytes([h[2], h[3]]) as usize;
-        if h[0] != 0xff || size < 2 {
-            return false;
-        }
-        if matches!(h[1], 0xc0..=0xc2) {
-            let (high, wide) = (u16::from_be_bytes([h[5], h[6]]), u16::from_be_bytes([h[7], h[8]]));
-            return (1..=1280).contains(&wide) && (1..=1280).contains(&high);
-        }
-        at += 2 + size;
-    }
-    false
 }
 
 impl Stage {
@@ -183,7 +166,7 @@ impl Stage {
             f.inspect(|f| pic.update(ui.ctx(), f, n)).is_some()
         } else {
             let shot = l.shot(share, person);
-            if let Some(s) = shot.as_ref().filter(|s| pic.version != s.seq as u64 + 1 && small(&s.jpeg)) {
+            if let Some(s) = shot.as_ref().filter(|s| pic.version != s.seq as u64 + 1 && camera_fits(&s.jpeg)) {
                 if let Ok(f) = video::jpeg(&s.jpeg) {
                     pic.update(ui.ctx(), &f, s.seq as u64 + 1);
                 }
@@ -232,7 +215,7 @@ impl Stage {
     pub fn board(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State) {
         let Some(share) = s.call else { return };
         let me = s.me.as_ref().map(|m| m.id);
-        let board = (s.board.0 == share).then(|| s.board.1.clone()).unwrap_or_default();
+        let board = if s.board.0 == share { s.board.1.clone() } else { Default::default() };
         let send = |op| l.ask(Ask::Board { share, op });
         ui.horizontal_wrapped(|ui| {
             for (i, (name, [r, g, b])) in COLORS.iter().enumerate() {
@@ -403,7 +386,7 @@ mod tests {
     fn solo_immagini_piccole() {
         let f = |w, h| video::Frame { width: w, height: h, rgba: vec![90; (w * h * 4) as usize] };
         let jpeg = |f: &video::Frame| video::camera(f, 4000).unwrap();
-        assert!(small(&jpeg(&f(320, 200))) && !small(&jpeg(&f(1600, 80))));
-        assert!(!small(&[]) && !small(&[0xff; 40]) && !small(&[0; 40]));
+        assert!(camera_fits(&jpeg(&f(320, 200))) && !camera_fits(&jpeg(&f(1600, 80))));
+        assert!(!camera_fits(&[]) && !camera_fits(&[0xff; 40]) && !camera_fits(&[0; 40]));
     }
 }

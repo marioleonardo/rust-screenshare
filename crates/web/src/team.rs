@@ -3,9 +3,9 @@
 use crate::dom::window;
 use crate::dom::*;
 use crate::{
-    caster, chat,
+    board, camera, caster, chat,
     home::{read, set_link},
-    viewer, voice,
+    people, rooms, viewer, voice,
 };
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
@@ -107,6 +107,10 @@ fn state(s: &str) {
     text("tstate", s);
 }
 
+pub fn me() -> u32 {
+    with(|t| t.me)
+}
+
 pub fn setup() {
     on("signin", "click", || {
         spawn_local(async {
@@ -117,10 +121,11 @@ pub fn setup() {
     });
     on("signout", "click", || {
         set_mic(false);
+        set_cam(false);
         chat::forget();
-        show("callbar", false);
         let _ = store().clear();
         with(|t| *t = Team { login: t.login.take(), ..Team::default() });
+        calls();
         show("inside", false);
         show("signin", true);
         ["tshare", "orlink", "newmeeting", "plan"].into_iter().for_each(|i| show(i, false));
@@ -136,6 +141,9 @@ pub fn setup() {
     });
     on("mic", "click", || set_mic(!with(|t| t.mic)));
     on("cmic", "click", || set_mic(!with(|t| t.mic)));
+    on("ccam", "click", || set_cam(!camera::on()));
+    board::setup();
+    rooms::setup();
     on("hangup", "click", hang_up);
     on("soongo", "click", || {
         if let Some((id, _)) = with(|t| t.next.clone()) {
@@ -255,8 +263,16 @@ pub fn when(secs: u64) -> String {
     }
 }
 
+/// In un'altra stanza della stessa riunione.
+pub fn move_to(call: u32) {
+    enter(call);
+    calls();
+}
+
 fn enter(call: u32) {
+    // Microfono e webcam li riapre chi vuole, sapendo chi c'è.
     set_mic(false);
+    set_cam(false);
     with(|t| t.call = Some(call));
     ask(Ask::Join { share: call });
     // L'elenco con questa chiamata arriva subito dopo. Il microfono della trasmissione lascia il posto a quello della chiamata.
@@ -265,6 +281,7 @@ fn enter(call: u32) {
 
 fn hang_up() {
     set_mic(false);
+    set_cam(false);
     if let Some(share) = with(|t| t.call.take()) {
         ask(Ask::Leave { share });
     }
@@ -313,12 +330,21 @@ fn calls() {
     // La chiamata è finita: il microfono non può restare aperto.
     if with(|t| t.call.is_some_and(|c| !t.calls.iter().any(|x| x.id == c))) {
         set_mic(false);
+        set_cam(false);
         with(|t| t.call = None);
         voice::silence();
     }
     let me = with(|t| t.me);
     let now = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
     show("callbar", now.is_some());
+    show("meet", now.is_some());
+    if now.is_none() {
+        board::toggle(false);
+    }
+    camera::draw(now.as_ref(), me);
+    cam_label();
+    let (all, call, guest) = with(|t| (t.calls.clone(), t.call, t.guest.is_some()));
+    rooms::update(&all, call, me, guest);
     if let Some(c) = &now {
         text("ctopic", &c.title);
         let mut others: Vec<_> = c.people.iter().filter(|p| p.person != me).collect();
@@ -363,7 +389,7 @@ fn calls() {
 /// Un bordo attorno a chi parla, e la prossima riunione. Gira finché la pagina è aperta.
 fn pulse() {
     if with(|t| t.call.is_some()) {
-        let seats = document().query_selector_all("#cpeople .seat");
+        let seats = document().query_selector_all("#cpeople .seat, #faces .tile");
         for e in seats.iter().flat_map(|s| (0..s.length()).filter_map(|i| s.item(i))) {
             let e: web_sys::Element = e.unchecked_into();
             let id = e.get_attribute("data-id").and_then(|i| i.parse().ok()).unwrap_or(0);
@@ -526,6 +552,10 @@ fn event(r: Raw) {
                 if with(|t| t.listen && (t.now == Some(v.share) || t.call == Some(v.share))) {
                     voice::play(v.by, v.seq.into(), opus);
                 }
+            } else if let Ok((v, jpeg)) = unpack_camera(&b) {
+                if with(|t| t.call == Some(v.share)) {
+                    camera::receive(v.by, jpeg);
+                }
             }
             return;
         }
@@ -556,6 +586,9 @@ fn event(r: Raw) {
             now.into_iter().chain(call).for_each(|share| ask(Ask::Join { share }));
             if let (true, Some(share)) = (with(|t| t.mic), call.or(now)) {
                 ask(Ask::Mic { share, on: true });
+            }
+            if let (true, Some(share)) = (camera::on(), call) {
+                ask(Ask::Camera { share, on: true });
             }
         }
         Tell::Error { message, again } => {
@@ -588,7 +621,15 @@ fn event(r: Raw) {
             });
             update();
         }
-        Tell::Called { share } => enter(share),
+        Tell::Called { share } => {
+            enter(share);
+            // L'elenco può essere già arrivato, o arrivare subito dopo.
+            if with(|t| t.calls.iter().any(|c| c.id == share)) {
+                calls();
+            }
+        }
+        Tell::Board { share, op } => board::event(share, op),
+        Tell::Desk { desk, message, ok } => people::event(desk, &message, ok),
         Tell::Calls { calls: all } => {
             with(|t| t.calls = all);
             calls();
@@ -614,6 +655,7 @@ fn event(r: Raw) {
         | Tell::Office { .. }
         | Tell::Typing { .. }
         | Tell::Past { .. }
+        | Tell::Later { .. }
         | Tell::Notice { .. }
         | Tell::Unsent { .. }) => chat::event(m),
         Tell::Granted { share, room, pin, key } => {
@@ -768,6 +810,46 @@ fn set_mic(on: bool) {
     });
 }
 
+fn cam_label() {
+    let on = camera::on();
+    crate::look::named("ccam", Icon::Camera, if on { "Spegni webcam" } else { "Webcam" });
+    pressed("ccam", on);
+}
+
+fn set_cam(on: bool) {
+    let was = camera::on();
+    camera::stop();
+    let share = with(|t| t.call);
+    if let (true, Some(share)) = (was, share) {
+        ask(Ask::Camera { share, on: false });
+    }
+    let Some(share) = share.filter(|_| on) else { return cam_label() };
+    let send = move |jpeg: Vec<u8>| {
+        with(|t| {
+            t.seq = t.seq.wrapping_add(1);
+            // Se la linea non ce la fa si salta: meglio meno immagini che in ritardo.
+            if let Some(s) = t.socket.as_ref().filter(|s| s.ws.buffered_amount() < 150_000) {
+                let _ = s.ws.send_with_u8_array(&pack_camera(Voice { seq: t.seq, share, by: 0 }, &jpeg));
+            }
+        })
+    };
+    camera::start(send, move |r| {
+        match r {
+            // Intanto si è usciti: niente webcam.
+            Ok(()) if with(|t| t.call) != Some(share) => camera::stop(),
+            Ok(()) => ask(Ask::Camera { share, on: true }),
+            Err(e) => {
+                let e = format!("La webcam non si accende: {e}");
+                text("message", &e);
+                text("notice", &e);
+                show("notice", true);
+                later(6000, || show("notice", false));
+            }
+        }
+        calls();
+    });
+}
+
 /// Etichette col nome, sopra l'immagine.
 fn pointers() {
     let area = get::<HtmlCanvasElement>("screen").get_bounding_client_rect();
@@ -786,7 +868,7 @@ fn pointers() {
     });
 }
 
-fn listen<E: JsCast + 'static>(target: &web_sys::EventTarget, name: &str, f: impl FnMut(E) + 'static) {
+pub fn listen<E: JsCast + 'static>(target: &web_sys::EventTarget, name: &str, f: impl FnMut(E) + 'static) {
     let mut f = f;
     let c = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into()));
     let o = AddEventListenerOptions::new();

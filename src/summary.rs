@@ -171,6 +171,34 @@ fn condense(b: &mut Brain, text: &str, step: &dyn Fn(f32) -> bool) -> Result<Str
     b.ask(&format!("Trascrizione:\n{text}\n\n{SHAPE}"), ANSWER, &|p| step(from + (1.0 - from) * p))
 }
 
+/// I numeri di almeno due cifre, senza i punti in mezzo.
+fn figures(text: &str) -> Vec<String> {
+    let c: Vec<char> = text.chars().collect();
+    let digit = |i: usize| c.get(i).is_some_and(char::is_ascii_digit);
+    let mut out = vec![String::new()];
+    for (i, x) in c.iter().enumerate() {
+        match x {
+            '0'..='9' => out.last_mut().unwrap().push(*x),
+            '.' | ',' if i > 0 && digit(i - 1) && digit(i + 1) => {}
+            _ => out.push(String::new()),
+        }
+    }
+    out.retain(|n| n.len() > 1);
+    out
+}
+
+/// Le cifre del riassunto che nella trascrizione non ci sono: il modello a volte le sbaglia.
+fn doubtful(transcript: &str, summary: &str) -> Vec<String> {
+    // I minuti a inizio riga non sono cose dette.
+    let said = |l: &str| l.strip_prefix('[').and_then(|l| l.split_once(']')).map_or(l.to_string(), |l| l.1.into());
+    let known = figures(&transcript.lines().map(said).collect::<Vec<_>>().join("\n"));
+    let mut out = figures(summary);
+    out.retain(|n| !known.contains(n));
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Legge una trascrizione e le mette accanto il riassunto.
 pub fn write(transcript: &Path, step: impl Fn(f32) -> bool) -> Result<(PathBuf, String)> {
     let size = std::fs::metadata(transcript).map_err(fail)?.len();
@@ -180,6 +208,10 @@ pub fn write(transcript: &Path, step: impl Fn(f32) -> bool) -> Result<(PathBuf, 
     let text = std::fs::read_to_string(transcript).map_err(|_| "questo file non è testo")?;
     let mut b = Brain::load(&MODEL.path())?;
     let mut out = condense(&mut b, &text, &step)?;
+    let odd = doubtful(&text, &out);
+    if !odd.is_empty() {
+        out += &format!("\n\n**Controlla queste cifre:** nella trascrizione non ci sono così: {}.", odd.join(", "));
+    }
     out += "\n\n_Fatto da un modello su questo computer: può sbagliare, ricontrolla._\n";
     let path = transcript.with_extension("riassunto.md");
     std::fs::write(&path, &out).map_err(fail)?;
@@ -199,6 +231,13 @@ mod tests {
             p.len() > 1 && p.iter().all(|p| p.lines().map(|l| l.split_whitespace().count() + 1).sum::<usize>() <= 7)
         );
         assert!(pieces("\n \n", 7, str::len).is_empty());
+    }
+
+    #[test]
+    fn le_cifre_inventate_si_segnalano() {
+        let text = "[00:44] Anna: diecimila euro, anzi 10.000, entro il 20 gennaio\n[01:40] Bruno: 1,5 milioni";
+        assert_eq!(doubtful(text, "- 10000 euro, 40000€ e 600€, il 20, alle 01:40, 15"), ["01", "40", "40000", "600"]);
+        assert!(doubtful(text, "10.000 euro entro il 20").is_empty());
     }
 
     /// `PROJ_HOME` con dentro `modelli/Qwen3-1.7B-Q8_0.gguf`, `TESTO` la trascrizione.

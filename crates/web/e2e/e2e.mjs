@@ -267,20 +267,23 @@ const histories = mkdtempSync(`${tmpdir()}/rustrovo-`);
 run("fakeoidc", [String(oport)]);
 await sleep(300);
 const oidc = { OIDC_ISSUER: `http://127.0.0.1:${oport}`, OIDC_CLIENT_ID: "app", OIDC_WEB_CLIENT_ID: "web" };
-run("relay", [], { LISTEN: `127.0.0.1:${tport}`, GUESTS: "on", HISTORY: "choice", ENCRYPTION: "choice", DATA: histories, ...oidc });
+run("relay", [], { LISTEN: `127.0.0.1:${tport}`, GUESTS: "on", HISTORY: "choice", ENCRYPTION: "choice", DATA: histories, ...oidc, ZITADEL_TOKEN: "chiave-di-prova", ZITADEL_PROJECT: "progetto" });
 await sleep(500);
+// Il primo byte dice se è voce o webcam.
+const kind = (page, b) => (b[0] === 2 ? page.voice : page.cam);
 const member = async (who) => {
-  const ctx = await loud.newContext({ permissions: ["microphone"], viewport: { width: 1100, height: 700 } });
+  const ctx = await loud.newContext({ permissions: ["microphone", "camera"], viewport: { width: 1100, height: 700 } });
   await ctx.addInitScript(fakeScreen);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   // Conta i pacchetti voce, per vedere davvero chi parla e quando.
   page.voice = { out: 0, in: 0 };
+  page.cam = { out: 0, in: 0 };
   page.on("websocket", (ws) => {
     if (!ws.url().endsWith("/team")) return;
-    ws.on("framesent", (f) => typeof f.payload !== "string" && page.voice.out++);
-    ws.on("framereceived", (f) => typeof f.payload !== "string" && page.voice.in++);
+    ws.on("framesent", (f) => typeof f.payload !== "string" && kind(page, f.payload).out++);
+    ws.on("framereceived", (f) => typeof f.payload !== "string" && kind(page, f.payload).in++);
   });
   await page.goto(tbase);
   await page.click("#signin");
@@ -352,6 +355,48 @@ await test("team: accesso, apertura automatica, voce, puntatore", async () => {
   await sleep(500);
   assert.ok(await bruno.isVisible("#signin"));
 });
+await test("messaggi programmati, promemoria e vocali", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  for (const [p, name] of [[anna, "Bruno Prova"], [bruno, "Anna Prova"]]) {
+    await p.click("#tab-chat");
+    await p.click(`#talks button:has-text("${name}")`);
+  }
+  await anna.fill("#msg", "Buongiorno in ritardo");
+  await anna.click("#showlater");
+  if (shots) await anna.screenshot({ path: `${shots}/piu-tardi.png` });
+  await anna.click("#times >> text=Domani alle 9");
+  await anna.waitForSelector("#planned >> text=/domani alle .*Buongiorno in ritardo/");
+  assert.equal(await anna.inputValue("#msg"), "");
+  assert.ok(!/in ritardo/.test(await bruno.textContent("#log")));
+  await anna.click("#planned >> text=Annulla");
+  await anna.waitForFunction(() => !document.getElementById("planned").textContent);
+
+  await anna.fill("#msg", "da ricordare");
+  await anna.press("#msg", "Enter");
+  await anna.hover('#log li:has-text("da ricordare")');
+  await anna.click('#log li:has-text("da ricordare") .dots');
+  await anna.click("#log >> text=Ricordamelo");
+  await anna.click("#log >> text=Tra un'ora");
+  await anna.click('#talks button:has-text("Note per me")');
+  await anna.waitForSelector("#planned >> text=/Tu: da ricordare/");
+  assert.ok(!(await anna.isVisible("#ring")), "non ci si chiama da soli");
+  if (shots) await anna.screenshot({ path: `${shots}/note.png` });
+
+  await anna.click('#talks button:has-text("Bruno Prova")');
+  await anna.click("#showmemo");
+  await anna.waitForFunction(() => /0:02/.test(document.getElementById("lasting").textContent));
+  await anna.click("#sendmemo");
+  await bruno.click("text=/Ascolta vocale, 0:0[1-4]/");
+  await bruno.waitForSelector("text=/Ferma vocale/");
+  if (shots) await bruno.screenshot({ path: `${shots}/vocale.png` });
+  // Finito, torna com'era: vuol dire che il file si è sentito davvero.
+  await bruno.waitForSelector("text=/Ascolta vocale/", { timeout: 10000 });
+  assert.equal(await bruno.textContent("#cstate"), "");
+  await anna.close();
+  await bruno.close();
+});
+
 await test("chat, file, chiamata e ospite di una riunione", async () => {
   const anna = await member("anna");
   const bruno = await member("bruno");
@@ -503,6 +548,135 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
   await anna.click("#tab-team");
   await anna.click("#signout");
   assert.equal(await anna.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("chat")).length), 0);
+});
+await test("webcam, lavagna e stanze separate", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.click("#tab-chat");
+  await anna.click('#talks button:has-text("Bruno Prova")');
+  await anna.click("#ring");
+  await anna.waitForSelector("#callbar:not([hidden])");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  await bruno.waitForSelector("#callbar:not([hidden])");
+  await sleep(500);
+  assert.deepEqual([anna.cam.out, bruno.cam.out], [0, 0], "nessuna webcam si accende da sola");
+  await bruno.click("#ccam");
+  const seen = anna.locator('#faces .tile[aria-label="Webcam di Bruno Prova"] canvas:not(.wait)');
+  await seen.waitFor({ timeout: 15000 });
+  const print = () => seen.evaluate((c) => c.getContext("2d").getImageData(0, 0, c.width, c.height).data.reduce((a, v) => (a * 31 + v) | 0, 7));
+  const first = await print();
+  await sleep(1200);
+  assert.notEqual(await print(), first, "l'immagine non si muove");
+  await anna.click("#ccam");
+  await bruno.waitForSelector('#faces .tile[aria-label="Webcam di Anna Prova"] canvas:not(.wait)');
+  await anna.waitForSelector("#faces video");
+  if (shots) await anna.screenshot({ path: `${shots}/webcam.png` });
+  await anna.click("#ccam");
+  await bruno.waitForFunction(() => document.querySelectorAll("#faces .tile").length === 1);
+  await sleep(300);
+  const quiet = anna.cam.out;
+  await sleep(700);
+  assert.equal(anna.cam.out, quiet, "a webcam spenta non parte nulla");
+
+  // Un tratto e una scritta si vedono dall'altra parte.
+  const dark = (p) =>
+    p.evaluate(() => {
+      const c = document.getElementById("paper");
+      const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) n += d[i] + d[i + 1] + d[i + 2] < 500;
+      return n;
+    });
+  const until = async (p, f, what) => {
+    for (let i = 0; i < 50; i++) {
+      if (f(await dark(p))) return;
+      await sleep(100);
+    }
+    throw new Error(what);
+  };
+  await bruno.click("#cboard");
+  await anna.click("#cboard");
+  await anna.click('#colors [aria-label="Blu"]');
+  const at = await anna.locator("#paper").boundingBox();
+  await anna.mouse.move(at.x + 80, at.y + 80);
+  await anna.mouse.down();
+  await anna.mouse.move(at.x + 300, at.y + 160, { steps: 8 });
+  await anna.mouse.up();
+  await until(bruno, (n) => n > 500, "il tratto non arriva");
+  const line = await dark(bruno);
+  await anna.click("#btext");
+  await anna.mouse.click(at.x + 120, at.y + 220);
+  await anna.keyboard.type("Prima bozza");
+  await anna.keyboard.press("Enter");
+  await until(bruno, (n) => n > line + 100, "la scritta non arriva");
+  if (shots) await bruno.screenshot({ path: `${shots}/lavagna.png` });
+  const [svg] = await Promise.all([anna.waitForEvent("download"), anna.click("#bsave")]);
+  assert.match(readFileSync(await svg.path(), "utf8"), /<svg.*Prima bozza/s);
+  await anna.click("#bundo");
+  await until(bruno, (n) => n === line, "la scritta non si toglie");
+  assert.ok(await bruno.isDisabled("#bundo"), "ognuno toglie solo il suo");
+  await anna.click("#bclose");
+  await bruno.click("#bclose");
+
+  // Bruno finisce nella stanza 1 con la webcam spenta, poi torna.
+  assert.ok(!(await bruno.isVisible("#crooms")), "divide solo chi ha cominciato");
+  await anna.click("#crooms");
+  if (shots) await anna.screenshot({ path: `${shots}/stanze.png` });
+  await anna.click("text=Apri le stanze");
+  await bruno.waitForFunction(() => /Stanza 1/.test(document.getElementById("ctopic").textContent));
+  assert.equal(await bruno.getAttribute("#ccam", "aria-pressed"), "false");
+  await anna.click("#crooms");
+  await anna.waitForFunction(() => /Stanza 1: Bruno/.test(document.getElementById("rooms").textContent));
+  await anna.click("text=Riporta tutti nella riunione");
+  await bruno.waitForFunction(() => !/Stanza/.test(document.getElementById("ctopic").textContent));
+  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cpeople").textContent));
+  await anna.setViewportSize({ width: 390, height: 844 });
+  await bruno.click("#ccam");
+  await seen.waitFor({ timeout: 15000 });
+  assert.ok(await anna.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  if (shots) await anna.screenshot({ path: `${shots}/chiamata-telefono.png` });
+  await bruno.click("#hangup");
+  await anna.waitForSelector("#faces", { state: "hidden" });
+  await anna.click("#hangup");
+  await anna.close();
+  await bruno.close();
+});
+
+await test("organizzazione: persone e aziende", async () => {
+  const bruno = await member("bruno");
+  await bruno.click("#tab-settings");
+  assert.equal(await bruno.locator("#topics >> text=Organizzazione").count(), 0, "solo per chi amministra");
+  await bruno.close();
+  const anna = await member("anna");
+  await anna.click("#tab-settings");
+  await anna.click("#topics >> text=Organizzazione");
+  await anna.click("text=Aggiungi una persona");
+  await anna.fill("#s-name", "Gino");
+  await anna.fill("#s-surname", "Nuovo");
+  await anna.fill("#s-email", "gino@example.com");
+  if (shots) await anna.screenshot({ path: `${shots}/organizzazione.png`, fullPage: true });
+  await anna.click("text=Manda l'invito");
+  await anna.waitForSelector('.member:has-text("Gino Nuovo"):has-text("invito in attesa")');
+  await anna.click('[aria-label="Gestisci Gino Nuovo"]');
+  await anna.click("text=Fai amministratore");
+  await anna.waitForSelector('.member:has-text("Gino Nuovo"):has-text("amministratore")');
+  await anna.click('[aria-label="Gestisci Gino Nuovo"]');
+  if (shots) await anna.screenshot({ path: `${shots}/persone.png`, fullPage: true });
+  await anna.click("text=Elimina…");
+  await anna.fill("#s-confirm", "Gino");
+  await anna.click("#topic >> text=/^Elimina$/");
+  await anna.waitForSelector("text=non è scritto allo stesso modo");
+  await anna.fill("#s-confirm", "Gino Nuovo");
+  await anna.click("#topic >> text=/^Elimina$/");
+  await anna.waitForFunction(() => !/Gino/.test(document.getElementById("topic").textContent));
+  await anna.fill("#s-company", "Filiale");
+  await anna.click("text=Crea organizzazione");
+  await anna.click('#topic button:text-is("Filiale")');
+  await anna.click("text=Elimina Filiale…");
+  await anna.fill("#s-confirm", "Filiale");
+  await anna.click("#topic >> text=/^Elimina$/");
+  await anna.waitForFunction(() => !/Filiale/.test(document.getElementById("topic").textContent));
+  await anna.close();
 });
 await loud.close();
 

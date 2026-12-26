@@ -4,6 +4,7 @@ use crate::dom::window;
 use crate::dom::*;
 use crate::look::{face, go, icon, look, tab, tool};
 use crate::team::ask;
+use crate::voice;
 use seal::talk::*;
 use seal::{Ring, Standing};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,10 @@ use web_sys::*;
 const KEEP: usize = 2000;
 const PAGE: usize = 150;
 const MAX_FILE: f64 = 20e6;
+/// Come cominciano gli id dei promemoria, gli stessi dell'app.
+const REMINDER: &str = "promemoria-";
+/// Un vocale dura al massimo dieci minuti.
+const LONG: f64 = 600e3;
 const QUICK: [&str; 4] = ["👍", "❤", "😂", "🎉"];
 
 #[derive(Default, Serialize, Deserialize)]
@@ -42,6 +47,14 @@ enum Sure {
     Delete(String),
 }
 
+/// Il menu aperto sotto un messaggio.
+#[derive(Clone, Copy, PartialEq)]
+enum Menu {
+    Main,
+    Emoji,
+    Remind,
+}
+
 #[derive(Default)]
 struct Chat {
     me: Contact,
@@ -62,7 +75,7 @@ struct Chat {
     more: HashMap<String, bool>,
     shown: usize,
     /// Messaggio con le azioni aperte, o scelta di un'emoji per lui.
-    menu: Option<(String, bool)>,
+    menu: Option<(String, Menu)>,
     head: bool,
     digits: bool,
     find: Option<String>,
@@ -71,6 +84,13 @@ struct Chat {
     sure: Option<Sure>,
     group: Option<Group>,
     drafts: HashMap<String, String>,
+    /// Quelli che partiranno più tardi.
+    later: Vec<Said>,
+    /// Per chi si sta registrando un vocale, e da quando.
+    memo: Option<(String, f64)>,
+    /// I vocali già scaricati, e quello che si sta ascoltando.
+    voices: HashMap<String, String>,
+    playing: Option<(String, HtmlAudioElement)>,
 }
 
 thread_local! {
@@ -133,6 +153,9 @@ impl Chat {
         if with == EVERYONE {
             return "Tutto il team".into();
         }
+        if with == self.me.tag {
+            return "Note per me".into();
+        }
         let g = self.office.groups.iter().find(|g| g.id == with).map(|g| g.name.clone());
         let p = g.or_else(|| self.contacts.iter().find(|c| c.tag == with).map(|c| c.name.clone()));
         let old = || {
@@ -189,7 +212,13 @@ pub fn forget() {
             let _ = s.remove_item(&k);
         }
     }
+    hush();
+    voice::recorded();
+    let voices = with(|c| std::mem::take(&mut c.voices));
+    voices.values().for_each(|u| drop(Url::revoke_object_url(u)));
+    crate::people::forget();
     with(|c| *c = Chat::default());
+    show("memo", false);
     draw();
 }
 
@@ -236,6 +265,55 @@ fn send(to: &str, body: Body) -> Result<(), String> {
     ask(Ask::Say { id, to: to.into(), body });
     draw();
     Ok(())
+}
+
+/// Lo tiene il server e parte da solo, anche a browser chiuso.
+fn say_later(to: &str, body: Body, at: u64) -> Result<(), String> {
+    if !crate::team::linked() {
+        return Err("non sei collegato: riprova tra poco".into());
+    }
+    let id = if with(|c| c.me.tag == to) { format!("{REMINDER}{}", id()) } else { id() };
+    let body = with(|c| match c.sealed(to) {
+        true => c.ring.wrap(&c.office, to, &id, &body),
+        false => Ok(body.clone()),
+    })?;
+    ask(Ask::Later { id, to: to.into(), body, at });
+    Ok(())
+}
+
+/// I momenti più comodi, gli stessi dell'app.
+fn soon() -> Vec<(String, u64)> {
+    let now = js_sys::Date::new_0();
+    let ms = now.get_time();
+    let at = |days: u32, hour: u32| {
+        let d = js_sys::Date::new(&ms.into());
+        d.set_date(now.get_date() + days);
+        d.set_hours(hour);
+        d.set_minutes(0);
+        d.set_seconds(0);
+        d.get_time() as u64
+    };
+    let mut all =
+        vec![("Tra 20 minuti".to_string(), ms as u64 + 1_200_000), ("Tra un'ora".into(), ms as u64 + 3_600_000)];
+    if now.get_hours() < 17 {
+        all.push(("Stasera alle 18".into(), at(0, 18)));
+    }
+    all.push(("Domani alle 9".into(), at(1, 9)));
+    // La domenica conta zero.
+    let monday = (7 - now.get_day()) % 7 + 1;
+    if monday > 1 {
+        all.push(("Lunedì alle 9".into(), at(monday, 9)));
+    }
+    all
+}
+
+fn moment(ms: u64) -> String {
+    let at = match day(ms) {
+        d if d == "Oggi" => "oggi".into(),
+        _ if day(ms - 86_400_000) == "Oggi" => "domani".into(),
+        d => format!("il {d}"),
+    };
+    format!("{at} alle {}", hour(ms))
 }
 
 fn here(body: Body) {
@@ -309,14 +387,54 @@ pub fn setup() {
             })
         }),
     );
-    on("say", "submit", submit);
+    on("say", "submit", || submit(None));
+    on("showlater", "click", || {
+        let open = get::<HtmlElement>("when").hidden();
+        if open {
+            let times = soon().into_iter().map(|(name, at)| button("small", &name, move || submit(Some(at))));
+            fill(&get("times"), times);
+        }
+        show("when", open);
+    });
+    on("nowhen", "click", || show("when", false));
+    on("when", "submit", || {
+        let at = js_sys::Date::new(&value("at").into()).get_time();
+        match at > js_sys::Date::now() {
+            true => submit(Some(at as u64)),
+            false => text("cstate", "Scegli un momento che deve ancora venire."),
+        }
+    });
+    on("showmemo", "click", || {
+        let Some(to) = with(|c| c.with.clone()).filter(|_| with(|c| c.memo.is_none())) else { return };
+        if !voice::supported() {
+            return text("cstate", "Questo browser non può registrare messaggi vocali: usa l'app.");
+        }
+        hush();
+        voice::record(|r| match r {
+            // Intanto si è usciti dal team.
+            Ok(()) if with(|c| c.me.tag.is_empty()) => drop(voice::recorded()),
+            Ok(()) => {
+                with(|c| c.memo = Some((to, now())));
+                text("cstate", "");
+                show("memo", true);
+                lasting();
+            }
+            Err(e) => text("cstate", &format!("Il microfono non si apre: {e}")),
+        });
+    });
+    on("sendmemo", "click", send_memo);
+    on("nomemo", "click", || {
+        voice::recorded();
+        with(|c| c.memo = None);
+        show("memo", false);
+    });
     let msg: HtmlTextAreaElement = get("msg");
     let c = Closure::<dyn FnMut(KeyboardEvent)>::new(|e: KeyboardEvent| {
         let send = if look().enter { !e.shift_key() } else { e.ctrl_key() || e.meta_key() };
         // Mentre si compone un carattere, Invio lo conferma e basta.
         if e.key() == "Enter" && send && !e.is_composing() {
             e.prevent_default();
-            submit();
+            submit(None);
         }
     });
     let _ = msg.add_event_listener_with_callback("keydown", c.as_ref().unchecked_ref());
@@ -361,19 +479,7 @@ pub fn setup() {
         let file = input.files().and_then(|f| f.get(0));
         let to = with(|c| c.with.clone());
         if let Some((f, to)) = file.zip(to) {
-            spawn_local(async move {
-                text("cstate", "Invio del file…");
-                let sealed = with(|c| c.sealed(&to));
-                let key = sealed.then(seal::new_file_key);
-                let r = upload(&f, key.as_deref()).await.and_then(|file| {
-                    // Intanto la conversazione può essere diventata cifrata: in chiaro non deve partire.
-                    if with(|c| c.sealed(&to)) != sealed {
-                        return Err("la conversazione è cambiata, riprova".into());
-                    }
-                    send(&to, Body::File { name: f.name(), size: f.size() as u64, file, key })
-                });
-                report(r.map_err(|e| format!("File non inviato: {e}")));
-            });
+            post(to, f.clone().unchecked_into(), f.name(), None);
         }
         input.set_value("");
     });
@@ -383,21 +489,153 @@ pub fn setup() {
     c.forget();
 }
 
-fn submit() {
+/// Da quanto si registra; troppo a lungo si ferma da solo e aspetta.
+fn lasting() {
+    let Some((to, since)) = with(|c| c.memo.clone()) else { return };
+    let gone = now() - since;
+    let to = with(|c| c.name(&to));
+    text("lasting", &format!("Registro per {to}: {}", length((gone / 1000.0) as u32)));
+    if gone > LONG {
+        return send_memo();
+    }
+    later(500, lasting);
+}
+
+fn length(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn send_memo() {
+    let packets = voice::recorded();
+    let Some((to, _)) = with(|c| c.memo.take()) else { return };
+    show("memo", false);
+    if packets.is_empty() {
+        return text("cstate", "Non si è sentita nessuna voce.");
+    }
+    let secs = video::ogg::seconds(packets.len());
+    let data = js_sys::Uint8Array::from(&video::ogg::write(&packets)[..]);
+    let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&js_sys::Array::of1(&data), &ogg()) else { return };
+    let d = js_sys::Date::new_0();
+    let name = format!(
+        "vocale-{}-{:02}-{:02}-{:02}{:02}{:02}.ogg",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date(),
+        d.get_hours(),
+        d.get_minutes(),
+        d.get_seconds()
+    );
+    post(to, blob, name, Some(secs));
+}
+
+fn ogg() -> BlobPropertyBag {
+    let bag = BlobPropertyBag::new();
+    bag.set_type("audio/ogg");
+    bag
+}
+
+/// Carica un file e lo manda.
+fn post(to: String, f: Blob, name: String, voice: Option<u32>) {
+    spawn_local(async move {
+        text("cstate", "Invio del file…");
+        let sealed = with(|c| c.sealed(&to));
+        let key = sealed.then(seal::new_file_key);
+        let r = upload(&f, key.as_deref()).await.and_then(|file| {
+            // Intanto la conversazione può essere diventata cifrata: in chiaro non deve partire.
+            if with(|c| c.sealed(&to)) != sealed {
+                return Err("la conversazione è cambiata, riprova".into());
+            }
+            if let Some(u) = voice.and_then(|_| Url::create_object_url_with_blob(&f).ok()) {
+                with(|c| c.voices.insert(file.clone(), u));
+            }
+            send(&to, Body::File { name, size: f.size() as u64, file, key, voice })
+        });
+        report(r.map_err(|e| format!("File non inviato: {e}")));
+    });
+}
+
+fn hush() {
+    if let Some((_, a)) = with(|c| c.playing.take()) {
+        a.set_onended(None);
+        let _ = a.pause();
+    }
+}
+
+/// Ascolta un vocale, o lo ferma.
+fn play(said: String, file: String, key: Option<String>) {
+    let same = with(|c| c.playing.as_ref().is_some_and(|p| p.0 == said));
+    hush();
+    if same {
+        return draw();
+    }
+    // Subito, mentre c'è il gesto: alcuni browser dopo non lo permettono più.
+    let Ok(a) = HtmlAudioElement::new() else { return };
+    with(|c| c.playing = Some((said.clone(), a.clone())));
+    draw();
+    spawn_local(async move {
+        let known = with(|c| c.voices.get(&file).cloned());
+        let r = async {
+            let url = match known {
+                Some(u) => u,
+                None => {
+                    let b = take(&said, &file, key).await?;
+                    let b = Blob::new_with_blob_sequence_and_options(&js_sys::Array::of1(&b), &ogg());
+                    let u = b.and_then(|b| Url::create_object_url_with_blob(&b)).map_err(|e| explain(&e))?;
+                    with(|c| c.voices.insert(file.clone(), u.clone()));
+                    got(&said);
+                    u
+                }
+            };
+            if !with(|c| c.playing.as_ref().is_some_and(|p| p.0 == said)) {
+                return Ok(());
+            }
+            a.set_src(&url);
+            let end = Closure::once_into_js(|| {
+                hush();
+                draw();
+            });
+            a.set_onended(Some(end.unchecked_ref()));
+            let p = a.play().map_err(|e| explain(&e))?;
+            JsFuture::from(p).await.map(|_| ()).map_err(|e| explain(&e))
+        };
+        // Fermato mentre partiva: non è un errore.
+        if let Err(e) = r.await {
+            if with(|c| c.playing.as_ref().is_some_and(|p| p.0 == said)) {
+                hush();
+                report(Err(format!("Il vocale non si sente: {e}")));
+            }
+        }
+        draw();
+    });
+}
+
+/// Con `at` parte più tardi.
+fn submit(at: Option<u64>) {
     let m: HtmlTextAreaElement = get("msg");
     let t = m.value().trim().to_string();
-    let Some(w) = with(|c| c.with.clone()).filter(|_| !t.is_empty()) else { return };
+    let Some(w) = with(|c| c.with.clone()) else { return };
+    if t.is_empty() {
+        if at.is_some() {
+            text("cstate", "Prima scrivi il messaggio.");
+        }
+        return;
+    }
     let mentions = with(|c| mentions(&t, &c.contacts));
     let body = match with(|c| c.answer.clone()) {
         Some(Answer::Edit(to)) => Body::Edit { to, text: t },
         Some(Answer::Reply(to, _)) => Body::Text { text: t, reply: Some(to), mentions },
         None => Body::Text { text: t, reply: None, mentions },
     };
-    let r = send(&w, body);
+    let r = match at {
+        Some(_) if matches!(body, Body::Edit { .. }) => Err("una correzione parte subito".into()),
+        Some(at) => say_later(&w, body, at),
+        None => send(&w, body),
+    };
     // Se non parte, quello che si è scritto resta lì.
     if r.is_ok() {
         m.set_value("");
         with(|c| (c.answer, c.typed) = (None, 0.0));
+        show("when", false);
         typing();
         draw();
     }
@@ -447,13 +685,13 @@ async fn call(method: &str, path: &str, body: Option<&JsValue>) -> Result<Respon
     Ok(r.unchecked_into())
 }
 
-async fn bytes(b: &Blob) -> Result<Vec<u8>, String> {
+pub async fn bytes(b: &Blob) -> Result<Vec<u8>, String> {
     let r = Response::new_with_opt_blob(Some(b)).and_then(|r| r.array_buffer()).map_err(|e| explain(&e))?;
     let b = JsFuture::from(r).await.map_err(|e| explain(&e))?;
     Ok(js_sys::Uint8Array::new(&b).to_vec())
 }
 
-async fn upload(f: &File, key: Option<&str>) -> Result<String, String> {
+async fn upload(f: &Blob, key: Option<&str>) -> Result<String, String> {
     if f.size() > MAX_FILE {
         return Err("dal browser si arriva a 20 MB, per quelli più grandi usa l'app".into());
     }
@@ -471,34 +709,44 @@ async fn upload(f: &File, key: Option<&str>) -> Result<String, String> {
     }
 }
 
-async fn download(said: String, file: String, name: String, key: Option<String>) -> Result<(), String> {
+/// Preso: il server può non tenerlo più.
+fn got(said: &str) {
+    if let Some(n) = with(|c| c.files.remove(said)) {
+        ask(Ask::Got { n });
+    }
+}
+
+/// Un allegato dal server, aperto se è cifrato.
+async fn take(said: &str, file: &str, key: Option<String>) -> Result<Blob, String> {
     let r = call("GET", &format!("/team/file/{file}"), None).await?;
-    let got = || {
-        if let Some(n) = with(|c| c.files.remove(&said)) {
-            ask(Ask::Got { n });
-        }
-    };
     if r.status() == 404 {
-        got();
+        got(said);
         return Err("il file sul server non c'è più".into());
     }
     if !r.ok() {
         return Err(format!("errore {}", r.status()));
     }
     let js = |e: JsValue| explain(&e);
-    let mut blob: Blob = JsFuture::from(r.blob().map_err(js)?).await.map_err(js)?.unchecked_into();
-    if let Some(k) = key {
-        let open = js_sys::Uint8Array::from(&seal::open_file(&k, &bytes(&blob).await?)?[..]);
-        blob = Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&open)).map_err(js)?;
-    }
-    let url = Url::create_object_url_with_blob(&blob).map_err(js)?;
+    let blob: Blob = JsFuture::from(r.blob().map_err(js)?).await.map_err(js)?.unchecked_into();
+    let Some(k) = key else { return Ok(blob) };
+    let open = js_sys::Uint8Array::from(&seal::open_file(&k, &bytes(&blob).await?)?[..]);
+    Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&open)).map_err(js)
+}
+
+async fn download(said: String, file: String, name: String, key: Option<String>) -> Result<(), String> {
+    save_as(&take(&said, &file, key).await?, &name);
+    got(&said);
+    Ok(())
+}
+
+/// Lo salva nella cartella dei download.
+pub fn save_as(b: &Blob, name: &str) {
+    let Ok(url) = Url::create_object_url_with_blob(b) else { return };
     let a = el("a", "", "");
     let _ = a.set_attribute("href", &url);
-    let _ = a.set_attribute("download", &name);
+    let _ = a.set_attribute("download", name);
     a.unchecked_ref::<HtmlElement>().click();
     later(10_000, move || drop(Url::revoke_object_url(&url)));
-    got();
-    Ok(())
 }
 
 /// Chi è collegato adesso.
@@ -525,7 +773,13 @@ fn received(n: Option<u64>, said: Said) {
         return;
     }
     if mine {
-        return with(|c| c.write(&w, Line::Sent { id, at }));
+        with(|c| c.write(&w, Line::Sent { id: id.clone(), at }));
+        let text = with(|c| Some(c.threads.get(&w)?.find(&id)?.preview()));
+        let busy = with(|c| c.card(&me).status == Status::Quiet);
+        if let Some(t) = text.filter(|_| n.is_some() && !busy && id.starts_with(REMINDER)) {
+            crate::setup::notify("Promemoria", if look().preview { &t } else { "Hai un promemoria" });
+        }
+        return;
     }
     if n.is_none() {
         return;
@@ -605,6 +859,7 @@ pub fn event(m: Tell) {
                 save();
             }
         }
+        Tell::Later { list } => with(|c| c.later = list),
         Tell::Unsent { id, message } => {
             let found =
                 with(|c| c.threads.values_mut().find_map(|t| t.find_mut(&id)).map(|m| m.error = Some(message.clone())));
@@ -807,7 +1062,7 @@ fn talks() {
         tags.extend(c.office.groups.iter().map(|g| g.id.clone()));
         tags.extend(c.threads.keys().cloned());
         tags.insert(EVERYONE.into());
-        tags.remove(&c.me.tag);
+        tags.insert(c.me.tag.clone());
         let mut all: Vec<_> = tags
             .into_iter()
             .map(|w| {
@@ -903,10 +1158,13 @@ fn header(w: &str) {
     let group = office.groups.iter().find(|g| g.id == w).cloned();
     let person = w != EVERYONE && !is_group(w);
     let (card, on) = with(|c| (c.card(w), c.online(w)));
+    let myself = w == me;
     let back = tool(Icon::Back, "Indietro", || set(|c| c.with = None));
     back.set_class_name("tool back");
     let mut all = vec![back, face(w, &name, person.then(|| color(on, card.status))), el("strong", "", &name)];
-    if person {
+    if myself {
+        all.push(el("span", "hint", "Appunti e promemoria, li vedi solo tu"));
+    } else if person {
         let state = if on { card.status.label() } else { "Non collegato" };
         let t = if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) };
         all.push(el("span", "hint", &t));
@@ -931,7 +1189,9 @@ fn header(w: &str) {
         ask(Ask::Call { title, only, meeting: None });
     });
     ring.set_id("ring");
-    all.push(ring);
+    if !myself {
+        all.push(ring);
+    }
     let more = tool(Icon::More, "Altro", move || set(|c| c.head = !head));
     let _ = more.set_attribute("aria-pressed", if head { "true" } else { "false" });
     all.push(more);
@@ -967,7 +1227,7 @@ fn header(w: &str) {
                 draw();
             }));
         }
-        if person && sealed {
+        if person && !myself && sealed {
             add(button("small", "Confronta le cifre", || set(|c| (c.digits, c.head) = (true, false))));
         }
         if let Some(g) = group {
@@ -1073,6 +1333,25 @@ fn header(w: &str) {
     fill(&get("chead"), all);
 }
 
+/// Quelli già programmati in questa conversazione.
+fn planned(w: &str) {
+    let mut all = with(|c| c.later.iter().filter(|m| m.to == w).cloned().collect::<Vec<_>>());
+    all.sort_by_key(|m| m.at);
+    let rows = all.iter().take(5).map(|m| {
+        let row = el("div", "row", "");
+        let text = with(|c| c.ring.unwrap(m).ok().and_then(|b| b.words())).unwrap_or("messaggio cifrato".into());
+        let _ = row.append_child(&el("span", "hint", &format!("Parte {}: {text}", moment(m.at))));
+        let id = m.id.clone();
+        let _ = row.append_child(&button("small", "Annulla", move || ask(Ask::NotLater { id: id.clone() })));
+        row
+    });
+    let mut rows: Vec<Element> = rows.collect();
+    if all.len() > 5 {
+        rows.push(el("span", "hint", &format!("e altri {}", all.len() - 5)));
+    }
+    fill(&get("planned"), rows);
+}
+
 fn thread(w: &str) {
     header(w);
     if with(|c| c.office.kept.iter().any(|k| k == w) && !c.more.contains_key(w)) {
@@ -1087,6 +1366,7 @@ fn thread(w: &str) {
         );
     }
     let about = with(|c| c.answer.clone());
+    planned(w);
     show("context", about.is_some());
     match about {
         Some(Answer::Reply(_, t)) => text("about", &format!("Rispondi a: {t}")),
@@ -1215,7 +1495,7 @@ fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same:
         let (to, what) = (m.id.clone(), m.preview());
         let _ = tools.append_child(&tool(Icon::Reply, "Rispondi", move || reply(&to, &what)));
         let (id, on) = (m.id.clone(), menu.is_some());
-        let dots = tool(Icon::More, "Altro", move || set(|c| c.menu = (!on).then(|| (id.clone(), false))));
+        let dots = tool(Icon::More, "Altro", move || set(|c| c.menu = (!on).then(|| (id.clone(), Menu::Main))));
         dots.set_class_name("tool dots");
         let _ = tools.append_child(&dots);
         let _ = b.append_child(&tools);
@@ -1253,8 +1533,8 @@ fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same:
         }
         let _ = b.append_child(&row);
     }
-    if let Some((_, emoji)) = menu {
-        let _ = b.append_child(&actions(m, emoji));
+    if let Some((_, menu)) = menu {
+        let _ = b.append_child(&actions(m, menu));
     }
     let _ = li.append_child(&b);
     li
@@ -1285,6 +1565,14 @@ fn content(m: &Message, me: &str) -> Vec<Element> {
         Content::Text(t) => vec![words(t)],
         Content::Gone => vec![el("p", "hint", "Messaggio eliminato")],
         Content::Locked(why) => vec![el("p", "hint", &format!("Messaggio cifrato: {why}"))],
+        Content::File { file, key, voice: Some(secs), .. } => {
+            let on = with(|c| c.playing.as_ref().is_some_and(|p| p.0 == m.id));
+            let (id, file, key) = (m.id.clone(), file.clone(), key.clone());
+            let label = format!("{} vocale, {}", if on { "Ferma" } else { "Ascolta" }, length(*secs));
+            let b = button("", &label, move || play(id.clone(), file.clone(), key.clone()));
+            let _ = b.set_attribute("aria-pressed", if on { "true" } else { "false" });
+            vec![b]
+        }
         Content::File { name, size: n, .. } if m.mine => vec![el("p", "", &format!("File: {name} ({})", size(*n)))],
         Content::File { name, size: n, file, key, .. } => {
             let (id, file, name, key) = (m.id.clone(), file.clone(), name.clone(), key.clone());
@@ -1343,7 +1631,7 @@ fn words(t: &str) -> Element {
     p
 }
 
-fn actions(m: &Message, emoji: bool) -> Element {
+fn actions(m: &Message, menu: Menu) -> Element {
     let row = el("div", "chips", "");
     let add = |e: Element| drop(row.append_child(&e));
     let react = |e: &'static str| {
@@ -1353,7 +1641,26 @@ fn actions(m: &Message, emoji: bool) -> Element {
             here(Body::React { to: to.clone(), emoji: e.into() });
         })
     };
-    if emoji {
+    if menu == Menu::Remind {
+        for (name, at) in soon() {
+            let what = format!("{}: {}", if m.mine { "Tu" } else { &m.from.name }, m.preview());
+            add(button("small", &name, move || {
+                let me = with(|c| {
+                    c.menu = None;
+                    c.me.tag.clone()
+                });
+                let r = say_later(&me, Body::Text { text: what.clone(), reply: None, mentions: Vec::new() }, at);
+                let ok = r.is_ok();
+                report(r);
+                if ok {
+                    text("cstate", &format!("Te lo ricordo {}.", moment(at)));
+                }
+                draw();
+            }));
+        }
+        return row;
+    }
+    if menu == Menu::Emoji {
         EMOJI.iter().for_each(|e| add(react(e)));
         return row;
     }
@@ -1361,7 +1668,7 @@ fn actions(m: &Message, emoji: bool) -> Element {
         QUICK.iter().for_each(|e| add(react(e)));
     }
     let id = m.id.clone();
-    add(button("small", "Altre emoji", move || set(|c| c.menu = Some((id.clone(), true)))));
+    add(button("small", "Altre emoji", move || set(|c| c.menu = Some((id.clone(), Menu::Emoji)))));
     let answer = |name: &str, a: Answer, draft: Option<String>| {
         button("small", name, move || {
             if let Some(d) = &draft {
@@ -1372,6 +1679,8 @@ fn actions(m: &Message, emoji: bool) -> Element {
         })
     };
     add(answer("Rispondi", Answer::Reply(m.id.clone(), m.preview()), None));
+    let id = m.id.clone();
+    add(button("small", "Ricordamelo", move || set(|c| c.menu = Some((id.clone(), Menu::Remind)))));
     let (to, on) = (m.id.clone(), !m.pinned);
     add(button("small", if on { "Fissa in alto" } else { "Togli dai fissati" }, move || {
         with(|c| c.menu = None);

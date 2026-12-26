@@ -153,7 +153,7 @@ async fn un_amministratore_gestisce_solo_i_suoi() {
     dario.no(new("", "Gina@Example.com", false), "c'è già").await;
     {
         let mut store = fake.store.lock().unwrap();
-        assert_eq!(store.invites, [gina.id.clone()]);
+        assert_eq!(store.invites, std::slice::from_ref(&gina.id));
         let p = store.person(&gina.id).unwrap();
         assert_eq!((p.org.as_str(), &p.roles), ("org-2", &vec![s("schermo"), s("admin")]));
     }

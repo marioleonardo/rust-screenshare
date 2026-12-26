@@ -495,6 +495,23 @@ pub fn unpack_voice(b: &[u8]) -> Result<(Voice, &[u8])> {
     unpack(VOICE, MAX_VOICE, b)
 }
 
+/// Le dimensioni di un JPEG, senza aprirlo: da un collega arrivano solo immagini piccole.
+pub fn camera_fits(jpeg: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(h) = jpeg.get(at..at + 9) {
+        let size = u16::from_be_bytes([h[2], h[3]]) as usize;
+        if h[0] != 0xff || size < 2 {
+            return false;
+        }
+        if matches!(h[1], 0xc0..=0xc2) {
+            let (high, wide) = (u16::from_be_bytes([h[5], h[6]]), u16::from_be_bytes([h[7], h[8]]));
+            return (1..=1280).contains(&wide) && (1..=1280).contains(&high);
+        }
+        at += 2 + size;
+    }
+    false
+}
+
 pub fn pack_camera(v: Voice, jpeg: &[u8]) -> Vec<u8> {
     pack(CAMERA, v, jpeg)
 }

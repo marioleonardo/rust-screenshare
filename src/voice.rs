@@ -319,9 +319,12 @@ pub fn rehearse(t: &Tuning, mut tell: impl FnMut(Rehearsal)) {
     tell(r.map_or_else(|e| Rehearsal::Failed(e.to_string()), |_| Rehearsal::Done));
 }
 
+/// Pacchetti, volume ed eventuale errore.
+type Taken = (Vec<Vec<u8>>, f32, Option<String>);
+
 /// Un messaggio vocale che si sta registrando.
 pub struct Recorder {
-    now: Arc<Mutex<(Vec<Vec<u8>>, f32, Option<String>)>>,
+    now: Arc<Mutex<Taken>>,
     stop: Arc<AtomicBool>,
     pub since: Instant,
 }

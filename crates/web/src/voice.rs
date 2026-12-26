@@ -51,6 +51,9 @@ struct Audio {
     /// Quando si è sentito ognuno l'ultima volta.
     heard: HashMap<u32, f64>,
     mic: Option<Mic>,
+    /// Il messaggio vocale che si sta registrando.
+    memo: Option<Mic>,
+    packets: Vec<Vec<u8>>,
     /// Cambia a ogni apertura o chiusura: un permesso arrivato tardi non apre nulla.
     turn: u32,
 }
@@ -72,6 +75,25 @@ fn context(a: &mut Audio) -> Result<AudioContext, JsValue> {
 
 pub fn supported() -> bool {
     ["AudioDecoder", "AudioEncoder"].iter().all(|k| js_sys::Reflect::has(&window(), &(*k).into()).unwrap_or(false))
+}
+
+/// Comincia un messaggio vocale. Va chiamata solo su un gesto della persona.
+pub fn record(done: impl FnOnce(Result<(), String>) + 'static) {
+    AUDIO.with_borrow_mut(|a| (a.memo, a.packets) = (None, Vec::new()));
+    let take = |p| {
+        let _ = AUDIO.with(|a| a.try_borrow_mut().map(|mut a| a.packets.push(p)));
+    };
+    spawn_local(async move {
+        let r = open(take, false).await;
+        done(r.map(|m| AUDIO.with_borrow_mut(|a| a.memo = Some(m))).map_err(|e| explain(&e)));
+    });
+}
+
+/// Quello registrato finora; il microfono si chiude.
+pub fn recorded() -> Vec<Vec<u8>> {
+    let memo = AUDIO.with_borrow_mut(|a| a.memo.take());
+    drop(memo);
+    AUDIO.with_borrow_mut(|a| std::mem::take(&mut a.packets))
 }
 
 /// Va chiamata su un gesto della persona, o il browser resta muto.
@@ -160,10 +182,10 @@ pub fn silence() {
         for s in a.speakers.values() {
             let _ = s.dec.close();
         }
-        if let Some(c) = a.ctx.take() {
-            let _ = c.close();
-        }
-        *a = Audio { turn: a.turn + 1, ..Audio::default() };
+        let (memo, packets) = (a.memo.take(), std::mem::take(&mut a.packets));
+        // Un messaggio vocale a metà continua.
+        let ctx = a.ctx.take().filter(|c| memo.is_some() || c.close().is_err());
+        *a = Audio { turn: a.turn + 1, ctx, memo, packets, ..Audio::default() };
     });
 }
 
@@ -181,7 +203,7 @@ pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
         a.turn
     });
     spawn_local(async move {
-        let r = open(send).await;
+        let r = open(send, true).await;
         let kept = AUDIO.with_borrow_mut(|a| match r {
             Ok(m) if a.turn == turn => {
                 a.mic = Some(m);
@@ -196,7 +218,8 @@ pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
     });
 }
 
-async fn open(send: impl Fn(Vec<u8>) + 'static) -> Result<Mic, JsValue> {
+/// Con `gate` nelle pause non parte nulla.
+async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsValue> {
     let ctx = AUDIO.with_borrow_mut(context)?;
     let ask = MediaStreamConstraints::new();
     let audio = js_sys::Object::new();
@@ -240,7 +263,7 @@ async fn open(send: impl Fn(Vec<u8>) + 'static) -> Result<Mic, JsValue> {
         let level = (f.iter().map(|v| v * v).sum::<f32>() / f.len().max(1) as f32).sqrt();
         floor = if level < floor { level } else { floor * 1.005 + 1e-7 }.clamp(1e-5, 0.02);
         hang = if level > (floor * 3.0).max(0.003) { 15 } else { hang.saturating_sub(1) };
-        if hang == 0 {
+        if gate && hang == 0 {
             return;
         }
         let bytes: Vec<u8> = f.drain(..).flat_map(f32::to_le_bytes).collect();
