@@ -16,6 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
+use video::admin::Desk;
 use video::board::{Board, Op};
 use video::chat::*;
 use video::proto::Shape;
@@ -109,6 +110,9 @@ pub struct State {
     pub notes: Vec<(String, String)>,
     /// Com'è andata con l'ultima riunione salvata.
     pub planned: Option<(String, bool)>,
+    /// La pagina di chi amministra, e com'è andata l'ultima richiesta.
+    pub desk: Option<Desk>,
+    pub ruled: Option<(String, bool)>,
 }
 
 impl State {
@@ -269,6 +273,11 @@ impl Lobby {
 
     pub fn ask(&self, a: Ask) {
         let _ = self.tx.send(Cmd::Ask(a));
+    }
+
+    /// Prima di una nuova richiesta da amministratore: la risposta di prima non vale più.
+    pub fn forget_ruled(&self) {
+        self.shared.update(|s| s.ruled = None);
     }
 
     /// Per farsi ridisegnare da un altro thread.
@@ -1045,6 +1054,10 @@ fn news(shared: &Shared, m: Tell) {
             // Una modifica o un voto rifiutati non hanno un messaggio dove dirlo.
             let e = shared.book.lock().unwrap().as_mut().and_then(|b| b.failed(&id, message));
             s.notice = e.or(s.notice.take());
+        }
+        Tell::Desk { desk, message, ok } => {
+            s.desk = desk.map(|d| *d).or(s.desk.take());
+            s.ruled = Some((message, ok));
         }
         Tell::Notice { message } => s.notice = Some(message),
         Tell::Typing { with, by } => drop(s.typing.insert(with, (by, Instant::now()))),

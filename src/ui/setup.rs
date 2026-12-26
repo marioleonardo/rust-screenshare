@@ -23,9 +23,10 @@ enum Topic {
     Privacy,
     Screens,
     Keys,
+    People,
 }
 
-const TOPICS: [(Topic, &str); 7] = [
+const TOPICS: [(Topic, &str); 8] = [
     (Topic::Profile, "Profilo"),
     (Topic::Look, "Aspetto"),
     (Topic::Chat, "Messaggi e avvisi"),
@@ -33,6 +34,7 @@ const TOPICS: [(Topic, &str); 7] = [
     (Topic::Privacy, "Privacy"),
     (Topic::Screens, "Schermi"),
     (Topic::Keys, "Scorciatoie"),
+    (Topic::People, "Organizzazione"),
 ];
 
 #[derive(Default)]
@@ -48,6 +50,7 @@ pub struct Setup {
     show_code: bool,
     sure: bool,
     message: Option<(String, bool)>,
+    people: super::people::People,
 }
 
 /// Vero se è cambiata.
@@ -73,10 +76,16 @@ fn ruled(ui: &mut egui::Ui, rule: Rule, on: &mut bool, name: &str, what: &str) -
 
 impl App {
     pub(super) fn settings_form(&mut self, ui: &mut egui::Ui) {
+        let s = self.squad.lobby.as_ref().map(|l| l.state());
+        let admin = s.as_ref().is_some_and(|s| s.office.admin);
+        if !admin && self.setup.topic == Topic::People {
+            self.setup.topic = Topic::Profile;
+        }
         ui.horizontal_wrapped(|ui| {
-            for (t, name) in TOPICS {
+            for (t, name) in TOPICS.into_iter().filter(|t| admin || t.0 != Topic::People) {
                 if ui.selectable_label(self.setup.topic == t, name).clicked() {
                     (self.setup.topic, self.setup.message, self.editing) = (t, None, None);
+                    self.setup.people = Default::default();
                 }
             }
         });
@@ -86,7 +95,6 @@ impl App {
             Some((m, false)) => alert(ui, &m),
             None => {}
         }
-        let s = self.squad.lobby.as_ref().map(|l| l.state());
         match self.setup.topic {
             Topic::Profile => self.setup.profile(ui, &mut self.squad, s),
             Topic::Look => looks(ui, &mut self.squad),
@@ -94,6 +102,11 @@ impl App {
             Topic::Sound => self.setup.sound(ui, &mut self.squad),
             Topic::Privacy => self.setup.privacy(ui, &mut self.squad, s),
             Topic::Screens => screens(ui, &mut self.squad),
+            Topic::People => {
+                if let (Some(l), Some(s)) = (&self.squad.lobby, s) {
+                    self.setup.people.show(ui, l, &s);
+                }
+            }
             Topic::Keys => self.settings.shortcuts.edit(ui, &mut self.editing),
         }
     }
@@ -385,6 +398,9 @@ impl Setup {
             q.record.tidy(None);
         }
         q.record.model(ui);
+        ui.strong("Riassunto delle riunioni");
+        ui.weak("Dalla trascrizione ricava decisioni e cose da fare, sempre su questo computer.");
+        q.record.old(ui);
         q.record.captions(ui);
         let t = &q.prefs.sound;
         let (now, changed) = (t.clone(), *t != before || q.prefs.camera != cam);

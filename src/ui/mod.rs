@@ -6,6 +6,7 @@ mod home;
 mod jump;
 mod later;
 mod parts;
+mod people;
 mod record;
 mod setup;
 mod shapes;
@@ -301,6 +302,12 @@ impl eframe::App for App {
         }
         self.squad.soon(ui);
         self.squad.call_bar(ui, !home);
+        self.squad.record.window(&ctx);
+        let busy = self.squad.watching() || self.squad.lobby.as_ref().is_some_and(|l| l.state().call.is_some());
+        if home && !busy && self.squad.record.speaks() {
+            self.squad.record.tidy(None);
+            egui::Panel::top("registrazione-finita").show(ui, |ui| self.squad.record.captions(ui));
+        }
         if home {
             if let Some(t) = parts::rail(ui, self.tab, self.squad.unread()) {
                 (self.tab, self.editing) = (t, None);

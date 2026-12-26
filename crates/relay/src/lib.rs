@@ -1,6 +1,7 @@
 //! Relay: un caster manda il flusso una volta, il relay lo consegna a tutti gli spettatori.
 //! È usato sia dal server dedicato sia dentro l'app desktop, per la rete locale.
 
+pub mod admin;
 pub mod client;
 mod edge;
 mod files;
@@ -77,6 +78,8 @@ pub struct Config {
     pub grace: Duration,
     /// Accesso del team con Zitadel. Senza, `/team` non esiste.
     pub oidc: Option<oidc::Oidc>,
+    /// Per gestire persone e organizzazioni da dentro il programma.
+    pub zitadel: Option<admin::Zitadel>,
     /// Ogni quanto si richiede a Zitadel se una persona può ancora entrare.
     pub recheck: Duration,
     /// Chi perde la linea del team continua a vedere e trasmettere per questo tempo, poi basta.
@@ -119,6 +122,7 @@ impl Default for Config {
             trust_proxy: false,
             grace: Duration::from_secs(20),
             oidc: None,
+            zitadel: None,
             recheck: Duration::from_secs(600),
             linger: Duration::from_secs(120),
             direct: false,

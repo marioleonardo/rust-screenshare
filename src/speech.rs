@@ -14,7 +14,7 @@ pub struct Model {
     pub name: &'static str,
     pub hint: &'static str,
     /// Cartella su Hugging Face, a una versione precisa.
-    from: &'static str,
+    pub from: &'static str,
     pub file: &'static str,
     pub megabytes: u32,
     pub sha256: &'static str,

@@ -14,6 +14,7 @@ pub mod recording;
 pub mod sound;
 pub mod source;
 pub mod speech;
+pub mod summary;
 pub mod team;
 pub mod ui;
 pub mod voice;

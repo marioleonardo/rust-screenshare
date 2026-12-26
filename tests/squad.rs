@@ -134,13 +134,50 @@ fn webcam_lavagna_e_stanze(h: &mut Harness<'_, App>, rt: &tokio::runtime::Runtim
     click(h, "Spegni webcam");
 }
 
+fn organizzazione(h: &mut Harness<'_, App>, fake: &fakeoidc::Fake) {
+    click(h, "Organizzazione");
+    sees(h, "Persone (4)");
+    sees(h, "bruno@example.com");
+    shot(h, "organizzazione");
+    click(h, "Aggiungi una persona");
+    for (name, text) in [("Nome", "Gina"), ("Cognome", "Nuova"), ("Indirizzo di posta", "gina@example.com")] {
+        let field = |h: &Harness<'_, App>| {
+            h.get_by_role_and_label(eframe::egui::accesskit::Role::TextInput, name).focus();
+        };
+        field(h);
+        h.run_ok();
+        h.get_by_role_and_label(eframe::egui::accesskit::Role::TextInput, name).type_text(text);
+        h.run_ok();
+    }
+    shot(h, "nuova-persona");
+    h.get_by_label("Manda l'invito").scroll_to_me();
+    h.run_ok();
+    click(h, "Manda l'invito");
+    sees(h, "Gina riceverà un invito per posta.");
+    sees(h, "Persone (5)");
+    assert_eq!(fake.store.lock().unwrap().invites.len(), 1);
+    h.get_by_label("Gestisci Gina Nuova").scroll_to_me();
+    h.run_ok();
+    click(h, "Gestisci Gina Nuova");
+    click(h, "Elimina…");
+    sees(h, "Per confermare scrivi: Gina Nuova");
+    h.get_by_role(eframe::egui::accesskit::Role::TextInput).focus();
+    h.run_ok();
+    h.get_by_role(eframe::egui::accesskit::Role::TextInput).type_text("Gina Nuova");
+    h.run_ok();
+    shot(h, "elimina-persona");
+    click(h, "Elimina");
+    sees(h, "Gina Nuova non c'è più.");
+    sees(h, "Persone (4)");
+}
+
 #[test]
 fn lo_schermo_del_collega_si_apre_da_solo() {
     let dir = std::env::temp_dir().join(format!("proj-squadra-{}", std::process::id()));
     std::env::set_var("PROJ_HOME", &dir);
     std::env::set_var("PROJ_FAKE_CAMERA", "1");
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (addr, mut bruno, _fake) = rt.block_on(async {
+    let (addr, mut bruno, fake) = rt.block_on(async {
         let fake = fakeoidc::Fake::start(0).await;
         let oidc = Oidc {
             issuer: fake.issuer.clone(),
@@ -155,6 +192,10 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
             guests: true,
             history: Rule::Choice,
             encryption: Rule::Choice,
+            zitadel: Some(relay::admin::Zitadel {
+                token: relay::Secret(fakeoidc::zitadel::TOKEN.into()),
+                project: fakeoidc::zitadel::PROJECT.into(),
+            }),
             ..Default::default()
         };
         tokio::spawn(relay::serve(l, cfg, std::future::pending()));
@@ -322,6 +363,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     h.key_press(eframe::egui::Key::Enter);
     h.run_ok();
     click(&mut h, "Impostazioni");
+    organizzazione(&mut h, &fake);
     click(&mut h, "Aspetto");
     click(&mut h, "Chiaro");
     click(&mut h, "Chat");

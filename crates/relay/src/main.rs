@@ -25,6 +25,20 @@ fn switch(name: &str) -> Option<bool> {
     }
 }
 
+/// Il token di Zitadel, diretto o da un file (i segreti di Docker).
+fn token() -> Option<String> {
+    var("ZITADEL_TOKEN").or_else(|| {
+        let file: String = var("ZITADEL_TOKEN_FILE")?;
+        match std::fs::read_to_string(&file) {
+            Ok(t) => Some(t.trim().to_string()).filter(|t| !t.is_empty()),
+            Err(e) => {
+                eprintln!("ZITADEL_TOKEN_FILE: {e}");
+                std::process::exit(2);
+            }
+        }
+    })
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let base = Config::default();
@@ -51,7 +65,16 @@ async fn main() -> std::io::Result<()> {
                 role_claim: var("OIDC_ROLE_CLAIM"),
                 team_claim: var("OIDC_TEAM_CLAIM"),
                 scopes: var("OIDC_SCOPES"),
+                admin: var("OIDC_ADMIN_ROLE").unwrap_or("admin".into()),
+                owner: var("OIDC_OWNER_ROLE").unwrap_or("owner".into()),
             }
+        }),
+        zitadel: token().map(|token| {
+            let Some(project) = var("ZITADEL_PROJECT") else {
+                eprintln!("ZITADEL_TOKEN richiede ZITADEL_PROJECT");
+                std::process::exit(2);
+            };
+            relay::admin::Zitadel { token: relay::Secret(token), project }
         }),
         direct: var("DIRECT").unwrap_or(true),
         stun: var::<String>("STUN").iter().flat_map(|s| s.split(',')).map(|s| s.trim().into()).collect(),

@@ -286,6 +286,8 @@ pub struct Office {
     pub read: std::collections::BTreeMap<String, u64>,
     /// L'accesso dice a che indirizzo scrivermi.
     pub email: bool,
+    /// Posso gestire le persone della mia organizzazione.
+    pub admin: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

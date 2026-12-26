@@ -2,10 +2,11 @@
 //! Il video non passa di qui: una trasmissione del team è una stanza con nome e PIN casuali,
 //! che il server rivela solo a chi può vederla.
 
+use crate::admin::{Admin, Change};
 use crate::files::Files;
 use crate::gate::Pass;
 use crate::mail::{valid, Mail, News};
-use crate::oidc::{Denied, User, Verifier};
+use crate::oidc::{Denied, Rank, User, Verifier};
 use crate::past::{Marks, Past};
 use crate::post::{Inbox, Post};
 use axum::body::Bytes;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::time::{interval, interval_at, timeout};
+use video::admin::Act;
 use video::board::{Board, Op};
 use video::chat::*;
 use video::team::*;
@@ -76,6 +78,7 @@ struct Session {
     /// Ha aperto la posta; vero se salva i messaggi.
     chat: Option<bool>,
     email: Option<String>,
+    rank: Rank,
     /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
     shot: Instant,
 }
@@ -201,6 +204,8 @@ struct Inner {
     rules: Rules,
     due: HashMap<(String, String), Due>,
     minute: Duration,
+    /// Il server sa gestire le persone.
+    desk: bool,
     /// C'è qualcosa da salvare.
     dirty: bool,
 }
@@ -212,6 +217,7 @@ pub struct Team {
     pub post: Post,
     pub files: Files,
     mail: Option<Arc<Mail>>,
+    admin: Option<Admin>,
     past: Option<Arc<Past>>,
     data: Option<PathBuf>,
     saving: Mutex<()>,
@@ -226,6 +232,12 @@ fn text(m: &Tell) -> Message {
 
 fn secret() -> String {
     format!("{:032x}", rand::random::<u128>())
+}
+
+/// Come si riconosce una persona senza dire chi è in Zitadel.
+fn tag(org: &str, sub: &str) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, format!("{org}\n{sub}").as_bytes());
+    hex(&hash.as_ref()[..12])
 }
 
 pub fn now() -> u64 {
@@ -637,6 +649,7 @@ impl Inner {
             sealed,
             read: mine.read.clone(),
             email: s.email.is_some(),
+            admin: self.desk && s.rank > Rank::Member,
         }
     }
 
@@ -1278,6 +1291,7 @@ impl Team {
         if cfg.oidc.is_some() && cfg.history == Rule::On && past.is_none() {
             eprintln!("HISTORY=on richiede DATA o S3_ENDPOINT: la cronologia resta spenta");
         }
+        let admin = cfg.oidc.as_ref().zip(cfg.zitadel.as_ref());
         Self {
             verifier,
             past: past.map(Arc::new),
@@ -1286,6 +1300,7 @@ impl Team {
             post: Post::new(cfg.amqp.as_ref().map(|a| a.0.as_str())),
             files: Files::new(cfg.data.as_ref(), cfg.max_file),
             mail: mail.map(Arc::new),
+            admin: admin.map(|(o, z)| Admin::new(o, z.clone(), cfg.data.as_ref())),
             data: cfg.data.clone(),
             saving: Mutex::default(),
             boot: secret(),
@@ -1296,6 +1311,7 @@ impl Team {
                 later: saved.later,
                 rules,
                 minute: cfg.minute,
+                desk: admin.is_some(),
                 ..Inner::default()
             }),
         }
@@ -1700,7 +1716,15 @@ impl Team {
             (p.org.clone(), l.share.id)
         };
         let sub = format!("{GUEST}{meeting}-{:08x}", rand::random::<u32>());
-        let u = User { sub, name: format!("{name} (ospite)"), org, org_name: String::new(), email: None, expires: 0 };
+        let u = User {
+            sub,
+            name: format!("{name} (ospite)"),
+            org,
+            org_name: String::new(),
+            email: None,
+            expires: 0,
+            rank: Rank::Member,
+        };
         let id = self.enter(u, secret(), Kind::Window, tx);
         let mut i = self.inner.lock().unwrap();
         i.enter_call(id, call);
@@ -1770,6 +1794,62 @@ impl Team {
         i.refresh();
     }
 
+    /// Chi è stato disattivato o eliminato esce subito, senza aspettare il prossimo controllo.
+    fn changed(&self, c: Change) {
+        let mut i = self.inner.lock().unwrap();
+        let gone = match &c {
+            Change::Out { org, sub, .. } => (org, Some(tag(org, sub))),
+            Change::Gone { org } => (org, None),
+            Change::Rank { org, sub, admin } => {
+                let t = tag(org, sub);
+                for s in i.sessions.values_mut().filter(|s| s.org == *org && s.me.tag == t) {
+                    s.rank = if *admin { Rank::Admin.max(s.rank) } else { Rank::Member };
+                }
+                return i.refresh();
+            }
+        };
+        let hit = |org: &str, t: &str| org == gone.0 && gone.1.as_ref().is_none_or(|g| g == t);
+        let out: Vec<u64> = i.sessions.iter().filter(|(_, s)| hit(&s.org, &s.me.tag)).map(|(id, _)| *id).collect();
+        i.tickets.retain(|_, t| !hit(&t.org, &t.me.tag));
+        i.shares.retain(|_, l| l.call && gone.1.is_some() || !hit(&l.org, &l.share.by.tag));
+        out.into_iter().for_each(|id| i.forget(id));
+        if !matches!(c, Change::Out { forever: false, .. }) {
+            i.homes.retain(|h| !hit(&h.org, &h.tag));
+            i.later.retain(|l| !hit(&l.org, &l.said.from.tag));
+        }
+        if gone.1.is_none() {
+            i.circles.retain(|c| c.org != *gone.0);
+            i.meetings.retain(|m| m.org != *gone.0);
+        }
+        i.dirty = true;
+        i.refresh();
+    }
+
+    /// Prima si richiede a Zitadel chi è e cosa può fare, a ogni richiesta.
+    async fn admin(&self, a: &Access, act: Act) -> Tell {
+        let sorry = |message: String| Tell::Desk { desk: None, message, ok: false };
+        let Some(admin) = &self.admin else { return sorry("questo server non gestisce le persone".into()) };
+        let me = match a.verifier.user(&a.sub, a.expires, &a.token).await {
+            Ok(u) => u,
+            Err(Denied::Login(m) | Denied::Role(m) | Denied::Unavailable(m)) => return sorry(m),
+        };
+        // Eliminata un'organizzazione, si torna alla propria.
+        let org = if matches!(act, Act::RemoveCompany { .. }) { String::new() } else { act.org().to_string() };
+        let (message, ok) = match admin.act(&me, act).await {
+            Ok((m, change)) => {
+                if let Some(c) = change {
+                    self.changed(c);
+                }
+                (m, true)
+            }
+            Err(e) => (e, false),
+        };
+        match admin.desk(&me, &org).await {
+            Ok(d) => Tell::Desk { desk: Some(Box::new(d)), message, ok },
+            Err(e) => sorry(if message.is_empty() { e } else { message }),
+        }
+    }
+
     pub fn started(&self, room: &str) {
         let mut i = self.inner.lock().unwrap();
         if let Some(l) = i.shares.values_mut().find(|l| l.share.room == room && !l.live) {
@@ -1793,9 +1873,8 @@ impl Team {
         i.next += 1;
         let id = i.next;
         let n = i.ids.len() as u32 + 1;
-        let hash = ring::digest::digest(&ring::digest::SHA256, format!("{}\n{}", u.org, u.sub).as_bytes());
         // `expires` a zero lo mette solo `guest`: un accesso vero non può fingersi ospite, né il contrario.
-        let tag = if u.expires == 0 { u.sub.clone() } else { hex(&hash.as_ref()[..12]) };
+        let tag = if u.expires == 0 { u.sub.clone() } else { tag(&u.org, &u.sub) };
         let person = *i.ids.entry((u.org.clone(), u.sub)).or_insert(n);
         let me = Person { id: person, tag, name: u.name };
         let mut same: Vec<u64> =
@@ -1825,6 +1904,7 @@ impl Team {
             budget,
             chat: None,
             email: u.email,
+            rank: u.rank,
             shot: Instant::now(),
         };
         i.sessions.insert(id, s);
@@ -1952,6 +2032,11 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                             let r = team.past(id, with, before).await;
                             if !matches!(timeout(Duration::from_secs(20), sink.send(text(&r))).await, Ok(Ok(()))) { break }
                         }
+                        Ok(Ask::Admin { act }) => {
+                            let Some(a) = &access else { continue };
+                            let r = team.admin(a, act).await;
+                            if !matches!(timeout(Duration::from_secs(10), sink.send(text(&r))).await, Ok(Ok(()))) { break }
+                        }
                         Ok(Ask::Purge { with }) => {
                             let message = match team.purge(id, &with).await {
                                 Ok(()) => "Conversazione cancellata dal server.".into(),
@@ -2006,7 +2091,15 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                 let error = match a.verifier.user(&a.sub, a.expires, &a.token).await {
                     Err(Denied::Login(m)) => Tell::Error { message: m, again: true },
                     Err(Denied::Role(m)) => Tell::Error { message: m, again: false },
-                    _ => continue,
+                    Ok(u) => {
+                        let mut i = team.inner.lock().unwrap();
+                        if let Some(s) = i.sessions.get_mut(&id).filter(|s| s.rank != u.rank) {
+                            s.rank = u.rank;
+                            i.refresh();
+                        }
+                        continue;
+                    }
+                    Err(Denied::Unavailable(_)) => continue,
                 };
                 // Un token solo vecchio si rinnova: chi non ci riesce perde anche il video dopo `linger`.
                 if matches!(error, Tell::Error { again: false, .. }) {

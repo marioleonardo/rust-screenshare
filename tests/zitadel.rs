@@ -6,6 +6,7 @@ use screenshare::login::{self, Failure};
 use screenshare::team::{Lobby, Phase, State};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use video::admin::{Act, Desk};
 use video::proto::Role;
 use video::team::*;
 
@@ -44,6 +45,66 @@ fn lobby(addr: &str, who: &str) -> Lobby {
     Lobby::start(addr.into(), who.into(), Kind::Window, Arc::new(|| {}))
 }
 
+async fn act(l: &Lobby, act: Act) -> Desk {
+    let (desk, message, ok) = answer(l, act.clone()).await;
+    assert!(ok, "{act:?}: {message}");
+    desk.unwrap()
+}
+
+async fn answer(l: &Lobby, act: Act) -> (Option<Desk>, String, bool) {
+    l.forget_ruled();
+    l.ask(Ask::Admin { act });
+    let s = until(l, "amministrazione", |s| s.ruled.is_some()).await;
+    let (message, ok) = s.ruled.unwrap();
+    (s.desk, message, ok)
+}
+
+/// Le organizzazioni, con le API vere e un account di servizio che può solo quello.
+async fn persone(anna: &Lobby, dario: &Lobby) {
+    let own = String::new;
+    until(anna, "anna amministra", |s| s.office.admin).await;
+    let d = act(anna, Act::List { org: own() }).await;
+    assert!(d.owner && d.companies.len() == 2, "{d:?}");
+    let other = d.companies.iter().find(|c| !c.main).unwrap().id.clone();
+    // L'amministratore di Zitadel non si tocca da qui.
+    assert!(d.people.iter().any(|p| p.locked && p.id != var("ZITADEL_ANNA")), "{d:?}");
+    assert!(!answer(dario, Act::List { org: own() }).await.2);
+
+    let on = true;
+    act(anna, Act::SetAdmin { org: other, user: var("ZITADEL_DARIO"), on }).await;
+    until(dario, "dario amministra", |s| s.office.admin).await;
+    let new = |org, email: &str| Act::AddPerson {
+        org,
+        name: "Gina".into(),
+        surname: "Nuova".into(),
+        email: email.into(),
+        admin: true,
+    };
+    let d = act(dario, new(own(), "gina@example.com")).await;
+    assert!(!d.owner && d.people.len() == 2, "{d:?}");
+    let gina = d.people.iter().find(|p| p.name == "Gina Nuova").unwrap().clone();
+    assert!(gina.admin && gina.enters && gina.waiting && gina.active, "{gina:?}");
+    assert!(answer(dario, new(own(), "gina@example.com")).await.1.contains("c'è già"));
+    let theft = Act::Active { org: own(), user: var("ZITADEL_BRUNO"), on: false };
+    assert!(answer(dario, theft).await.1.contains("non è nella tua"));
+    let user = || gina.id.clone();
+    act(dario, Act::Invite { org: own(), user: user() }).await;
+    let d = act(dario, Act::SetAdmin { org: own(), user: user(), on: false }).await;
+    assert!(d.people.iter().any(|p| p.id == gina.id && !p.admin && p.enters));
+    let d = act(dario, Act::Active { org: own(), user: user(), on: false }).await;
+    assert!(d.people.iter().any(|p| p.id == gina.id && !p.active));
+    act(dario, Act::Active { org: own(), user: user(), on: true }).await;
+    let d = act(dario, Act::Remove { org: own(), user: user(), confirm: gina.name.clone() }).await;
+    assert_eq!(d.people.len(), 1);
+
+    let d = act(anna, Act::AddCompany { name: "Terza azienda".into() }).await;
+    let third = d.companies.iter().find(|c| c.name == "Terza azienda").unwrap().id.clone();
+    let d = act(anna, new(third.clone(), "primo@example.com")).await;
+    assert!(d.org == third && d.people.len() == 1 && d.people[0].admin);
+    let d = act(anna, Act::RemoveCompany { org: third, confirm: "Terza azienda".into() }).await;
+    assert_eq!(d.companies.len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "serve Zitadel"]
 async fn con_zitadel_vero() {
@@ -57,7 +118,9 @@ async fn con_zitadel_vero() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = format!("http://{}", l.local_addr().unwrap());
     let short = Duration::from_secs(1);
-    let cfg = relay::Config { oidc: Some(oidc), recheck: short, linger: short, ..Default::default() };
+    let token = relay::Secret(var("ZITADEL_SERVICE"));
+    let zitadel = Some(relay::admin::Zitadel { token, project: var("ZITADEL_PROJECT") });
+    let cfg = relay::Config { zitadel, oidc: Some(oidc), recheck: short, linger: short, ..Default::default() };
     tokio::spawn(relay::serve(l, cfg, std::future::pending()));
 
     enter(&addr, "anna").await;
@@ -88,6 +151,8 @@ async fn con_zitadel_vero() {
     let carla = lobby(&addr, "carla");
     let s = until(&carla, "senza ruolo", |s| matches!(s.phase, Phase::Denied(_))).await;
     assert!(matches!(s.phase, Phase::Denied(m) if m.contains("ruolo")));
+
+    persone(&anna, &dario).await;
 
     // Disattivato in Zitadel: fuori dal team, e il suo PIN del video non vale più.
     computer("bruno");

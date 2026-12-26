@@ -1,6 +1,7 @@
 //! Messaggi del team: chi c'è, chi trasmette, voce, puntatori e controllo remoto.
 //! Passano da `/team`, separati dal video: un frame grosso non deve far aspettare la voce.
 
+use crate::admin::{Act, Desk};
 use crate::board::Op;
 use crate::chat::{Body, Call, Card, Contact, Group, Meeting, Office, Said, Status, Wishes};
 use crate::proto::Shape;
@@ -181,6 +182,10 @@ pub enum Ask {
     NotLater {
         id: String,
     },
+    /// Solo per gli amministratori.
+    Admin {
+        act: Act,
+    },
     /// "Vuoi parlare?": l'altro decide se aprire il suo microfono.
     AskVoice {
         share: u32,
@@ -360,6 +365,12 @@ pub enum Tell {
     },
     Office {
         office: Box<Office>,
+    },
+    /// Risposta ad `Admin`: com'è andata, e com'è adesso.
+    Desk {
+        desk: Option<Box<Desk>>,
+        message: String,
+        ok: bool,
     },
     /// Qualcosa non si può fare.
     Notice {
