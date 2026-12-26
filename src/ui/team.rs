@@ -41,6 +41,7 @@ pub struct Squad {
     pub(super) autostart: Option<bool>,
     pub(super) talk: super::talk::Talk,
     agenda: super::agenda::Agenda,
+    pub(super) stage: super::stage::Stage,
     /// La chat è sullo schermo.
     pub chatting: bool,
     told: HashSet<(String, u64, bool)>,
@@ -127,6 +128,7 @@ impl Squad {
             autostart: None,
             talk: Default::default(),
             agenda: Default::default(),
+            stage: Default::default(),
             chatting: false,
             told: HashSet::new(),
             ignored: HashSet::new(),
@@ -390,6 +392,7 @@ impl Squad {
                 });
                 ui.horizontal_wrapped(|ui| {
                     super::wall::mic(ui, l, &s, c.id);
+                    self.stage.camera(ui, l, &s, &self.prefs.camera);
                     let up = c.people.iter().any(|p| Some(p.person) == me && p.hand);
                     if parts::big(ui, Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" }, up, false)
                         .clicked()
@@ -405,6 +408,7 @@ impl Squad {
                         // Se c'è uno schermo aperto, il pulsante è lì.
                         self.record.bar(ui, Some((l, c.id)), None, |_| {});
                     }
+                    self.stage.tools(ui, l, &s, c);
                     // Lontano dal microfono: così non si esce per sbaglio.
                     ui.add_space(16.0);
                     if parts::big(ui, Icon::Hang, "Esci dalla chiamata", false, true).clicked() {
@@ -415,9 +419,26 @@ impl Squad {
             if !side && self.record.speaks() {
                 egui::Panel::top("registrazione").show(ui, |ui| self.record.captions(ui));
             }
+            self.stage.faces(ui, l, &s, c, side);
+            if side && self.stage.drawing(&s) {
+                let half = ui.available_width() * 0.5;
+                egui::Panel::right("lavagna-di-lato").default_size(half).show(ui, |ui| self.stage.board(ui, l, &s));
+            }
             if side && self.talk.side {
                 egui::Panel::right("chat-di-lato").default_size(320.0).show(ui, |ui| self.talk.show(ui, l, true));
             }
+        }
+    }
+
+    /// La lavagna prende il posto della sezione aperta.
+    pub fn drawing(&self) -> bool {
+        self.lobby.as_ref().is_some_and(|l| self.stage.drawing(&l.state()))
+    }
+
+    pub fn board(&mut self, ui: &mut egui::Ui) {
+        if let Some(l) = &self.lobby {
+            let s = l.state();
+            egui::CentralPanel::default().show(ui, |ui| self.stage.board(ui, l, &s));
         }
     }
 
@@ -655,7 +676,8 @@ impl Squad {
             });
         }
 
-        let calls: Vec<_> = s.calls.iter().filter(|c| Some(c.id) != s.call).collect();
+        // Le stanze di una riunione si scelgono da dentro.
+        let calls: Vec<_> = s.calls.iter().filter(|c| Some(c.id) != s.call && c.of.is_none()).collect();
         if !calls.is_empty() {
             ui.separator();
             ui.strong("Chiamate in corso");

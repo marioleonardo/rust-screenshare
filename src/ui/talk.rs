@@ -33,6 +33,8 @@ pub struct Talk {
     /// Messaggio da portare sotto gli occhi.
     jump: Option<String>,
     typed: Option<Instant>,
+    /// Quando mandare quello che si sta scrivendo.
+    later: super::later::When,
     /// Conversazioni di cui si è già chiesta la cronologia.
     asked: HashSet<String>,
     /// Di lato, mentre si è in chiamata.
@@ -67,6 +69,8 @@ enum Act {
     Vote(String, Vec<u8>),
     Forward(String, String),
     Jump(String),
+    /// Promemoria a me stesso: testo e quando.
+    Remind(String, u64),
 }
 
 struct Line {
@@ -222,6 +226,9 @@ impl Talk {
             at: 0,
             draft: false,
         };
+        if !me.is_empty() {
+            all.insert(me.clone(), line(&me, "Note per me".into()));
+        }
         for c in s.contacts.iter().filter(|c| c.tag != me) {
             all.insert(c.tag.clone(), line(&c.tag, c.name.clone()));
         }
@@ -230,7 +237,7 @@ impl Talk {
         }
         all.insert(EVERYONE.into(), line(EVERYONE, "Tutto il team".into()));
         l.book(|b| {
-            for (w, t) in b.threads().iter().filter(|(w, _)| **w != me) {
+            for (w, t) in b.threads() {
                 let gone = || {
                     let known = t.messages.iter().rev().find(|m| m.from.tag == *w).map(|m| m.from.name.clone());
                     let none = if is_group(w) { "Gruppo di prima" } else { "Persona non più nel team" };
@@ -412,6 +419,10 @@ impl Talk {
             Act::Pin(to, on) => l.say(with, Body::Pin { to, on }),
             Act::Vote(to, picks) => l.say(with, Body::Vote { to, picks }),
             Act::Forward(to, text) => l.say(&to, Body::text(text)),
+            Act::Remind(text, at) => {
+                let me = l.state().me.map(|m| m.tag).unwrap_or_default();
+                l.say_later(&me, Body::text(text), at)
+            }
             Act::Jump(id) => {
                 (self.jump, self.find) = (Some(id), None);
                 Ok(())
@@ -431,8 +442,8 @@ impl Talk {
         sealed: bool,
         kept: bool,
     ) {
-        let online = s.phase == Phase::Online;
         let me = s.me.as_ref().map_or("", |m| &*m.tag);
+        let online = s.phase == Phase::Online && with != me;
         let group = s.office.groups.iter().find(|g| g.id == with);
         let person = with != EVERYONE && !is_group(with);
         // Prima i comandi, a destra: il nome prende quello che resta.
@@ -685,6 +696,7 @@ impl Talk {
         if sealed && l.book(|b| b.ring.public().is_none()).unwrap_or(false) {
             ui.weak("Questa conversazione è cifrata: per scrivere serve il tuo codice di recupero, in Impostazioni, Privacy.");
         }
+        super::later::list(ui, l, s, with);
         if self.poll.is_some() {
             return self.new_poll(ui, l, with);
         }
@@ -729,11 +741,11 @@ impl Talk {
         let edge = if ctx.memory(|m| m.has_focus(id)) { c.accent } else { c.line };
         let frame = egui::Frame::new().fill(parts::rgb(c.back)).stroke(egui::Stroke::new(1.0, parts::rgb(edge)));
         let frame = frame.corner_radius(10).inner_margin(egui::Margin::symmetric(8, 4));
-        let mut typed = None;
+        let (mut typed, mut at) = (None, None);
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let w = (ui.available_width() - 4.0 * 36.0 - 8.0).max(60.0);
+                let w = (ui.available_width() - 5.0 * 36.0 - 8.0).max(60.0);
                 let max = ctx.content_rect().height() * 0.3;
                 let area = egui::ScrollArea::vertical().id_salt("testo").max_height(max).max_width(w);
                 let edit = egui::TextEdit::multiline(draft).id(id).desired_rows(1).char_limit(MAX_MESSAGE_CHARS);
@@ -763,6 +775,9 @@ impl Talk {
                 }
                 let edit = matches!(self.answer, Some(Answer::Edit(_)));
                 let ready = !draft.trim().is_empty();
+                let clock = parts::tool_if(ui, ready && !edit, Icon::Clock, "Manda più tardi", false);
+                let keep = egui::PopupCloseBehavior::CloseOnClickOutside;
+                egui::Popup::menu(&clock).close_behavior(keep).show(|ui| at = self.later.pick(ui));
                 send |= parts::tool_if(ui, ready, Icon::Send, if edit { "Correggi" } else { "Invia" }, ready).clicked();
             });
         });
@@ -770,6 +785,7 @@ impl Talk {
             self.typed = Some(Instant::now());
             l.ask(Ask::Typing { to: with.into() });
         }
+        send |= at.is_some();
         if !send || draft.trim().is_empty() {
             return;
         }
@@ -780,7 +796,11 @@ impl Talk {
             Some(Answer::Reply(to, _)) => Body::Text { text, reply: Some(to.clone()), mentions },
             None => Body::Text { text, reply: None, mentions },
         };
-        match l.say(with, body) {
+        let sent = match at {
+            Some(at) => l.say_later(with, body, at),
+            None => l.say(with, body),
+        };
+        match sent {
             // Se non parte, quello che si è scritto resta lì.
             Err(e) => self.error = Some(e),
             Ok(()) => {
@@ -1059,6 +1079,12 @@ impl Bubble<'_> {
             }
         };
         pick(ui, "Rispondi", Act::Answer(Answer::Reply(m.id.clone(), m.preview()), None));
+        ui.menu_button("Ricordamelo", |ui| {
+            for (name, at) in super::later::soon() {
+                let text = format!("{}: {}", if m.mine { "Tu" } else { &m.from.name }, m.preview());
+                pick(ui, &name, Act::Remind(text, at));
+            }
+        });
         let to = !m.pinned;
         pick(ui, if to { "Fissa in alto" } else { "Togli dai fissati" }, Act::Pin(m.id.clone(), to));
         if let Content::Text(t) = &m.content {

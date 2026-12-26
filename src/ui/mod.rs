@@ -4,11 +4,13 @@ mod agenda;
 mod cast;
 mod home;
 mod jump;
+mod later;
 mod parts;
 mod record;
 mod setup;
 mod shapes;
 mod shortcuts;
+mod stage;
 mod talk;
 mod team;
 mod wall;
@@ -153,6 +155,7 @@ impl App {
         let Some((found, cameras)) = self.scan.as_ref().and_then(|r| r.try_recv().ok()) else { return };
         let old = self.choices.get(self.choice).map(|c| c.target);
         self.choice = found.iter().position(|c| Some(c.target) == old).unwrap_or(0);
+        self.squad.stage.cameras.clone_from(&cameras);
         (self.choices, self.cameras) = (found, cameras);
         self.scan = None;
     }
@@ -314,7 +317,11 @@ impl eframe::App for App {
                 None
             }
             Page::Home => {
-                self.show_home(ui, action);
+                if self.squad.drawing() {
+                    self.squad.board(ui);
+                } else {
+                    self.show_home(ui, action);
+                }
                 None
             }
             Page::Cast(v) => {

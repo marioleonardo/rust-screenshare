@@ -41,6 +41,8 @@ pub struct Prefs {
     /// In due, video senza passare dal server.
     pub direct: bool,
     pub sound: crate::voice::Tuning,
+    /// La webcam per le chiamate; None = la prima che c'è.
+    pub camera: Option<String>,
     pub look: video::look::Look,
     /// Il codice di recupero è stato messo al sicuro.
     pub code_saved: bool,
@@ -59,6 +61,7 @@ impl Default for Prefs {
             listen: true,
             direct: true,
             sound: Default::default(),
+            camera: None,
             look: Default::default(),
             code_saved: false,
         }

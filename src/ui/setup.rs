@@ -367,7 +367,20 @@ impl Setup {
         if ui.button("Valori consigliati").clicked() {
             *t = voice::Tuning { mic: t.mic.take(), speaker: t.speaker.take(), ..Default::default() };
         }
-        let (now, changed) = (t.clone(), *t != before);
+        let cam = q.prefs.camera.clone();
+        let label = ui.weak("Webcam per le chiamate");
+        let first = "La prima collegata";
+        let all = &q.stage.cameras;
+        let text = q.prefs.camera.as_ref().and_then(|c| all.iter().find(|x| x.0 == *c)).map_or(first, |c| &c.1);
+        let c = ComboBox::from_id_salt("webcam").selected_text(text).truncate().show_ui(ui, |ui| {
+            ui.selectable_value(&mut q.prefs.camera, None, first);
+            for (id, name) in all {
+                ui.selectable_value(&mut q.prefs.camera, Some(id.clone()), name);
+            }
+        });
+        c.response.labelled_by(label.id);
+        let t = &q.prefs.sound;
+        let (now, changed) = (t.clone(), *t != before || q.prefs.camera != cam);
         if changed {
             if let Some(l) = &q.lobby {
                 l.tune(now.clone());

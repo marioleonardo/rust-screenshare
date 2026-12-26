@@ -91,6 +91,16 @@ impl Body {
         )
     }
 
+    /// Quello che c'è da leggere, se si legge.
+    pub fn words(self) -> Option<String> {
+        match self {
+            Body::Text { text, .. } => Some(text),
+            Body::File { name, .. } => Some(name),
+            Body::Poll { question, .. } => Some(format!("Sondaggio: {question}")),
+            _ => None,
+        }
+    }
+
     /// L'allegato da prendere dal server.
     pub fn file(&self) -> Option<&str> {
         match self {

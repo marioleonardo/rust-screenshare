@@ -271,12 +271,13 @@ impl App {
 pub(super) fn camera_menu(ui: &mut egui::Ui, all: &[(String, String)], now: &mut Option<String>) -> bool {
     let before = now.clone();
     let name = now.as_ref().and_then(|n| all.iter().find(|c| c.0 == *n)).map_or("Webcam spenta", |c| &c.1);
-    ComboBox::from_id_salt("webcam").selected_text(name).show_ui(ui, |ui| {
+    let c = ComboBox::from_id_salt("webcam").selected_text(name).show_ui(ui, |ui| {
         ui.selectable_value(now, None, "Webcam spenta");
         for (id, name) in all {
             ui.selectable_value(now, Some(id.clone()), name);
         }
     });
+    c.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Webcam"));
     *now != before
 }
 

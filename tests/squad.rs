@@ -11,6 +11,7 @@ use screenshare::login::{self, Prefs};
 use screenshare::{source::Target, ui::App};
 use std::sync::Arc;
 use std::time::Duration;
+use video::board::{Op, Stroke};
 use video::chat::*;
 use video::team::*;
 
@@ -56,10 +57,88 @@ async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), find).await.expect("messaggio mai arrivato")
 }
 
+fn webcam_lavagna_e_stanze(h: &mut Harness<'_, App>, rt: &tokio::runtime::Runtime, bruno: &mut Socket, call: u32) {
+    click(h, "Webcam");
+    sees(h, "La tua webcam è accesa");
+    let seen = async {
+        loop {
+            if let Message::Binary(b) = bruno.next().await.unwrap().unwrap() {
+                if let Ok((_, jpeg)) = unpack_camera(&b) {
+                    return video::jpeg(jpeg).unwrap();
+                }
+            }
+        }
+    };
+    let f = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), seen).await.expect("niente webcam") });
+    assert_eq!(f.height, 360);
+    let face = video::camera(&video::synth::frame(video::synth::Scene::Video, 640, 360, 9), 360).unwrap();
+    rt.block_on(async {
+        say(bruno, Ask::Camera { share: call, on: true }).await;
+        bruno.send(Message::binary(pack_camera(Voice { seq: 1, share: call, by: 0 }, &face))).await.unwrap();
+    });
+    sees(h, "Webcam di Bruno Prova");
+    shot(h, "webcam");
+
+    click(h, "Lavagna");
+    let stroke = |color, points| Stroke { color, points, ..Stroke::default() };
+    let line = |y: u16| (0..60u16).map(|i| [2000 + i * 200, y + (i * 37) % 700]).collect();
+    rt.block_on(async {
+        for op in [
+            Op::Add { stroke: stroke(2, line(2000)) },
+            Op::Add { stroke: stroke(5, line(5000)) },
+            Op::Add { stroke: Stroke { text: "Da fare entro venerdì".into(), ..stroke(1, vec![[2500, 900]]) } },
+        ] {
+            say(bruno, Ask::Board { share: call, op }).await;
+        }
+    });
+    let paper = h.get_by_label("Foglio della lavagna").rect();
+    let at = |x: f32, y: f32| paper.min + Vec2::new(x, y) * paper.size();
+    h.drag_at(at(0.2, 0.8));
+    h.run_ok();
+    for i in 0..10 {
+        h.hover_at(at(0.2 + i as f32 * 0.05, 0.8 - i as f32 * 0.02));
+        h.run_ok();
+    }
+    h.drop_at(at(0.7, 0.6));
+    h.run_ok();
+    let mine = rt.block_on(hear(bruno, |t| match t {
+        Tell::Board { op: Op::Add { stroke }, .. } if stroke.color == 0 => Some(stroke),
+        _ => None,
+    }));
+    assert!(mine.points.len() > 5, "{mine:?}");
+    shot(h, "lavagna");
+    click(h, "Annulla l'ultimo");
+    rt.block_on(hear(bruno, |t| match t {
+        Tell::Board { op: Op::Undo { n }, .. } if n == mine.n => Some(()),
+        _ => None,
+    }));
+    click(h, "Salva");
+    sees(h, "Salvata: lavagna-");
+    click(h, "Chiudi lavagna");
+
+    click(h, "Stanze");
+    sees(h, "Dividi in stanze");
+    shot(h, "stanze");
+    click(h, "Apri le stanze");
+    let moved = |t| if let Tell::Called { share } = t { Some(share) } else { None };
+    let room = rt.block_on(hear(bruno, moved));
+    assert_ne!(room, call);
+    if h.query_by_label("Stanze aperte").is_none() {
+        click(h, "Stanze");
+    }
+    sees(h, "Stanza 1: Bruno Prova");
+    shot(h, "stanze-aperte");
+    click(h, "Riporta tutti nella riunione");
+    assert_eq!(rt.block_on(hear(bruno, moved)), call);
+    sees(h, "Bruno Prova (muto)");
+    click(h, "Spegni webcam");
+}
+
 #[test]
 fn lo_schermo_del_collega_si_apre_da_solo() {
     let dir = std::env::temp_dir().join(format!("proj-squadra-{}", std::process::id()));
     std::env::set_var("PROJ_HOME", &dir);
+    std::env::set_var("PROJ_FAKE_CAMERA", "1");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (addr, mut bruno, _fake) = rt.block_on(async {
         let fake = fakeoidc::Fake::start(0).await;
@@ -200,6 +279,26 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     sees(&mut h, "👍 1");
     sees(&mut h, "inviato");
     shot(&mut h, "chat");
+    // Una cosa da mandare domani, e poi ripensarci.
+    h.get_by_role(eframe::egui::accesskit::Role::MultilineTextInput).focus();
+    h.run_ok();
+    h.get_by_role(eframe::egui::accesskit::Role::MultilineTextInput).type_text("Ricordati la firma");
+    h.run_ok();
+    click(&mut h, "Manda più tardi");
+    sees(&mut h, "Programma");
+    shot(&mut h, "piu-tardi");
+    click(&mut h, "Domani alle 9");
+    sees(&mut h, "Parte domani alle 09:00: Ricordati la firma");
+    shot(&mut h, "programmato");
+    click(&mut h, "Annulla");
+    for _ in 0..200 {
+        h.run_ok();
+        std::thread::sleep(Duration::from_millis(10));
+        if h.query_by_label_contains("Parte domani").is_none() {
+            break;
+        }
+    }
+    assert!(h.query_by_label_contains("Parte domani").is_none());
     // Il messaggio si ritrova scrivendone un pezzo, e il tema si cambia.
     click(&mut h, "Cerca o vai a…");
     h.get_by_role(eframe::egui::accesskit::Role::TextInput).type_text("prova di");
@@ -235,6 +334,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     }));
     rt.block_on(say(&mut bruno, Ask::Join { share: call }));
     sees(&mut h, "Bruno Prova (muto)");
+    webcam_lavagna_e_stanze(&mut h, &rt, &mut bruno, call);
     click(&mut h, "Registra");
     click(&mut h, "Trascrizione");
     sees(&mut h, "Tutti vedranno che stai registrando.");
