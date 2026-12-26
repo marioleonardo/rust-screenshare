@@ -88,10 +88,21 @@ impl Drop for Clock {
     }
 }
 
-pub fn start(room: String, pin: String, key: String, params: Params, link: bool) {
-    let Some(media) = window().is_secure_context().then(|| window().navigator().media_devices().ok()).flatten() else {
-        return home("Per trasmettere dal browser serve una pagina HTTPS (oppure localhost).");
+/// Perché da qui non si può trasmettere, se non si può.
+pub fn blocked() -> Option<&'static str> {
+    let media = window().is_secure_context().then(|| window().navigator().media_devices().ok()).flatten();
+    let Some(media) = media else {
+        return Some("Per trasmettere dal browser serve una pagina HTTPS (oppure localhost).");
     };
+    let can = js_sys::Reflect::get(&media, &"getDisplayMedia".into()).is_ok_and(|f| f.is_function());
+    (!can).then_some("Questo browser non può condividere lo schermo: succede sui telefoni. Qui puoi guardare; per trasmettere usa un computer.")
+}
+
+pub fn start(room: String, pin: String, key: String, params: Params, link: bool) {
+    if let Some(why) = blocked() {
+        return home(why);
+    }
+    let Ok(media) = window().navigator().media_devices() else { return };
     spawn_local(async move {
         let ask = DisplayMediaStreamConstraints::new();
         ask.set_video(&JsValue::TRUE);
