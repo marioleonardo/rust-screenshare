@@ -179,6 +179,7 @@ struct Inner {
     circles: Vec<Circle>,
     rules: Rules,
     due: HashMap<(String, String), Due>,
+    minute: Duration,
     /// C'è qualcosa da salvare.
     dirty: bool,
 }
@@ -547,9 +548,9 @@ impl Inner {
                 h.email = email.filter(|_| wishes.mail.is_some());
                 h.wishes = wishes;
             }
-            Ask::Key { key } => {
+            Ask::Key { key, replace } => {
                 let fine = key.len() == 86 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-                if !fine || h.key == key {
+                if !fine || h.key == key || !(replace || h.key.is_empty()) {
                     return;
                 }
                 h.key = key;
@@ -612,7 +613,7 @@ impl Inner {
             .filter_map(|h| Some((h.tag.clone(), h.wishes.mail?)))
             .collect();
         for (tag, minutes) in away {
-            let at = Instant::now() + Duration::from_secs(minutes as u64 * 60);
+            let at = Instant::now() + self.minute * minutes;
             let d = self.due.entry((org.into(), tag)).or_insert(Due { at, from: BTreeSet::new(), sent: false });
             if d.from.len() < 10 {
                 d.from.insert(me.name.clone());
@@ -1050,6 +1051,7 @@ impl Team {
                 meetings: saved.meetings,
                 circles: saved.circles,
                 rules,
+                minute: cfg.minute,
                 ..Inner::default()
             }),
         }

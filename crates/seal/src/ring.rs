@@ -20,6 +20,20 @@ pub struct Ring {
     keys: Option<Keys>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Non si è ancora sentito il server.
+    Unknown,
+    /// Nessuna chiave, qui o altrove.
+    Missing,
+    /// C'è qui ma il server non la conosce.
+    Unpublished,
+    /// Tutto a posto.
+    Ready,
+    /// È stata fatta altrove: qui serve quel codice.
+    Elsewhere,
+}
+
 /// Perché un messaggio non si legge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mystery {
@@ -49,6 +63,18 @@ impl Ring {
 
     pub fn public(&self) -> Option<String> {
         self.keys.as_ref().map(Keys::public)
+    }
+
+    /// Quello che il server sa di me: la mia chiave è quella di questo computer?
+    pub fn standing(&self, o: &Office) -> Standing {
+        let theirs = o.cards.iter().find(|c| c.tag == self.me).map_or("", |c| &c.key);
+        match self.public() {
+            _ if o.cards.is_empty() => Standing::Unknown,
+            None if theirs.is_empty() => Standing::Missing,
+            Some(k) if k == theirs => Standing::Ready,
+            Some(_) if theirs.is_empty() => Standing::Unpublished,
+            _ => Standing::Elsewhere,
+        }
     }
 
     /// Ricorda le chiavi viste per la prima volta. Vero se è cambiato qualcosa da salvare.

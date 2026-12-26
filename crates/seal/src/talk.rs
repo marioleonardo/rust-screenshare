@@ -1,0 +1,417 @@
+//! Una conversazione, ricostruita da quello che è successo: messaggi, modifiche, reazioni, voti.
+//! Le cose possono arrivare in qualsiasi ordine, per esempio leggendo la cronologia all'indietro.
+
+use crate::{Mystery, Ring};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use video::chat::{Body, Contact, Said, EVERYONE};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd)]
+pub enum Tick {
+    /// Non ancora arrivato al server.
+    #[default]
+    Waiting,
+    Sent,
+    Arrived,
+    Read,
+}
+
+impl Tick {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tick::Waiting => "in attesa",
+            Tick::Sent => "inviato",
+            Tick::Arrived => "arrivato",
+            Tick::Read => "letto",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    Text(String),
+    File {
+        name: String,
+        size: u64,
+        /// Dove prenderlo sul server, e la chiave se è cifrato.
+        file: String,
+        key: Option<String>,
+        path: Option<PathBuf>,
+    },
+    Poll {
+        question: String,
+        options: Vec<String>,
+        many: bool,
+    },
+    /// Eliminato da chi lo ha scritto.
+    Gone,
+    /// Cifrato, e qui non si legge.
+    Locked(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: String,
+    pub from: Contact,
+    pub at: u64,
+    pub content: Content,
+    pub mine: bool,
+    /// È passato cifrato.
+    pub sealed: bool,
+    pub tick: Tick,
+    pub error: Option<String>,
+    pub reply: Option<String>,
+    pub mentions: Vec<String>,
+    pub edited: bool,
+    pub pinned: bool,
+    /// Emoji per persona.
+    pub reactions: BTreeMap<String, String>,
+    /// Risposte al sondaggio, per persona.
+    pub votes: BTreeMap<String, Vec<u8>>,
+    /// Quando è successa ogni cosa: vale l'ultima, non l'ultima arrivata.
+    stamps: HashMap<String, u64>,
+}
+
+impl Message {
+    fn newer(&mut self, what: String, at: u64) -> bool {
+        let old = self.stamps.entry(what).or_default();
+        let new = at >= *old;
+        *old = at.max(*old);
+        new
+    }
+
+    /// Per anteprime, notifiche e risposte.
+    pub fn preview(&self) -> String {
+        let t = match &self.content {
+            Content::Text(t) => t.clone(),
+            Content::File { name, .. } => format!("File: {name}"),
+            Content::Poll { question, .. } => format!("Sondaggio: {question}"),
+            Content::Gone => "Messaggio eliminato".into(),
+            Content::Locked(_) => "Messaggio cifrato".into(),
+        };
+        t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect()
+    }
+
+    /// Quanti hanno scelto ogni risposta.
+    pub fn count(&self, option: u8) -> usize {
+        self.votes.values().filter(|v| v.contains(&option)).count()
+    }
+
+    pub fn names_me(&self, me: &str) -> bool {
+        !self.mine && self.mentions.iter().any(|m| m == me || m == EVERYONE)
+    }
+
+    /// Contiene quello che si cerca, scritto anche in minuscolo.
+    pub fn has(&self, low: &str) -> bool {
+        let text = match &self.content {
+            Content::Text(t) => t,
+            Content::File { name, .. } => name,
+            Content::Poll { question, .. } => question,
+            _ => return false,
+        };
+        text.to_lowercase().contains(low) || self.from.name.to_lowercase().contains(low)
+    }
+}
+
+/// Una riga salvata.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Line {
+    Said { said: Said },
+    Sent { id: String, at: u64 },
+    Path { id: String, path: PathBuf },
+    Read { at: u64 },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Thread {
+    pub messages: Vec<Message>,
+    /// Ora dell'ultimo messaggio letto.
+    pub read: u64,
+    /// Riguardano messaggi non ancora visti.
+    orphans: Vec<(Said, Body)>,
+}
+
+impl Thread {
+    fn new_ones(&self) -> impl Iterator<Item = &Message> {
+        self.messages.iter().rev().take_while(|m| m.at > self.read).filter(|m| !m.mine && m.content != Content::Gone)
+    }
+
+    pub fn unread(&self) -> usize {
+        self.new_ones().count()
+    }
+
+    /// Tra quelli da leggere c'è chi nomina me.
+    pub fn called(&self, me: &str) -> bool {
+        self.new_ones().any(|m| m.names_me(me))
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| m.id == id)
+    }
+
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut Message> {
+        self.messages.iter_mut().rev().find(|m| m.id == id)
+    }
+
+    /// Da leggere: numeri di cui avvisare chi li ha scritti, e fin dove si è letto.
+    pub fn to_read(&self) -> Option<(Vec<String>, u64)> {
+        let ids: Vec<String> = self.new_ones().map(|m| m.id.clone()).take(200).collect();
+        let last = self.messages.last()?.at;
+        (!ids.is_empty()).then_some((ids, last))
+    }
+
+    pub fn apply(&mut self, me: &str, ring: &Ring, l: Line) {
+        match l {
+            Line::Sent { id, at } => {
+                if let Some(m) = self.find_mut(&id) {
+                    (m.tick, m.error) = (if m.tick < Tick::Sent { Tick::Sent } else { m.tick }, None);
+                    m.at = at;
+                    self.messages.sort_by_key(|m| m.at);
+                }
+            }
+            Line::Path { id, path: p } => {
+                if let Some(Message { content: Content::File { path, .. }, .. }) = self.find_mut(&id) {
+                    *path = Some(p);
+                }
+            }
+            Line::Read { at } => self.read = self.read.max(at),
+            Line::Said { said } => self.said(me, ring, said),
+        }
+    }
+
+    fn said(&mut self, me: &str, ring: &Ring, said: Said) {
+        let sealed = matches!(said.body, Body::Sealed(_));
+        let (body, locked) = match ring.unwrap(&said) {
+            Ok(b) => (b, None),
+            // Una reazione che non si legge non vale la pena di mostrarla.
+            Err(_) if !said.body.letter() => return,
+            Err(Mystery::NoKey) => (Body::text(""), Some("per leggerlo serve il tuo codice di recupero".to_string())),
+            Err(Mystery::Broken(e)) => (Body::text(""), Some(e)),
+        };
+        if let Some(to) = body.target() {
+            return match self.messages.iter().rposition(|m| m.id == to) {
+                Some(i) => touch(&mut self.messages[i], &said, &body),
+                None if self.orphans.len() < 5000 => self.orphans.push((said, body)),
+                None => {}
+            };
+        }
+        let mine = said.from.tag == me;
+        let (mut reply, mut mentions) = (None, Vec::new());
+        let content = match body {
+            _ if locked.is_some() => Content::Locked(locked.unwrap()),
+            Body::Text { text, reply: r, mentions: m } => {
+                (reply, mentions) = (r, m);
+                Content::Text(text)
+            }
+            Body::File { name, size, file, key } => Content::File { name, size, file, key, path: None },
+            Body::Poll { question, options, many } => Content::Poll { question, options, many },
+            Body::Seen { ids, read } => return self.seen(mine, ids, read),
+            _ => return,
+        };
+        if self.find(&said.id).is_some() {
+            return;
+        }
+        let mut m = Message {
+            id: said.id,
+            from: said.from,
+            at: said.at,
+            content,
+            mine,
+            sealed,
+            tick: Tick::Waiting,
+            error: None,
+            reply,
+            mentions,
+            edited: false,
+            pinned: false,
+            reactions: BTreeMap::new(),
+            votes: BTreeMap::new(),
+            stamps: HashMap::new(),
+        };
+        self.orphans.retain(|(s, b)| {
+            let his = b.target() == Some(&m.id);
+            if his {
+                touch(&mut m, s, b);
+            }
+            !his
+        });
+        let at = self.messages.partition_point(|x| x.at <= m.at);
+        self.messages.insert(at, m);
+    }
+
+    fn seen(&mut self, mine: bool, ids: Vec<String>, read: bool) {
+        let tick = if read { Tick::Read } else { Tick::Arrived };
+        for id in ids {
+            let at = self.find_mut(&id).map(|m| {
+                if m.mine && !mine && m.tick < tick {
+                    m.tick = tick;
+                }
+                m.at
+            });
+            // Letto da un altro mio computer: non è più da leggere nemmeno qui.
+            if mine && read {
+                self.read = self.read.max(at.unwrap_or(0));
+            }
+        }
+    }
+}
+
+/// Qualcosa che riguarda un messaggio.
+fn touch(m: &mut Message, said: &Said, body: &Body) {
+    let who = &said.from.tag;
+    let his = *who == m.from.tag;
+    if m.content == Content::Gone {
+        return;
+    }
+    match body {
+        Body::React { emoji, .. } if m.newer(format!("r{who}"), said.at) => {
+            m.reactions.remove(who);
+            if !emoji.is_empty() {
+                m.reactions.insert(who.clone(), emoji.clone());
+            }
+        }
+        Body::Edit { text, .. } if his && matches!(m.content, Content::Text(_)) && m.newer("e".into(), said.at) => {
+            (m.content, m.edited) = (Content::Text(text.clone()), true);
+        }
+        Body::Delete { .. } if his => {
+            m.content = Content::Gone;
+            (m.reply, m.pinned, m.error) = (None, false, None);
+            m.reactions.clear();
+            m.votes.clear();
+            m.mentions.clear();
+        }
+        Body::Pin { on, .. } if m.newer("p".into(), said.at) => m.pinned = *on,
+        Body::Vote { picks, .. } if m.newer(format!("v{who}"), said.at) => {
+            if let Content::Poll { options, many, .. } = &m.content {
+                let mut p: Vec<u8> = picks.iter().copied().filter(|p| (*p as usize) < options.len()).collect();
+                p.sort_unstable();
+                p.dedup();
+                p.truncate(if *many { usize::MAX } else { 1 });
+                m.votes.insert(who.clone(), p);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Chi è nominato nel testo: `@Nome` di una persona del team, o `@tutti`.
+pub fn mentions(text: &str, contacts: &[Contact]) -> Vec<String> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
+    let low = text.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    if low.contains("@tutti") {
+        out.push(EVERYONE.into());
+    }
+    for c in contacts {
+        let full = format!("@{}", c.name.to_lowercase());
+        let first = full.split(' ').next().unwrap_or(&full).to_string();
+        let alone = |n: &str| {
+            low.match_indices(n).any(|(i, _)| !low[i + n.len()..].chars().next().is_some_and(char::is_alphanumeric))
+        };
+        // Il solo nome vale se è di una persona sola.
+        let same = |o: &&Contact| o.name.to_lowercase().split(' ').next() == first.strip_prefix('@');
+        let lone = contacts.iter().filter(same).count() == 1;
+        if full.len() > 1 && (alone(&full) || lone && alone(&first)) {
+            out.push(c.tag.clone());
+        }
+    }
+    out.truncate(50);
+    out
+}
+
+/// Nomi di chi ha reagito, raggruppati per emoji.
+pub fn reactions(m: &Message, names: &HashMap<String, String>) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (tag, e) in &m.reactions {
+        let name = names.get(tag).cloned().unwrap_or_else(|| "Qualcuno".into());
+        match out.iter_mut().find(|o| o.0 == *e) {
+            Some(o) => o.1.push(name),
+            None => out.push((e.clone(), vec![name])),
+        }
+    }
+    out
+}
+
+/// "120 byte", "3 KB", "1.2 MB".
+pub fn size(n: u64) -> String {
+    match n {
+        0..1_000 => format!("{n} byte"),
+        1_000..1_000_000 => format!("{} KB", n / 1000),
+        _ => format!("{:.1} MB", n as f64 / 1e6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn who(tag: &str) -> Contact {
+        Contact { tag: tag.into(), name: tag.to_uppercase() }
+    }
+
+    fn line(id: &str, from: &str, at: u64, body: Body) -> Line {
+        Line::Said { said: Said { id: id.into(), from: who(from), to: "io".into(), at, body } }
+    }
+
+    #[test]
+    fn in_qualsiasi_ordine() {
+        let poll = Body::Poll { question: "Q".into(), options: vec!["a".into(), "b".into()], many: false };
+        let to = |s: &str| s.to_string();
+        let all = [
+            line("1", "a", 1, Body::text("uno")),
+            line("2", "a", 2, poll),
+            line("3", "a", 3, Body::text("tre")),
+            line("4", "a", 4, Body::Edit { to: to("1"), text: "vecchio".into() }),
+            line("5", "a", 5, Body::Edit { to: to("1"), text: "nuovo".into() }),
+            line("6", "b", 6, Body::Edit { to: to("1"), text: "non mio".into() }),
+            line("7", "b", 7, Body::React { to: to("1"), emoji: "👍".into() }),
+            line("8", "b", 8, Body::Vote { to: to("2"), picks: vec![0] }),
+            line("9", "b", 9, Body::Vote { to: to("2"), picks: vec![1, 0, 9] }),
+            line("10", "b", 10, Body::Delete { to: to("1") }),
+            line("11", "a", 11, Body::Delete { to: to("3") }),
+            line("12", "b", 12, Body::Pin { to: to("1"), on: true }),
+        ];
+        let ring = Ring::new("io");
+        let run = |all: Vec<Line>| {
+            let mut t = Thread::default();
+            all.into_iter().for_each(|l| t.apply("io", &ring, l));
+            t
+        };
+        let mut back = all.to_vec();
+        back.reverse();
+        for t in [run(all.to_vec()), run(back)] {
+            let m = &t.messages;
+            assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+            assert_eq!((&m[0].content, m[0].edited, m[0].pinned), (&Content::Text("nuovo".into()), true, true));
+            assert_eq!(m[0].reactions["b"], "👍");
+            assert_eq!((m[1].count(0), m[1].count(1)), (1, 0), "una risposta sola: la prima delle due");
+            assert_eq!(m[2].content, Content::Gone);
+            assert_eq!(t.unread(), 2, "un messaggio eliminato non è da leggere");
+        }
+    }
+
+    #[test]
+    fn chi_e_nominato() {
+        let c = |tag: &str, name: &str| Contact { tag: tag.into(), name: name.into() };
+        let all = [c("1", "Anna Prova"), c("2", "Bruno Prova"), c("3", "Bruno Rossi")];
+        assert_eq!(mentions("ciao @anna, tutto bene?", &all), ["1"]);
+        assert_eq!(mentions("@Bruno Rossi guarda", &all), ["3"]);
+        assert!(mentions("@bruno quale?", &all).is_empty() && mentions("a@annabella.it", &all).is_empty());
+        assert_eq!(mentions("@Tutti!", &all), [EVERYONE]);
+    }
+
+    #[test]
+    fn cifrato_senza_chiave() {
+        let ring = Ring::new("io");
+        let s = video::chat::Sealed { letter: true, ..Default::default() };
+        let mut t = Thread::default();
+        t.apply("io", &ring, line("1", "a", 1, Body::Sealed(s.clone())));
+        t.apply("io", &ring, line("2", "a", 1, Body::Sealed(video::chat::Sealed { letter: false, ..s })));
+        assert!(matches!(&t.messages[..], [Message { content: Content::Locked(_), sealed: true, .. }]));
+        assert_eq!(t.unread(), 1);
+    }
+}

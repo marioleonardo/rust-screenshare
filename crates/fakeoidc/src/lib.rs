@@ -202,6 +202,8 @@ async fn userinfo(State(f): State<Arc<Fake>>, h: HeaderMap) -> Response {
     Json(json!({
         "sub": id,
         "name": name,
+        "email": format!("{id}@example.com"),
+        "email_verified": true,
         "groups": ["/tutti"],
         "tenant": org,
         "urn:zitadel:iam:user:resourceowner:id": org,

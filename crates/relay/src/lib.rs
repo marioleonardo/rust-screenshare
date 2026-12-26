@@ -103,6 +103,8 @@ pub struct Config {
     pub encryption: video::chat::Rule,
     /// Dal link di una riunione si entra senza account.
     pub guests: bool,
+    /// Quanto dura un minuto per gli avvisi: le prove lo accorciano.
+    pub minute: Duration,
     /// Senza, HTTP in chiaro.
     pub tls: Option<tls::Files>,
 }
@@ -130,6 +132,7 @@ impl Default for Config {
             s3: None,
             encryption: Default::default(),
             guests: false,
+            minute: Duration::from_secs(60),
             tls: None,
         }
     }

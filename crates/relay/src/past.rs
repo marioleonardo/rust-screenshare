@@ -128,20 +128,31 @@ impl Past {
         }
         let mut all = self.parts.lock().await;
         if let Body::Delete { to } = &said.body {
-            for d in self.list(conv, &all).await? {
-                let p = self.part(&mut all, &(conv.into(), d)).await?;
-                // Solo chi lo ha scritto può eliminarlo.
-                if p.said.iter().any(|s| s.id == *to && s.from.tag != said.from.tag) {
-                    return Ok(());
-                }
+            let days = self.list(conv, &all).await?;
+            let mine = |s: &Said| s.id == *to && s.from.tag == said.from.tag;
+            let mut found = false;
+            for d in &days {
+                let p = self.part(&mut all, &(conv.into(), *d)).await?;
                 let before = p.said.len();
-                p.said.retain(|s| s.id != *to && s.body.target() != Some(to));
+                p.said.retain(|s| !mine(s));
+                found |= p.said.len() != before;
+                p.dirty |= p.said.len() != before;
+            }
+            // Solo chi lo ha scritto può eliminarlo, con tutto quello che lo riguarda.
+            if !found {
+                return Ok(());
+            }
+            for d in days {
+                let p = self.part(&mut all, &(conv.into(), d)).await?;
+                let before = p.said.len();
+                p.said.retain(|s| s.body.target() != Some(to));
                 p.dirty |= p.said.len() != before;
             }
         }
         let p = self.part(&mut all, &(conv.into(), said.at / DAY)).await?;
-        if !p.said.iter().any(|s| s.id == said.id) {
+        if !p.said.iter().any(|s| s.id == said.id && s.from.tag == said.from.tag) {
             p.said.push(said.clone());
+            p.said.sort_by_key(|s| s.at);
             p.dirty = true;
         }
         Ok(())

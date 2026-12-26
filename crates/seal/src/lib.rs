@@ -1,12 +1,13 @@
-//! Cifratura completa delle conversazioni: il server passa e conserva i messaggi senza poterli leggere.
+//! Le conversazioni e la loro cifratura completa, uguali per app e browser: il server passa e conserva i messaggi senza poterli leggere.
 //!
 //! Ogni persona ha una chiave sola, ricavata dal suo codice di recupero: chi lo scrive su un
 //! computer nuovo rilegge tutto. Ogni messaggio ha una chiave propria, chiusa per ogni persona con
 //! X25519 e firmata con Ed25519. Se qualcuno ruba il codice legge anche il passato.
 
 mod ring;
+pub mod talk;
 
-pub use ring::{Mystery, Ring};
+pub use ring::{Mystery, Ring, Standing};
 
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD as B64, Engine};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};

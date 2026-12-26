@@ -200,9 +200,11 @@ pub enum Ask {
     Prefer {
         wishes: Wishes,
     },
-    /// La mia chiave pubblica.
+    /// La mia chiave pubblica. Senza `replace` quella che c'è già resta: è di un altro mio computer.
     Key {
         key: String,
+        #[serde(default)]
+        replace: bool,
     },
     Status {
         status: Status,
