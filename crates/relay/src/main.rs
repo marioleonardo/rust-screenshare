@@ -54,14 +54,23 @@ async fn main() -> std::io::Result<()> {
             relay::Smtp { url: relay::Secret(url), from, server }
         }),
         trust_proxy: var("TRUST_PROXY").unwrap_or(false),
+        tls_cert: var("TLS_CERT"),
+        tls_key: var("TLS_KEY"),
         ..base
     };
     if cfg.publish_key.is_none() && cfg.oidc.is_none() && cfg.upstream.is_none() {
         eprintln!("Attenzione: senza PUBLISH_KEY chiunque può trasmettere.");
     }
     let addr: String = var("LISTEN").unwrap_or("0.0.0.0:7878".into());
+    let tls = cfg.tls_cert.is_some() && cfg.tls_key.is_some();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("Relay in ascolto su http://{}", listener.local_addr()?);
+    println!(
+        "Relay in ascolto su {}{} ({} dati: {})",
+        if tls { "https" } else { "http" },
+        listener.local_addr()?,
+        if tls { "TLS, stanza+PIN+chiave" } else { "HTTP, stanza+PIN+chiave" },
+        cfg.data.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "in memoria".into())
+    );
     relay::serve(listener, cfg, stop()).await
 }
 

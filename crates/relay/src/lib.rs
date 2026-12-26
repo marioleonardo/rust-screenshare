@@ -26,7 +26,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 /// Contiene una password: non si stampa.
 #[derive(Clone)]
@@ -77,6 +77,10 @@ pub struct Config {
     pub smtp: Option<Smtp>,
     /// Peso massimo di un file nella chat.
     pub max_file: u64,
+    /// Certificato e chiave PEM per rispondere anche in HTTPS sulla stessa porta
+    /// (es. certificato Tailscale). Nessuno dei due: solo HTTP in chiaro.
+    pub tls_cert: Option<std::path::PathBuf>,
+    pub tls_key: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -97,6 +101,8 @@ impl Default for Config {
             amqp: None,
             smtp: None,
             max_file: 100 << 20,
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }
@@ -190,14 +196,18 @@ async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Pat
     (head, Body::from_stream(tokio_util::io::ReaderStream::new(f))).into_response()
 }
 
+/// Indirizzo del peer da una richiesta qualsiasi: in TLS arriva dal nostro
+/// `PeerAddr`, in HTTP da `SocketAddr` (fornito da axum per il listener TCP).
+/// Due estrattori: le due versioni di `serve` collegano l'uno o l'altro
+/// percorso, mai entrambi insieme sulla stessa richiesta.
 async fn join_team(
     ws: WebSocketUpgrade,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    addr: PeerOrSocket,
     headers: HeaderMap,
     State(app): State<Arc<App>>,
 ) -> Response {
     let Some(verifier) = app.team.verifier.clone() else { return StatusCode::NOT_FOUND.into_response() };
-    let Some(pass) = app.gate.enter(caller(&app, addr, &headers), false) else {
+    let Some(pass) = app.gate.enter(caller(&app, addr.get(), &headers), false) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     ws.max_message_size(video::team::MAX_TEXT)
@@ -214,11 +224,11 @@ struct As {
 async fn upgrade(
     ws: WebSocketUpgrade,
     Query(q): Query<As>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    addr: PeerOrSocket,
     headers: HeaderMap,
     State(app): State<Arc<App>>,
 ) -> Response {
-    let ip = caller(&app, addr, &headers);
+    let ip = caller(&app, addr.get(), &headers);
     // Solo chi trasmette manda messaggi grandi.
     let publisher = q.role == "publisher";
     let Some(pass) = app.gate.enter(ip, publisher) else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
@@ -244,17 +254,19 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
 }
 
 /// Serve finché `stop` non termina; al ritorno la porta è di nuovo libera.
+///
+/// Con `tls_cert`+`tls_key` in `cfg`, la stessa porta risponde in HTTPS
+/// (e il WebSocket diventa `wss://`); senza, resta HTTP in chiaro.
 pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output = ()>) -> std::io::Result<()> {
     let at = listener.local_addr()?;
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-        // Un buffer enorme nasconderebbe il ritardo degli spettatori lenti.
-        let s = socket2::SockRef::from(&*tcp);
-        let _ = s.set_send_buffer_size(512 * 1024);
-        // Nel kernel resta poco da spedire: chi è lento salta fotogrammi invece di vederli tardi.
-        #[cfg(target_os = "linux")]
-        let _ = s.set_tcp_notsent_lowat(32 * 1024);
-    });
+    let acceptor = match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
+        (Some(_), None) | (None, Some(_)) => {
+            eprintln!("TLS_CERT e TLS_KEY vanno insieme: relay in HTTP.");
+            None
+        }
+        _ => None,
+    };
     let mut cfg = cfg;
     let mut udp = Vec::new();
     if cfg.direct && cfg.stun.is_empty() {
@@ -266,12 +278,157 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
             }
         }
     }
-    let service = router(cfg).into_make_service_with_connect_info::<SocketAddr>();
+    let cfg2 = cfg.clone();
+    let service_http = router(cfg).into_make_service_with_connect_info::<SocketAddr>();
+    let service_tls = router(cfg2).into_make_service_with_connect_info::<PeerAddr>();
     tokio::select! {
-        r = async { axum::serve(listener, service).await } => r,
+        r = async {
+            match acceptor {
+                Some(a) => axum::serve(TlsListener::new(listener, a), service_tls).await,
+                None => {
+                    let tapped = listener.tap_io(|tcp| tap_tcp(tcp));
+                    axum::serve(tapped, service_http).await
+                }
+            }
+        } => r,
         _ = where_am_i(udp) => Ok(()),
         _ = stop => Ok(()),
     }
+}
+
+/// Impostazioni TCP per ogni connessione: niente ritardo di Nagle e buffer
+/// contenuto, così chi è lento salta fotogrammi invece di vederli tardi.
+fn tap_tcp(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let s = socket2::SockRef::from(&*tcp);
+    let _ = s.set_send_buffer_size(512 * 1024);
+    #[cfg(target_os = "linux")]
+    let _ = s.set_tcp_notsent_lowat(32 * 1024);
+}
+
+/// Accetta connessioni TLS su una `TcpListener`, applicando le stesse
+/// impostazioni TCP del percorso HTTP e terminando l'handshake prima di
+/// consegnare lo stream ad `axum::serve`.
+struct TlsListener {
+    inner: TcpListener,
+    acceptor: Arc<tokio_rustls::TlsAcceptor>,
+}
+
+impl TlsListener {
+    fn new(inner: TcpListener, acceptor: Arc<tokio_rustls::TlsAcceptor>) -> Self {
+        Self { inner, acceptor }
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (tcp, addr) = match self.inner.accept().await {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            tap_tcp(&tcp);
+            match self.acceptor.accept(tcp).await {
+                Ok(tls) => return (tls, addr),
+                // Handshake fallito (prova HTTP, scansione, client impaziente):
+                // si scarta la connessione e si resta in ascolto, come TcpListener.
+                Err(e) => {
+                    eprintln!("TLS: handshake scartato da {addr}: {e}");
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Porta l'indirizzo del peer da `axum::serve` agli handler.
+/// Necessario per il listener TLS (axum non lo fornisce per il nostro
+/// `TlsListener`); per quello TCP nudo lo fornisce già axum per `SocketAddr`.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for PeerAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
+/// Estrattore unico per gli handler WebSocket: accetta l'indirizzo peer
+/// sia dal percorso TLS (`PeerAddr`) sia da quello HTTP (`SocketAddr`).
+/// In pratica una richiesta usa un solo percorso, quindi un solo valore c'è.
+pub struct PeerOrSocket(Option<SocketAddr>);
+
+impl PeerOrSocket {
+    fn get(self) -> SocketAddr {
+        self.0.expect("manca ConnectInfo: serve() non collegato o percorso sbagliato")
+    }
+}
+
+impl<S> axum::extract::FromRequestParts<S> for PeerOrSocket
+where
+    S: Send + Sync,
+{
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        if let Ok(ConnectInfo::<PeerAddr>(a)) = ConnectInfo::<PeerAddr>::from_request_parts(parts, state).await {
+            return Ok(Self(Some(a.0)));
+        }
+        if let Ok(ConnectInfo::<SocketAddr>(a)) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state).await {
+            return Ok(Self(Some(a)));
+        }
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+/// Costruisce l'`TlsAcceptor` da certificato e chiave PEM (es. Tailscale:
+/// `tailscale cert --cert-file x.crt --key-file x.key nome.ts.net`).
+fn tls_acceptor(cert: &std::path::Path, key: &std::path::Path) -> std::io::Result<Arc<tokio_rustls::TlsAcceptor>> {
+    use rustls::pki_types::CertificateDer;
+    let cert_pem = std::fs::read(cert)?;
+    let mut reader = std::io::BufReader::new(cert_pem.as_slice());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| std::io::Error::new(e.kind(), e))?
+        .into_iter()
+        .map(|c| c.into_owned())
+        .collect();
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("nessun certificato PEM in {}", cert.display()),
+        ));
+    }
+    let key_pem = std::fs::read(key)?;
+    let mut reader = std::io::BufReader::new(key_pem.as_slice());
+    // `private_key` restituisce già `PrivateKeyDer<'static>`.
+    let key = match rustls_pemfile::private_key(&mut reader) {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("nessuna chiave privata PEM in {}", key.display()),
+            ))
+        }
+        Err(e) => return Err(std::io::Error::new(e.kind(), e)),
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cfg = rustls::ServerConfig::builder_with_provider(rustls::crypto::CryptoProvider::get_default().unwrap().clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(cfg))))
 }
 
 /// Dice a chi chiede da quale indirizzo si vede arrivare.

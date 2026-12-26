@@ -9,6 +9,146 @@ cargo run --release    # l'app
 
 Scegli cosa mostrare e come comprimerlo, premi **Inizia a trasmettere** e manda il link: chi guarda lo apre nel browser o nell'app. Per guardare fuori dalla rete locale serve un [server](docs/server.md).
 
+## Server in locale (relay senza OIDC)
+
+Il modo più semplice per provarlo in casa o in Tailscale: relay nativo sulla 7878, pagina web inclusa, chiave per trasmettere. Niente Docker, niente dominio, niente Zitadel.
+
+### 1. Compila (una volta)
+
+Serve Rust, il target WASM e `wasm-bindgen-cli` 0.2.130:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+sh scripts/web.sh                                    # pagina web in crates/web/dist
+cargo build --release --locked -p relay --bin relay  # target/release/relay[.exe]
+```
+
+Su Windows PowerShell, al posto di `sh scripts/web.sh`:
+
+```powershell
+cargo build -p web --profile web --target wasm32-unknown-unknown
+New-Item -ItemType Directory -Force crates\web\dist | Out-Null
+wasm-bindgen --target web --no-typescript --out-dir crates\web\dist "target\wasm32-unknown-unknown\web\web.wasm"
+Copy-Item crates\web\static\* crates\web\dist\ -Force
+cargo build --release --locked -p relay --bin relay
+```
+
+Senza la pagina web il relay parte comunque, ma `/` risponde che va eseguito `scripts/web.sh` e ricompilato.
+
+### 2. Configura e avvia
+
+Con variabili d'ambiente (Linux/macOS):
+
+```sh
+mkdir -p data
+PUBLISH_KEY=una-chiave-lunga-e-casuale \
+LISTEN=0.0.0.0:7878 \
+DATA=$PWD/data \
+MAX_VIEWERS=5000 MAX_ROOMS=1000 DIRECT=true \
+./target/release/relay
+```
+
+Su Windows, crea `relay.env` accanto a `relay.exe` e avvialo con `start-relay.ps1` (legge il file, controlla che la 7878 sia libera, scrive log in `logs\`):
+
+```ini
+PUBLISH_KEY=una-chiave-lunga-e-casuale
+LISTEN=0.0.0.0:7878
+DATA=C:\Percorso\relay\data
+MAX_VIEWERS=5000
+MAX_ROOMS=1000
+DIRECT=true
+# HTTPS con certificato Tailscale (vedi paragrafo 3): con entrambi la 7878
+# risponde in HTTPS/WSS invece che in HTTP.
+#TLS_CERT=C:\Percorso\relay\<nome>.ts.net.crt
+#TLS_KEY=C:\Percorso\relay\<nome>.ts.net.key
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-relay.ps1   # avvia in background
+powershell -ExecutionPolicy Bypass -File .\stop-relay.ps1    # ferma solo quel relay.exe
+```
+
+Per avviarlo da solo a ogni login su Windows: crea un collegamento in Avvio (`Win+R`, `shell:startup`) a PowerShell con `-WindowStyle Hidden -File start-relay.ps1`. Chiave casuale da 32 byte in PowerShell:
+
+```powershell
+$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+[Convert]::ToBase64String($b).TrimEnd('=').Replace('+','-').Replace('/','_')
+```
+
+Variabili utili: `PUBLISH_KEY` (chi può trasmettere; senza, chiunque), `LISTEN` (di base `0.0.0.0:7878`), `DATA` (cartella riunioni/file, altrimenti in memoria), `MAX_VIEWERS`, `MAX_ROOMS`, `DIRECT`/`STUN` (collegamento diretto in due, UDP 7878+7879), `TLS_CERT`/`TLS_KEY` (certificato PEM per HTTPS/WSS sulla stessa porta, paragrafo 3), `TRUST_PROXY` (solo dietro proxy fidato). La tabella completa è in [docs/server.md](docs/server.md#avvio).
+
+### 3. HTTPS con certificato Tailscale (sulla 7878)
+
+Senza dominio pubblico la pagina in HTTP non decodifica H.264 nel browser (Riquadri funziona comunque). Con Tailscale collegato sullo stesso PC il relay può rispondere **direttamente in HTTPS/WSS sulla 7878** con il certificato Tailscale del suo nome `.ts.net`: niente proxy, niente porta 443 occupata.
+
+```powershell
+# 1) Ottieni certificato e chiave (validità ~90 giorni, SAN = nome .ts.net)
+$relay = "$env:LOCALAPPDATA\Programs\CondivisioneSchermo\relay"
+tailscale cert --cert-file "$relay\mario.pleco-agama.ts.net.crt" `
+               --key-file  "$relay\mario.pleco-agama.ts.net.key" `
+               mario.pleco-agama.ts.net
+# Linux/macOS: tailscale cert --cert-file ./nome.ts.net.crt --key-file ./nome.ts.net.key nome.ts.net
+```
+
+```ini
+# 2) In relay.env (accanto a relay.exe), poi riavvia il relay
+TLS_CERT=C:\Users\Mario\AppData\Local\Programs\CondivisioneSchermo\relay\mario.pleco-agama.ts.net.crt
+TLS_KEY=C:\Users\Mario\AppData\Local\Programs\CondivisioneSchermo\relay\mario.pleco-agama.ts.net.key
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\stop-relay.ps1
+powershell -ExecutionPolicy Bypass -File .\start-relay.ps1   # log in logs\relay-*.out.log: "Relay in ascolto su https://..."
+```
+
+Il telefono deve avere Tailscale connesso. Link da aprire:
+
+```
+https://<nome>.ts.net:7878/#stanza=<stanza>&pin=<pin>
+```
+
+Con `TLS_CERT`/`TLS_KEY` la 7878 è **solo HTTPS**: `http://…:7878/` viene rifiutato (niente fallback in chiaro sulla stessa porta). Senza certificato resta HTTP in chiaro (`http://…:7878/`), e parlare HTTPS con quella porta dà `ERR_SSL_PROTOCOL_ERROR`.
+
+Alternativa se non vuoi toccare il relay: `tailscale serve --bg http://127.0.0.1:7878` pubblica `https://<nome>.ts.net/` (443) in proxy verso la 7878 in HTTP; si spegne con `tailscale serve --https=443 off`. A noi serve solo se il relay gira senza certificato.
+
+### 4. Firewall Windows (serve amministratore)
+
+Se gli altri dispositivi non entrano, apri PowerShell **come amministratore** e lancia `firewall-admin.ps1` (nella stessa cartella del relay). Imposta la Wi-Fi di casa da Pubblica a Privata, rimuove eventuali regole Block su `relay.exe`/`proj.exe` e crea:
+
+- `Schermo Relay TCP 7878` — `relay.exe`, TCP 7878, solo Private/Domain
+- `Schermo Relay UDP 7878-79` — `relay.exe`, UDP 7878-7879
+- `Schermo App TCP/UDP` — `proj.exe` (rete locale / collegamento diretto)
+
+### 5. Client Windows (release v0.2.0)
+
+```powershell
+# 1) verifica SHA256 contro https://github.com/marioleonardo/rust-screenshare/releases/tag/v0.2.0
+Get-FileHash .\proj-win-amd64.zip -Algorithm SHA256
+# 2) estrai in %LOCALAPPDATA%\Programs\CondivisioneSchermo\  (proj.exe)
+# 3) SmartScreen (file non firmato): Ulteriori informazioni -> Esegui comunque
+```
+
+Impostazioni (l'app salva indirizzo e stanza, **non** PIN e chiave):
+
+- **Trasmetti**: Dove = Server · Indirizzo = `<nome>.ts.net:7878` (LAN: IP del PC) · Stanza libera · Chiave del server = `PUBLISH_KEY` · PIN a scelta
+- **Guarda**: incolla il link ricevuto (stanza e PIN sono nel link) oppure indirizzo + stanza + PIN a mano
+
+Verifiche rapide dal PC server:
+
+```powershell
+curl.exe http://127.0.0.1:7878/health          # -> ok (HTTP, relay senza certificato)
+curl.exe -k https://127.0.0.1:7878/health      # -> ok (HTTPS con TLS_CERT/TLS_KEY)
+curl.exe https://mario.pleco-agama.ts.net:7878/health
+curl.exe http://127.0.0.1:7878/metrics
+Get-NetTCPConnection -LocalPort 7878
+Get-Process relay
+```
+
+Rinnovo del certificato (scade dopo ~90 giorni): riesegui il passo 1 del paragrafo 3 e riavvia il relay con `stop-relay.ps1` + `start-relay.ps1`; il certificato è anche in `C:\Users\Mario\CondivisioneSchermo-config\` (cartella di passaggio) se devi ricreare la configurazione da zero.
+
+Con Docker e dominio pubblico usa invece `deploy/compose.yml` (Caddy + HTTPS): `DOMAIN=… PUBLISH_KEY=… docker compose -f deploy/compose.yml up -d`. Vedi [docs/server.md](docs/server.md).
+
 ## In team
 
 Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zitadel o qualsiasi altro OIDC. Si accede una volta. Da lì, quando un collega trasmette, il suo schermo si apre da solo sul tuo e senti la sua voce, senza link né PIN. Decidi tu se per tutti, solo per i preferiti o per nessuno.
