@@ -102,6 +102,20 @@ await test("PIN errato spiegato", async () => {
   demo.kill();
 });
 
+await test("sul telefono si guarda soltanto, e lo dice", async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  await ctx.addInitScript(() => delete MediaDevices.prototype.getDisplayMedia);
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto(base);
+  await page.waitForSelector("#noshare:not([hidden])");
+  assert.match(await page.textContent("#noshare"), /telefoni/);
+  assert.ok(await page.isDisabled("#start"));
+  assert.ok(await page.isEnabled("#join button"));
+  if (shots) await page.screenshot({ path: `${shots}/solo-guardare.png`, fullPage: true });
+  await ctx.close();
+});
+
 // Senza schermo la cattura vera non parte: la sostituisce un canvas animato, il resto è reale.
 const fakeScreen = () => {
   navigator.mediaDevices.getDisplayMedia = async () => {

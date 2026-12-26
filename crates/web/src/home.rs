@@ -18,6 +18,14 @@ pub fn setup() {
     set_value("croom", &format!("stanza-{}", random(9000) + 1000));
     set_value("cpin", &format!("{:06}", random(1_000_000)));
 
+    if let Some(why) = caster::blocked() {
+        text("noshare", why);
+        show("noshare", true);
+        for id in ["start", "tshare"] {
+            get::<HtmlElement>(id).set_attribute("disabled", "").ok();
+        }
+    }
+
     on("preset", "change", || fill(&Preset::ALL[selected("preset")].params()));
     on("codec", "change", fields);
     on("join", "submit", || viewer::start(&value("room"), &value("pin"), true));
