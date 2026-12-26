@@ -257,36 +257,21 @@ fn indirizzi_scritti_in_modi_diversi() {
     assert_eq!(ws_url("[::1]"), "ws://[::1]:7878/ws");
 }
 
-/// Lo stesso percorso di un server vero: HTTPS davanti, relay dietro.
+/// Il relay in HTTPS da solo, anche con qualcuno che si collega e tace.
 #[tokio::test]
 async fn attraverso_tls() {
     use relay::tokio_tungstenite::Connector;
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    let (addr, _stop) = start(quick()).await;
     let cert = rcgen::generate_simple_self_signed(["localhost".into()]).unwrap();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let dir = std::env::temp_dir().join(format!("relay-https-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = relay::tls::Files { cert: dir.join("c.pem"), key: dir.join("k.pem") };
+    std::fs::write(&files.cert, cert.cert.pem()).unwrap();
+    std::fs::write(&files.key, cert.signing_key.serialize_pem()).unwrap();
+    let (addr, _stop) = start(Config { tls: Some(files), ..quick() }).await;
+    let port = addr.rsplit(':').next().unwrap();
+    let _mute = tokio::net::TcpStream::connect(&addr).await.unwrap();
     // Il certificato di prova non è nell'archivio di sistema: il client vero deve rifiutarlo…
     relay::client::tls();
-    let cfg =
-        rustls::ServerConfig::builder_with_provider(rustls::crypto::CryptoProvider::get_default().unwrap().clone())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key)
-            .unwrap();
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg));
-    tokio::spawn(async move {
-        while let Ok((tcp, _)) = l.accept().await {
-            let (acceptor, addr) = (acceptor.clone(), addr.clone());
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
-                let mut inner = tokio::net::TcpStream::connect(addr).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut tls, &mut inner).await;
-            });
-        }
-    });
     let e = connect(&format!("https://localhost:{port}"), Role::Viewer, "a", "1", "").await.unwrap_err();
     assert!(e.contains("certificate") || e.contains("Certificate"), "{e}");
     // …e accettarlo quando invece è fidato.
@@ -311,6 +296,9 @@ async fn attraverso_tls() {
     };
     ws.send(Message::text(hello.json())).await.unwrap();
     wait_msg(&mut ws, |m| *m == Msg::Welcome).await;
+    // In chiaro non risponde.
+    assert!(connect(&format!("http://localhost:{port}"), Role::Viewer, "a", "1", "").await.is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]

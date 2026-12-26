@@ -54,6 +54,14 @@ async fn main() -> std::io::Result<()> {
             relay::Smtp { url: relay::Secret(url), from, server }
         }),
         trust_proxy: var("TRUST_PROXY").unwrap_or(false),
+        tls: match (var("TLS_CERT"), var("TLS_KEY")) {
+            (Some(cert), Some(key)) => Some(relay::tls::Files { cert, key }),
+            (None, None) => None,
+            _ => {
+                eprintln!("TLS_CERT e TLS_KEY vanno insieme");
+                std::process::exit(2);
+            }
+        },
         ..base
     };
     if cfg.publish_key.is_none() && cfg.oidc.is_none() && cfg.upstream.is_none() {
@@ -61,7 +69,8 @@ async fn main() -> std::io::Result<()> {
     }
     let addr: String = var("LISTEN").unwrap_or("0.0.0.0:7878".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("Relay in ascolto su http://{}", listener.local_addr()?);
+    let scheme = if cfg.tls.is_some() { "https" } else { "http" };
+    println!("Relay in ascolto su {scheme}://{}", listener.local_addr()?);
     relay::serve(listener, cfg, stop()).await
 }
 

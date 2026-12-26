@@ -63,7 +63,17 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `SMTP_URL`, `SMTP_FROM`, `PUBLIC_URL` | Inviti per posta, vedi sotto. |
 | `MAX_FILE_MB` | Peso massimo di un file nella chat, di base 100. |
 | `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
+| `TLS_CERT`, `TLS_KEY` | HTTPS senza proxy davanti, vedi sotto. |
 | `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
+
+**Solo per la propria tailnet**, senza dominio né Docker, basta il [certificato di Tailscale](https://tailscale.com/kb/1153/enabling-https):
+
+```sh
+tailscale cert --cert-file relay.crt --key-file relay.key nome.tailnet.ts.net
+TLS_CERT=relay.crt TLS_KEY=relay.key PUBLISH_KEY=una-chiave-lunga relay
+```
+
+Si apre `https://nome.tailnet.ts.net:7878`; in `http://` non risponde più. Il certificato dura 90 giorni: rilancia il primo comando ogni tanto, il relay lo rilegge da solo.
 
 Sul sistema, per molte connessioni:
 
