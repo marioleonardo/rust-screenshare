@@ -145,7 +145,7 @@ jobs:
 
   # Con un'etichetta "v…": pubblica solo se tutto il resto è passato.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref_type == 'tag'
     needs: [web, rete, docker, zitadel, app]
     runs-on: ubuntu-24.04
     permissions:

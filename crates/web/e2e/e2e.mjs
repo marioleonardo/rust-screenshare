@@ -112,7 +112,7 @@ await test("sul telefono si guarda soltanto, e lo dice", async () => {
   assert.match(await page.textContent("#noshare"), /telefoni/);
   assert.ok(await page.isDisabled("#start"));
   assert.ok(await page.isEnabled("#join button"));
-  if (shots) await page.screenshot({ path: `${shots}/telefono.png`, fullPage: true });
+  if (shots) await page.screenshot({ path: `${shots}/solo-guardare.png`, fullPage: true });
   await ctx.close();
 });
 
