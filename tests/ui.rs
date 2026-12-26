@@ -208,6 +208,7 @@ fn guarda_con_link_e_scorciatoie() {
 fn cambia_una_scorciatoia() {
     let _one = alone();
     let mut h = app([900.0, 640.0], egui::Theme::Dark);
+    click(&mut h, "Impostazioni");
     click(&mut h, "Scorciatoie");
     shot(&mut h, "scorciatoie");
     click(&mut h, "Cambia");

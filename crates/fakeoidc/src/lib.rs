@@ -1,10 +1,12 @@
 //! Zitadel finto, solo per le prove: stessi indirizzi e stessi dati, nessuna password.
 //! Le persone si scelgono con `login_hint` (vedi `PEOPLE`) o dalla pagina di accesso.
 
+pub mod zitadel;
+
 use axum::extract::{Form, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::{routing::get, routing::post, Json, Router};
+use axum::{routing::any, routing::get, routing::post, Json, Router};
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use rsa::pkcs1v15::SigningKey;
 use rsa::sha2::{Digest, Sha256};
@@ -35,6 +37,7 @@ pub struct Fake {
     codes: Mutex<HashMap<String, (String, Map)>>,
     refresh: Mutex<HashMap<String, (String, String)>>,
     access: Mutex<HashMap<String, String>>,
+    pub store: Mutex<zitadel::Store>,
     /// Durata degli accessi, in secondi.
     pub ttl: Mutex<u64>,
 }
@@ -64,6 +67,7 @@ impl Fake {
             codes: Mutex::default(),
             refresh: Mutex::default(),
             access: Mutex::default(),
+            store: Mutex::default(),
             ttl: Mutex::new(3600),
         });
         let app = Router::new()
@@ -73,6 +77,7 @@ impl Fake {
             .route("/token", post(token).options(preflight))
             .route("/revoke", post(forget))
             .route("/userinfo", get(userinfo))
+            .fallback_service(Router::new().route("/{*path}", any(zitadel::api)).with_state(fake.clone()))
             .with_state(fake.clone());
         tokio::spawn(async move { axum::serve(l, app).await });
         fake
@@ -196,17 +201,21 @@ async fn forget(State(f): State<Arc<Fake>>, Form(q): Form<Map>) {
 async fn userinfo(State(f): State<Arc<Fake>>, h: HeaderMap) -> Response {
     let token = h.get("authorization").and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or("");
     let who = f.access.lock().unwrap().get(token).cloned();
-    let Some((id, name, org, role)) = who.and_then(|w| PEOPLE.into_iter().find(|p| p.0 == w)) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
+    let found = who.and_then(|w| f.store.lock().unwrap().person(&w).filter(|p| p.active).cloned());
+    let Some(p) = found else { return StatusCode::UNAUTHORIZED.into_response() };
+    let (id, name, org) = (p.id, p.name, p.org);
+    let roles: serde_json::Map<String, Value> =
+        p.roles.into_iter().map(|r| (r, json!({ &org: "esempio.it" }))).collect();
     Json(json!({
         "sub": id,
         "name": name,
+        "email": format!("{id}@example.com"),
+        "email_verified": true,
         "groups": ["/tutti"],
         "tenant": org,
         "urn:zitadel:iam:user:resourceowner:id": org,
         "urn:zitadel:iam:user:resourceowner:name": format!("Squadra {org}"),
-        "urn:zitadel:iam:org:project:roles": { role: { org: "esempio.it" } },
+        "urn:zitadel:iam:org:project:roles": roles,
     }))
     .into_response()
 }

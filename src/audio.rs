@@ -95,13 +95,36 @@ fn pick(all: impl Iterator<Item = cpal::SupportedStreamConfigRange>) -> Option<c
     Some(c.with_sample_rate(rate))
 }
 
-/// Suona quello che trova in `ring`, a `channels` canali alternati.
-pub fn speakers(channels: usize) -> Result<Device, Error> {
+/// Un dispositivo: come ritrovarlo e come si chiama.
+pub type Named = (String, String);
+
+/// Microfoni e altoparlanti.
+pub fn devices() -> (Vec<Named>, Vec<Named>) {
     #[cfg(target_os = "linux")]
-    if let Ok(d) = pulse::Server::find().and_then(|s| s.speak(channels)) {
+    if let Ok(d) = pulse::Server::find().and_then(|s| s.devices()) {
+        return d;
+    }
+    let h = cpal::default_host();
+    let name = |d: cpal::Device| Some((d.id().ok()?.to_string(), d.description().ok()?.name().to_string()));
+    let mics = h.input_devices().map(|d| d.filter_map(name).collect()).unwrap_or_default();
+    let out = h.output_devices().map(|d| d.filter_map(name).collect()).unwrap_or_default();
+    (mics, out)
+}
+
+/// Quello scelto; se non c'è più, quello del sistema.
+fn chosen(id: Option<&str>, input: bool) -> Option<cpal::Device> {
+    let h = cpal::default_host();
+    let found = id.and_then(|i| h.device_by_id(&i.parse().ok()?));
+    found.or_else(|| if input { h.default_input_device() } else { h.default_output_device() })
+}
+
+/// Suona quello che trova in `ring`, a `channels` canali alternati.
+pub fn speakers(channels: usize, id: Option<&str>) -> Result<Device, Error> {
+    #[cfg(target_os = "linux")]
+    if let Ok(d) = pulse::Server::find().and_then(|s| s.speak(channels, id)) {
         return Ok(d);
     }
-    let d = cpal::default_host().default_output_device().ok_or("nessun altoparlante")?;
+    let d = chosen(id, false).ok_or("nessun altoparlante")?;
     let c = pick(d.supported_output_configs()?).ok_or("altoparlante non utilizzabile")?;
     fn build<T: SizedSample + FromSample<f32>>(
         d: &cpal::Device,
@@ -139,12 +162,12 @@ pub fn speakers(channels: usize) -> Result<Device, Error> {
     Ok(Device { _stream: Box::new(stream), ring, rate, resampler, broken, moved: Box::new(|| false) })
 }
 
-pub fn microphone() -> Result<Device, Error> {
+pub fn microphone(id: Option<&str>) -> Result<Device, Error> {
     #[cfg(target_os = "linux")]
-    if let Ok(d) = pulse::Server::find().and_then(|s| s.listen(false, 1)) {
+    if let Ok(d) = pulse::Server::find().and_then(|s| s.listen(false, 1, id)) {
         return Ok(d);
     }
-    let d = cpal::default_host().default_input_device().ok_or("nessun microfono")?;
+    let d = chosen(id, true).ok_or("nessun microfono")?;
     let c = pick(d.supported_input_configs()?).ok_or("microfono non utilizzabile")?;
     listen(&d, c, 1)
 }
@@ -163,7 +186,7 @@ pub fn computer() -> Result<Device, Error> {
 
 #[cfg(target_os = "linux")]
 pub fn computer() -> Result<Device, Error> {
-    pulse::Server::find()?.listen(true, 2)
+    pulse::Server::find()?.listen(true, 2, None)
 }
 
 /// Su Linux si parla direttamente con PipeWire o PulseAudio: cpal ci arriva con blocchi di due
@@ -212,8 +235,38 @@ mod pulse {
             Ok(self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), ask).await })??)
         }
 
+        pub fn devices(&self) -> Result<(Vec<Named>, Vec<Named>), Error> {
+            let all = async {
+                let get = async {
+                    Ok::<_, pulseaudio::ClientError>((
+                        self.client.list_sources().await?,
+                        self.client.list_sinks().await?,
+                    ))
+                };
+                tokio::time::timeout(Duration::from_secs(3), get).await
+            };
+            let (sources, sinks) = self.rt.block_on(all)??;
+            let name = |n: &std::ffi::CString, d: &Option<std::ffi::CString>| {
+                let n = n.to_string_lossy().into_owned();
+                (n.clone(), d.as_ref().map_or(n, |d| d.to_string_lossy().into_owned()))
+            };
+            // I "monitor" riprendono gli altoparlanti: non sono microfoni.
+            let mics = sources.iter().filter(|s| s.monitor_of_sink_index.is_none());
+            Ok((
+                mics.map(|s| name(&s.name, &s.description)).collect(),
+                sinks.iter().map(|s| name(&s.name, &s.description)).collect(),
+            ))
+        }
+
+        /// Il nome scelto, se il dispositivo c'è ancora.
+        fn named(&self, id: Option<&str>, input: bool) -> Option<std::ffi::CString> {
+            let (mics, out) = self.devices().ok()?;
+            let all = if input { mics } else { out };
+            all.iter().find(|d| Some(d.0.as_str()) == id).and_then(|d| std::ffi::CString::new(d.0.as_str()).ok())
+        }
+
         /// Il microfono, o con `computer` quello che esce dagli altoparlanti.
-        pub fn listen(self, computer: bool, channels: usize) -> Result<Device, Error> {
+        pub fn listen(self, computer: bool, channels: usize, id: Option<&str>) -> Result<Device, Error> {
             let sink = if computer { Some(self.sink()?) } else { None };
             let (sample_spec, channel_map, second) = spec(channels);
             let mut params = protocol::RecordStreamParams {
@@ -228,7 +281,10 @@ mod pulse {
                     let monitor = s.monitor_source_index.ok_or("questa uscita non si può ascoltare")?;
                     params.source_index = Some(monitor);
                 }
-                None => params.source_name = Some(protocol::DEFAULT_SOURCE.to_owned()),
+                None => {
+                    let own = id.and_then(|_| self.named(id, true));
+                    params.source_name = Some(own.unwrap_or_else(|| protocol::DEFAULT_SOURCE.to_owned()));
+                }
             }
             let ring = Ring::default();
             let r = ring.clone();
@@ -244,12 +300,13 @@ mod pulse {
             Ok(device(stream, ring, channels, moved))
         }
 
-        pub fn speak(self, channels: usize) -> Result<Device, Error> {
+        pub fn speak(self, channels: usize, id: Option<&str>) -> Result<Device, Error> {
+            let own = id.and_then(|_| self.named(id, false));
             let (sample_spec, channel_map, second) = spec(channels);
             let params = protocol::PlaybackStreamParams {
                 sample_spec,
                 channel_map,
-                sink_name: Some(protocol::DEFAULT_SINK.to_owned()),
+                sink_name: Some(own.unwrap_or_else(|| protocol::DEFAULT_SINK.to_owned())),
                 buffer_attr: BufferAttr {
                     max_length: second,
                     target_length: second / 25,

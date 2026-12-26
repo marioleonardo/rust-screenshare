@@ -56,12 +56,18 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `UPSTREAM` | Relay da cui prendere le stanze (`wss://…`). |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_WEB_CLIENT_ID` | Attivano il team, vedi sotto. |
 | `OIDC_ROLE` | Facoltativo: entra solo chi ha questo ruolo nel progetto. |
+| `ZITADEL_TOKEN` o `ZITADEL_TOKEN_FILE`, `ZITADEL_PROJECT` | Gestire le persone dall'app, vedi [Organizzazioni](#organizzazioni). |
 | `OIDC_TEAM_CLAIM`, `OIDC_ROLE_CLAIM`, `OIDC_SCOPES` | Solo per provider diversi da Zitadel, vedi sotto. |
 | `DIRECT`, `STUN` | Collegamento diretto quando si è in due, vedi sotto. |
 | `DATA` | Cartella per riunioni e file di passaggio. Senza, si perdono al riavvio. |
 | `AMQP_URL` | Facoltativo: RabbitMQ per i messaggi in attesa. Senza, stanno in memoria. |
 | `SMTP_URL`, `SMTP_FROM`, `PUBLIC_URL` | Inviti per posta, vedi sotto. |
 | `MAX_FILE_MB` | Peso massimo di un file nella chat, di base 100. |
+| `HISTORY` | Cronologia sul server: `off` (di base), `choice` la accende chi vuole, `on` per tutti. |
+| `HISTORY_DAYS` | Quanti giorni resta, di base 90. |
+| `ENCRYPTION` | Cifratura completa delle chat: `off` (di base), `choice` o `on`. |
+| `GUESTS` | `on` permette di entrare nelle riunioni dal link, senza account. Di base `off`. |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Cronologia su un archivio S3, vedi sotto. |
 | `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
 | `TLS_CERT`, `TLS_KEY` | HTTPS senza proxy davanti, vedi sotto. |
 | `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
@@ -104,6 +110,19 @@ In tutte e due attiva **Refresh Token**, altrimenti l'accesso va rifatto ogni vo
 
 Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazioni non si vedono. Nomi e ruoli arrivano dai [claim](https://zitadel.com/docs/apis/openidoauth/claims) e dagli [scope](https://zitadel.com/docs/apis/openidoauth/scopes) di Zitadel. Chi viene disattivato perde tutto, anche il video che sta guardando o trasmettendo, entro 12 minuti circa.
 
+### Organizzazioni
+
+Facoltativo: chi amministra gestisce le persone da Impostazioni, Organizzazione, senza aprire Zitadel.
+
+1. Nel progetto crea i ruoli `admin` e `owner`. Il primo gestisce la propria organizzazione; il secondo crea ed elimina anche le altre, e vale solo in quella che possiede il progetto.
+2. Dai `owner` alla prima persona, dalla console di Zitadel. Le altre poi si nominano dall'app. Se condividi a mano il progetto con un'altra organizzazione, non includere `owner`.
+3. Crea un account di servizio con i soli incarichi `IAM_ORG_MANAGER` e `IAM_USER_MANAGER`, e un suo token. Non serve quello di chi amministra tutto Zitadel.
+4. Metti il token in un file leggibile solo dal server e indicalo in `ZITADEL_TOKEN_FILE`; in `ZITADEL_PROJECT` va l'id del progetto.
+
+Il token resta sul server: app e browser non lo vedono mai. Gli inviti li manda Zitadel, che deve avere la posta configurata. Per eliminare bisogna riscrivere il nome; chi ha incarichi in Zitadel da qui non si tocca. Ogni modifica finisce in `registro.log`, nella cartella `DATA`, con i soli identificativi.
+
+I ruoli possono avere altri nomi: `OIDC_ADMIN_ROLE` e `OIDC_OWNER_ROLE`.
+
 **Con un altro provider OIDC** servono le stesse due applicazioni, senza segreto e con refresh token. In più:
 
 - `OIDC_TEAM_CLAIM`: il campo che dice di che team è una persona. Con `*` tutti quelli che riescono ad accedere vedono tutti: va bene solo per un provider aziendale, mai per uno pubblico.
@@ -111,6 +130,8 @@ Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazion
 - `OIDC_SCOPES`: di solito `openid profile offline_access`.
 
 **Messaggi e riunioni.** Il server tiene i messaggi solo finché ogni computer non li ha presi. Con `AMQP_URL` (`amqp://…`, o `amqps://…` fuori dalla rete interna) sopravvivono a un riavvio. Per gli inviti serve un server di posta: `SMTP_URL` è del tipo `smtps://utente:password@posta.esempio.it`, con i caratteri speciali della password scritti come negli indirizzi web, `SMTP_FROM` è il mittente e `PUBLIC_URL` l'indirizzo di questo server, che finisce nel link.
+
+**Cronologia.** Sta nella cartella `DATA`, o su un archivio compatibile con S3 come [RustFS](https://rustfs.com), se c'è `S3_ENDPOINT`. Il bucket va creato prima. I messaggi delle chat cifrate ci finiscono cifrati. Chi scrive in una chat conservata lo vede scritto in alto. Il server può anche avvisare per posta chi non legge un messaggio, se ha `SMTP_URL` e la persona lo accende: l'avviso dice solo chi ha scritto.
 
 **In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
 

@@ -3,14 +3,15 @@
 use crate::dom::window;
 use crate::dom::*;
 use crate::{
-    caster, chat,
+    board, camera, caster, chat,
     home::{read, set_link},
-    viewer, voice,
+    people, rooms, viewer, voice,
 };
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use video::chat::{Call, Meeting};
+use video::look::Icon;
 use video::team::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -41,10 +42,21 @@ struct Team {
     scroll: (f64, f64),
     calls: Vec<Call>,
     meetings: Vec<Meeting>,
+    /// La prossima riunione da proporre, e quelle rimandate.
+    next: Option<(String, u64)>,
+    later: HashSet<(String, u64)>,
     /// La chiamata in cui sono.
     call: Option<u32>,
     /// Entrato dal link di una riunione: riunione, PIN, nome.
     guest: Option<(String, String, String)>,
+}
+
+impl Team {
+    /// Ho la mano alzata.
+    fn hand(&self) -> bool {
+        let call = self.calls.iter().find(|c| Some(c.id) == self.call);
+        call.is_some_and(|c| c.people.iter().any(|p| p.person == self.me && p.hand))
+    }
 }
 
 thread_local! {
@@ -95,6 +107,10 @@ fn state(s: &str) {
     text("tstate", s);
 }
 
+pub fn me() -> u32 {
+    with(|t| t.me)
+}
+
 pub fn setup() {
     on("signin", "click", || {
         spawn_local(async {
@@ -105,22 +121,19 @@ pub fn setup() {
     });
     on("signout", "click", || {
         set_mic(false);
+        set_cam(false);
         chat::forget();
-        show("callbar", false);
         let _ = store().clear();
         with(|t| *t = Team { login: t.login.take(), ..Team::default() });
+        calls();
         show("inside", false);
         show("signin", true);
+        ["tshare", "orlink", "newmeeting", "plan"].into_iter().for_each(|i| show(i, false));
+        fill(&get("meetings"), []);
+        text("mstate", "Per vedere le riunioni entra prima nel team.");
         state("Sei uscito dal team.");
     });
     on("tshare", "click", || ask(Ask::Share { title: "Schermo dal browser".into(), only: Vec::new() }));
-    on("auto", "change", || {
-        let on = get::<HtmlInputElement>("auto").checked();
-        let _ = window().local_storage().map(|s| s.map(|s| s.set_item("auto", if on { "1" } else { "0" })));
-        update();
-    });
-    let auto = window().local_storage().ok().flatten().and_then(|s| s.get_item("auto").ok().flatten());
-    get::<HtmlInputElement>("auto").set_checked(auto.as_deref() != Some("0"));
     on("open", "click", || {
         if let Some(share) = with(|t| t.now) {
             ask(Ask::OpenLink { share, on: !with(|t| t.open) });
@@ -128,15 +141,23 @@ pub fn setup() {
     });
     on("mic", "click", || set_mic(!with(|t| t.mic)));
     on("cmic", "click", || set_mic(!with(|t| t.mic)));
+    on("ccam", "click", || set_cam(!camera::on()));
+    board::setup();
+    rooms::setup();
     on("hangup", "click", hang_up);
-    on("ring", "click", || {
-        let (tag, name) = chat::chosen();
-        let me = with(|t| t.people.iter().find(|p| p.id == t.me).map(|p| p.name.clone())).unwrap_or_default();
-        let (title, only) = match tag.as_str() {
-            "" => ("Chiamata del team".to_string(), vec![]),
-            _ => (format!("{me} e {name}"), vec![tag]),
-        };
-        ask(Ask::Call { title, only, meeting: None });
+    on("soongo", "click", || {
+        if let Some((id, _)) = with(|t| t.next.clone()) {
+            begin(&id);
+        }
+    });
+    on("soonno", "click", || {
+        with(|t| t.later.extend(t.next.take()));
+        show("soon", false);
+    });
+    pulse();
+    on("hand", "click", || {
+        let Some(share) = with(|t| t.call) else { return };
+        ask(Ask::Hand { share, on: !with(|t| t.hand()) });
     });
     on("enter", "submit", || {
         let name = value("gname");
@@ -148,11 +169,12 @@ pub fn setup() {
         visit();
     });
     chat::setup();
+    crate::plan::setup();
     if let Some((meeting, pin)) = invited() {
         // Chi ha il link entra senza account: il resto della pagina non serve.
         with(|t| (t.guest, t.listen) = (Some((meeting, pin, String::new())), true));
         show("guest", true);
-        show("cards", false);
+        crate::look::bare();
         input();
         return;
     }
@@ -194,6 +216,10 @@ pub fn setup() {
         };
         with(|t| t.login = Some(login));
         show("team", true);
+        show("noteam", false);
+        if document().get_element_by_id("stage").is_some_and(|s| s.has_attribute("hidden")) {
+            crate::look::go(video::look::Tab::Team);
+        }
         let q = UrlSearchParams::new_with_str(&window().location().search().unwrap_or_default());
         let q = |k: &str| q.as_ref().ok().and_then(|q| q.get(k));
         if q("state").is_some() {
@@ -237,8 +263,16 @@ pub fn when(secs: u64) -> String {
     }
 }
 
+/// In un'altra stanza della stessa riunione.
+pub fn move_to(call: u32) {
+    enter(call);
+    calls();
+}
+
 fn enter(call: u32) {
+    // Microfono e webcam li riapre chi vuole, sapendo chi c'è.
     set_mic(false);
+    set_cam(false);
     with(|t| t.call = Some(call));
     ask(Ask::Join { share: call });
     // L'elenco con questa chiamata arriva subito dopo. Il microfono della trasmissione lascia il posto a quello della chiamata.
@@ -247,6 +281,7 @@ fn enter(call: u32) {
 
 fn hang_up() {
     set_mic(false);
+    set_cam(false);
     if let Some(share) = with(|t| t.call.take()) {
         ask(Ask::Leave { share });
     }
@@ -295,19 +330,46 @@ fn calls() {
     // La chiamata è finita: il microfono non può restare aperto.
     if with(|t| t.call.is_some_and(|c| !t.calls.iter().any(|x| x.id == c))) {
         set_mic(false);
+        set_cam(false);
         with(|t| t.call = None);
         voice::silence();
     }
     let me = with(|t| t.me);
     let now = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
     show("callbar", now.is_some());
-    if let Some(c) = &now {
-        text("ctopic", &format!("In chiamata: {}", c.title));
-        let others = c.people.iter().filter(|p| p.person != me);
-        let names: Vec<_> = others.map(|p| if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) }).collect();
-        text("cpeople", &if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") });
+    show("meet", now.is_some());
+    if now.is_none() {
+        board::toggle(false);
     }
-    let (all, plans) = with(|t| (t.calls.clone(), t.meetings.clone()));
+    camera::draw(now.as_ref(), me);
+    cam_label();
+    let (all, call, guest) = with(|t| (t.calls.clone(), t.call, t.guest.is_some()));
+    rooms::update(&all, call, me, guest);
+    if let Some(c) = &now {
+        text("ctopic", &c.title);
+        let mut others: Vec<_> = c.people.iter().filter(|p| p.person != me).collect();
+        others.sort_by_key(|p| (!p.hand, !p.mic));
+        let tags = with(|t| t.people.clone());
+        let faces = others.iter().map(|p| {
+            let tag = tags.iter().find(|x| x.id == p.person).map_or(p.name.as_str(), |x| &x.tag);
+            let e = el("span", "seat", "");
+            let _ = e.set_attribute("data-id", &p.person.to_string());
+            let _ = e.append_child(&crate::look::face(tag, &p.name, None));
+            let hand = if p.hand { "✋ " } else { "" };
+            let mute = if p.mic { "" } else { " (muto)" };
+            let _ = e.append_child(&el("span", "", &format!("{hand}{}{mute}", p.name)));
+            e
+        });
+        let mut faces: Vec<_> = faces.collect();
+        if faces.is_empty() {
+            faces.push(el("span", "hint", "Per ora ci sei solo tu."));
+        }
+        fill(&get("cpeople"), faces);
+        let up = with(|t| t.hand());
+        pressed("hand", up);
+        crate::look::named("hand", Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" });
+    }
+    let all = with(|t| t.calls.clone());
     let mut list: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
     for c in all.iter().filter(|c| now.as_ref().is_none_or(|n| n.id != c.id)) {
         let id = c.id;
@@ -321,14 +383,47 @@ fn calls() {
         };
         list.push((label, Box::new(go)));
     }
-    let today = (js_sys::Date::now() / 1000.0) as u64;
-    let soon = plans.into_iter().filter(|m| m.end() > today && !all.iter().any(|c| c.meeting.as_ref() == Some(&m.id)));
-    for m in soon.take(10) {
-        let label = format!("{}  {} ({} min): inizia", when(m.start), m.title, m.minutes);
-        let ask_it = move || ask(Ask::Call { title: String::new(), only: vec![], meeting: Some(m.id) });
-        list.push((label, Box::new(ask_it)));
-    }
     buttons("calls", list);
+}
+
+/// Un bordo attorno a chi parla, e la prossima riunione. Gira finché la pagina è aperta.
+fn pulse() {
+    if with(|t| t.call.is_some()) {
+        let seats = document().query_selector_all("#cpeople .seat, #faces .tile");
+        for e in seats.iter().flat_map(|s| (0..s.length()).filter_map(|i| s.item(i))) {
+            let e: web_sys::Element = e.unchecked_into();
+            let id = e.get_attribute("data-id").and_then(|i| i.parse().ok()).unwrap_or(0);
+            let _ = e.class_list().toggle_with_force("talks", voice::talking(id));
+        }
+    }
+    let secs = (js_sys::Date::now() / 1000.0) as u64;
+    let next = with(|t| {
+        let inside = t.calls.iter().find(|c| Some(c.id) == t.call).and_then(|c| c.meeting.clone());
+        let fresh = |m: &&Meeting| Some(&m.id) != inside.as_ref() && !t.later.contains(&(m.id.clone(), m.start));
+        t.meetings.iter().filter(fresh).find_map(|m| Some((m.soon(secs)?, m.id.clone(), m.start)))
+    });
+    show("soon", next.is_some());
+    if let Some((what, ..)) = &next {
+        text("soonwhat", what);
+    }
+    with(|t| t.next = next.map(|(_, id, start)| (id, start)));
+    later(300, pulse);
+}
+
+/// Entra nella riunione se è già cominciata, altrimenti la comincia.
+pub fn begin(meeting: &str) {
+    match with(|t| t.calls.iter().find(|c| c.meeting.as_deref() == Some(meeting)).map(|c| c.id)) {
+        Some(id) => {
+            enter(id);
+            calls();
+        }
+        None => ask(Ask::Call { title: String::new(), only: vec![], meeting: Some(meeting.into()) }),
+    }
+}
+
+fn plans() {
+    let (all, me) = with(|t| (t.meetings.clone(), t.people.iter().find(|p| p.id == t.me).map(|p| p.tag.clone())));
+    crate::plan::draw(&all, &me.unwrap_or_else(|| chat::office().1.tag));
 }
 
 async fn endpoints() -> Result<(Login, JsValue), String> {
@@ -423,6 +518,11 @@ async fn connect() {
     with(|t| (t.socket, t.listen) = (Some(s), true));
 }
 
+/// C'è il collegamento col server.
+pub fn linked() -> bool {
+    with(|t| t.socket.as_ref().is_some_and(|s| s.ws.ready_state() == WebSocket::OPEN))
+}
+
 pub fn ask(a: Ask) {
     with(|t| {
         if let Some(s) = &t.socket {
@@ -452,6 +552,10 @@ fn event(r: Raw) {
                 if with(|t| t.listen && (t.now == Some(v.share) || t.call == Some(v.share))) {
                     voice::play(v.by, v.seq.into(), opus);
                 }
+            } else if let Ok((v, jpeg)) = unpack_camera(&b) {
+                if with(|t| t.call == Some(v.share)) {
+                    camera::receive(v.by, jpeg);
+                }
             }
             return;
         }
@@ -474,12 +578,17 @@ fn event(r: Raw) {
             } else {
                 chat::signed_in(&me);
                 show("staff", true);
+                show("tshare", true);
+                show("orlink", true);
             }
             // Dopo una caduta si rientra dove si era.
             let (now, call) = with(|t| (t.now, t.call));
             now.into_iter().chain(call).for_each(|share| ask(Ask::Join { share }));
             if let (true, Some(share)) = (with(|t| t.mic), call.or(now)) {
                 ask(Ask::Mic { share, on: true });
+            }
+            if let (true, Some(share)) = (camera::on(), call) {
+                ask(Ask::Camera { share, on: true });
             }
         }
         Tell::Error { message, again } => {
@@ -497,9 +606,12 @@ fn event(r: Raw) {
         }
         Tell::People { people } => {
             let me = with(|t| t.me);
-            let names: Vec<_> = people.iter().filter(|p| p.id != me).map(|p| p.name.as_str()).collect();
-            let list = if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") };
-            text("people", &list);
+            chat::people(&people);
+            let mut all: Vec<_> = people.iter().filter(|p| p.id != me).map(chat::person).collect();
+            if all.is_empty() {
+                all.push(el("li", "hint", "Per ora ci sei solo tu."));
+            }
+            fill(&get("people"), all);
             with(|t| t.people = people);
         }
         Tell::Shares { shares } => {
@@ -509,19 +621,42 @@ fn event(r: Raw) {
             });
             update();
         }
-        Tell::Called { share } => enter(share),
+        Tell::Called { share } => {
+            enter(share);
+            // L'elenco può essere già arrivato, o arrivare subito dopo.
+            if with(|t| t.calls.iter().any(|c| c.id == share)) {
+                calls();
+            }
+        }
+        Tell::Board { share, op } => board::event(share, op),
+        Tell::Desk { desk, message, ok } => people::event(desk, &message, ok),
         Tell::Calls { calls: all } => {
             with(|t| t.calls = all);
             calls();
         }
         Tell::Meetings { meetings } => {
             with(|t| t.meetings = meetings);
+            plans();
             calls();
+        }
+        Tell::Planned { message, ok } => crate::plan::planned(&message, ok),
+        Tell::Cards { cards } => {
+            chat::event(Tell::Cards { cards });
+            let me = with(|t| t.me);
+            let people = with(|t| t.people.clone());
+            if people.len() > 1 {
+                fill(&get("people"), people.iter().filter(|p| p.id != me).map(chat::person));
+            }
         }
         m @ (Tell::Ready { .. }
         | Tell::Contacts { .. }
         | Tell::Said { .. }
         | Tell::Sent { .. }
+        | Tell::Office { .. }
+        | Tell::Typing { .. }
+        | Tell::Past { .. }
+        | Tell::Later { .. }
+        | Tell::Notice { .. }
         | Tell::Unsent { .. }) => chat::event(m),
         Tell::Granted { share, room, pin, key } => {
             with(|t| (t.asked, t.mine) = (Some(share), true));
@@ -539,7 +674,7 @@ fn event(r: Raw) {
         }
         Tell::Refused { message } => state(&format!("Impossibile trasmettere: {message}")),
         Tell::VoiceAsked { by, .. } => {
-            text("question", &format!("{} ti invita a parlare. Aprire il microfono?", by.name));
+            text("question2", &format!("{} ti invita a parlare. Aprire il microfono?", by.name));
             show("ask", true);
         }
         Tell::Pointed { by, at, .. } => {
@@ -557,9 +692,9 @@ fn driving() -> bool {
 }
 
 /// Allinea la pagina a chi trasmette adesso, e apre gli schermi nuovi se si vuole così.
-fn update() {
+pub fn update() {
     recording();
-    let auto = get::<HtmlInputElement>("auto").checked();
+    let auto = crate::setup::auto();
     let (open, own) = with(|t| {
         let mut open = None;
         for s in &t.shares {
@@ -640,7 +775,8 @@ fn set_mic(on: bool) {
     let label = |on: bool| {
         with(|t| t.mic = on);
         for id in ["mic", "cmic"] {
-            text(id, if on { "Microfono aperto" } else { "Microfono chiuso" });
+            let icon = if on { Icon::Mic } else { Icon::Muted };
+            crate::look::named(id, icon, if on { "Microfono aperto" } else { "Microfono chiuso" });
             pressed(id, on);
         }
     };
@@ -674,6 +810,46 @@ fn set_mic(on: bool) {
     });
 }
 
+fn cam_label() {
+    let on = camera::on();
+    crate::look::named("ccam", Icon::Camera, if on { "Spegni webcam" } else { "Webcam" });
+    pressed("ccam", on);
+}
+
+fn set_cam(on: bool) {
+    let was = camera::on();
+    camera::stop();
+    let share = with(|t| t.call);
+    if let (true, Some(share)) = (was, share) {
+        ask(Ask::Camera { share, on: false });
+    }
+    let Some(share) = share.filter(|_| on) else { return cam_label() };
+    let send = move |jpeg: Vec<u8>| {
+        with(|t| {
+            t.seq = t.seq.wrapping_add(1);
+            // Se la linea non ce la fa si salta: meglio meno immagini che in ritardo.
+            if let Some(s) = t.socket.as_ref().filter(|s| s.ws.buffered_amount() < 150_000) {
+                let _ = s.ws.send_with_u8_array(&pack_camera(Voice { seq: t.seq, share, by: 0 }, &jpeg));
+            }
+        })
+    };
+    camera::start(send, move |r| {
+        match r {
+            // Intanto si è usciti: niente webcam.
+            Ok(()) if with(|t| t.call) != Some(share) => camera::stop(),
+            Ok(()) => ask(Ask::Camera { share, on: true }),
+            Err(e) => {
+                let e = format!("La webcam non si accende: {e}");
+                text("message", &e);
+                text("notice", &e);
+                show("notice", true);
+                later(6000, || show("notice", false));
+            }
+        }
+        calls();
+    });
+}
+
 /// Etichette col nome, sopra l'immagine.
 fn pointers() {
     let area = get::<HtmlCanvasElement>("screen").get_bounding_client_rect();
@@ -692,7 +868,7 @@ fn pointers() {
     });
 }
 
-fn listen<E: JsCast + 'static>(target: &web_sys::EventTarget, name: &str, f: impl FnMut(E) + 'static) {
+pub fn listen<E: JsCast + 'static>(target: &web_sys::EventTarget, name: &str, f: impl FnMut(E) + 'static) {
     let mut f = f;
     let c = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| f(e.unchecked_into()));
     let o = AddEventListenerOptions::new();

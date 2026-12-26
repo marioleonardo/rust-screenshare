@@ -1,19 +1,26 @@
 //! Messaggi del team: chi c'è, chi trasmette, voce, puntatori e controllo remoto.
 //! Passano da `/team`, separati dal video: un frame grosso non deve far aspettare la voce.
 
-use crate::chat::{Body, Call, Contact, Meeting, Said};
+use crate::admin::{Act, Desk};
+use crate::board::Op;
+use crate::chat::{Body, Call, Card, Contact, Group, Meeting, Office, Said, Status, Wishes};
 use crate::proto::Shape;
 use crate::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const TEAM_VERSION: u32 = 1;
-pub const MAX_TEXT: usize = 16 * 1024;
+pub const TEAM_VERSION: u32 = 2;
+pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
 pub const SAMPLES: usize = 960;
 pub const MAX_VOICE: usize = 1500;
 const VOICE: u8 = 2;
-const VOICE_HEADER: usize = 12;
+const CAMERA: u8 = 3;
+const HEADER: usize = 12;
+/// Un'immagine di webcam. Sono foto intere: se una si perde non importa, e la voce passa prima.
+pub const MAX_CAMERA: usize = 48 * 1024;
+/// Quante webcam insieme in una chiamata.
+pub const MAX_CAMERAS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +47,10 @@ pub struct Guest {
     /// Sta registrando o trascrivendo: lo devono sapere tutti.
     #[serde(default)]
     pub recording: bool,
+    #[serde(default)]
+    pub hand: bool,
+    #[serde(default)]
+    pub cam: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,6 +148,44 @@ pub enum Ask {
         share: u32,
         on: bool,
     },
+    /// Alza o abbassa la mano.
+    Hand {
+        share: u32,
+        on: bool,
+    },
+    /// Accende o spegne la webcam in una chiamata.
+    Camera {
+        share: u32,
+        on: bool,
+    },
+    /// Divide una chiamata in stanze, con le persone di ognuna. Chi non c'è resta dov'è.
+    Rooms {
+        share: u32,
+        rooms: Vec<Vec<u32>>,
+    },
+    /// Chiude le stanze e riporta tutti nella chiamata.
+    Reunite {
+        share: u32,
+    },
+    Board {
+        share: u32,
+        op: Op,
+    },
+    /// Un messaggio da mandare più tardi (millisecondi dal 1970).
+    Later {
+        id: String,
+        to: String,
+        body: Body,
+        at: u64,
+    },
+    /// Non mandarlo più.
+    NotLater {
+        id: String,
+    },
+    /// Solo per gli amministratori.
+    Admin {
+        act: Act,
+    },
     /// "Vuoi parlare?": l'altro decide se aprire il suo microfono.
     AskVoice {
         share: u32,
@@ -181,6 +230,46 @@ pub enum Ask {
     /// Il messaggio numero `n` è al sicuro: il server può dimenticarlo.
     Got {
         n: u64,
+    },
+    /// Crea o cambia un gruppo.
+    Group {
+        group: Group,
+    },
+    /// Esce da un gruppo; chi lo gestisce lo scioglie.
+    Quit {
+        group: String,
+    },
+    Prefer {
+        wishes: Wishes,
+    },
+    /// La mia chiave pubblica. Senza `replace` quella che c'è già resta: è di un altro mio computer.
+    Key {
+        key: String,
+        #[serde(default)]
+        replace: bool,
+    },
+    Status {
+        status: Status,
+        #[serde(default)]
+        note: String,
+    },
+    /// Sta scrivendo.
+    Typing {
+        to: String,
+    },
+    /// Letto fino a qui, anche sugli altri miei computer.
+    Read {
+        with: String,
+        at: u64,
+    },
+    /// Messaggi conservati sul server, prima di `before` (millisecondi).
+    Past {
+        with: String,
+        before: u64,
+    },
+    /// Cancella dal server una conversazione conservata.
+    Purge {
+        with: String,
     },
     /// Apre una chiamata, o quella di una riunione. `only` come in `Share`.
     Call {
@@ -271,6 +360,32 @@ pub enum Tell {
     Contacts {
         contacts: Vec<Contact>,
     },
+    Cards {
+        cards: Vec<Card>,
+    },
+    Office {
+        office: Box<Office>,
+    },
+    /// Risposta ad `Admin`: com'è andata, e com'è adesso.
+    Desk {
+        desk: Option<Box<Desk>>,
+        message: String,
+        ok: bool,
+    },
+    /// Qualcosa non si può fare.
+    Notice {
+        message: String,
+    },
+    Typing {
+        with: String,
+        by: Contact,
+    },
+    /// Dal più vecchio. `more`: ce ne sono altri prima.
+    Past {
+        with: String,
+        said: Vec<Said>,
+        more: bool,
+    },
     Said {
         n: u64,
         said: Said,
@@ -283,7 +398,15 @@ pub enum Tell {
         id: String,
         message: String,
     },
-    /// La chiamata chiesta è aperta, e chi l'ha chiesta è già dentro.
+    /// I miei messaggi programmati; `at` è quando partono.
+    Later {
+        list: Vec<Said>,
+    },
+    Board {
+        share: u32,
+        op: Op,
+    },
+    /// La chiamata chiesta è aperta e si è già dentro. Anche quando si viene spostati in una stanza.
     Called {
         share: u32,
     },
@@ -317,7 +440,7 @@ fn scopes() -> String {
 
 /// Quelli di Zitadel; altri provider ignorano o cambiano gli ultimi due.
 pub const SCOPES: &str =
-    "openid profile offline_access urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:project:roles";
+    "openid profile email offline_access urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:project:roles";
 
 pub fn json(m: &impl Serialize) -> String {
     serde_json::to_string(m).expect("messaggio serializzabile")
@@ -327,6 +450,17 @@ pub fn parse<T: DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|e| e.to_string())
 }
 
+/// Quanto è alta e quante volte al secondo si manda la webcam: in tanti, più piccola.
+pub fn camera_size(people: usize) -> (u32, u32) {
+    match people {
+        0..=2 => (360, 15),
+        3..=4 => (270, 15),
+        5..=9 => (180, 12),
+        _ => (144, 10),
+    }
+}
+
+/// Testata di voce e webcam.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Voice {
     pub seq: u16,
@@ -335,20 +469,53 @@ pub struct Voice {
     pub by: u32,
 }
 
-pub fn pack_voice(v: Voice, opus: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(VOICE_HEADER + opus.len());
-    b.extend_from_slice(&[VOICE, 0]);
+fn pack(kind: u8, v: Voice, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(HEADER + data.len());
+    b.extend_from_slice(&[kind, 0]);
     b.extend_from_slice(&v.seq.to_le_bytes());
     b.extend_from_slice(&v.share.to_le_bytes());
     b.extend_from_slice(&v.by.to_le_bytes());
-    b.extend_from_slice(opus);
+    b.extend_from_slice(data);
     b
 }
 
-pub fn unpack_voice(b: &[u8]) -> Result<(Voice, &[u8])> {
-    if b.len() <= VOICE_HEADER || b.len() > VOICE_HEADER + MAX_VOICE || b[0] != VOICE {
-        return Err("pacchetto voce non valido".into());
+fn unpack(kind: u8, max: usize, b: &[u8]) -> Result<(Voice, &[u8])> {
+    if b.len() <= HEADER || b.len() > HEADER + max || b[0] != kind {
+        return Err("pacchetto non valido".into());
     }
     let n = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-    Ok((Voice { seq: u16::from_le_bytes([b[2], b[3]]), share: n(4), by: n(8) }, &b[VOICE_HEADER..]))
+    Ok((Voice { seq: u16::from_le_bytes([b[2], b[3]]), share: n(4), by: n(8) }, &b[HEADER..]))
+}
+
+pub fn pack_voice(v: Voice, opus: &[u8]) -> Vec<u8> {
+    pack(VOICE, v, opus)
+}
+
+pub fn unpack_voice(b: &[u8]) -> Result<(Voice, &[u8])> {
+    unpack(VOICE, MAX_VOICE, b)
+}
+
+/// Le dimensioni di un JPEG, senza aprirlo: da un collega arrivano solo immagini piccole.
+pub fn camera_fits(jpeg: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(h) = jpeg.get(at..at + 9) {
+        let size = u16::from_be_bytes([h[2], h[3]]) as usize;
+        if h[0] != 0xff || size < 2 {
+            return false;
+        }
+        if matches!(h[1], 0xc0..=0xc2) {
+            let (high, wide) = (u16::from_be_bytes([h[5], h[6]]), u16::from_be_bytes([h[7], h[8]]));
+            return (1..=1280).contains(&wide) && (1..=1280).contains(&high);
+        }
+        at += 2 + size;
+    }
+    false
+}
+
+pub fn pack_camera(v: Voice, jpeg: &[u8]) -> Vec<u8> {
+    pack(CAMERA, v, jpeg)
+}
+
+pub fn unpack_camera(b: &[u8]) -> Result<(Voice, &[u8])> {
+    unpack(CAMERA, MAX_CAMERA, b)
 }

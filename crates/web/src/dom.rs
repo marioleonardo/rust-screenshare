@@ -52,6 +52,56 @@ pub fn options(id: &str, labels: impl Iterator<Item = &'static str>) {
     }
 }
 
+pub fn el(tag: &str, class: &str, text: &str) -> web_sys::Element {
+    let e = document().create_element(tag).unwrap();
+    if !class.is_empty() {
+        e.set_class_name(class);
+    }
+    if !text.is_empty() {
+        e.set_text_content(Some(text));
+    }
+    if tag == "button" {
+        // Dentro un modulo, altrimenti, lo manderebbe.
+        let _ = e.set_attribute("type", "button");
+    }
+    e
+}
+
+/// Per elementi che si rifanno spesso: la funzione sparisce con loro.
+pub fn click(e: &web_sys::Element, f: impl FnMut() + 'static) {
+    let c = Closure::<dyn FnMut()>::new(f).into_js_value();
+    e.unchecked_ref::<HtmlElement>().set_onclick(Some(c.unchecked_ref()));
+}
+
+pub fn button(class: &str, text: &str, f: impl FnMut() + 'static) -> web_sys::Element {
+    let b = el("button", class, text);
+    click(&b, f);
+    b
+}
+
+pub fn fill(to: &HtmlElement, all: impl IntoIterator<Item = web_sys::Element>) {
+    to.set_text_content(None);
+    for e in all {
+        let _ = to.append_child(&e);
+    }
+}
+
+pub fn checked(id: &str) -> bool {
+    get::<HtmlInputElement>(id).checked()
+}
+
+/// Quello che resta nel browser anche dopo averlo chiuso.
+pub fn kept<T: serde::de::DeserializeOwned>(k: &str) -> Option<T> {
+    let s = window().local_storage().ok()??.get_item(k).ok()??;
+    video::team::parse(&s).ok()
+}
+
+pub fn keep<T: serde::Serialize>(k: &str, v: &T) {
+    if let Ok(Some(s)) = window().local_storage() {
+        let _ = s.set_item(k, &video::team::json(v));
+    }
+}
+
 /// Collega un evento per tutta la vita della pagina.
 pub fn on(id: &str, event: &str, mut f: impl FnMut() + 'static) {
     let c = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {

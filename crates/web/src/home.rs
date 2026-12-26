@@ -14,7 +14,7 @@ fn random(n: u32) -> u32 {
 pub fn setup() {
     options("preset", Preset::ALL.iter().map(|p| p.label()));
     options("codec", CODECS.iter().map(|c| c.label()));
-    fill(&Preset::Text.params());
+    set_params(&Preset::Text.params());
     set_value("croom", &format!("stanza-{}", random(9000) + 1000));
     set_value("cpin", &format!("{:06}", random(1_000_000)));
 
@@ -26,7 +26,7 @@ pub fn setup() {
         }
     }
 
-    on("preset", "change", || fill(&Preset::ALL[selected("preset")].params()));
+    on("preset", "change", || set_params(&Preset::ALL[selected("preset")].params()));
     on("codec", "change", fields);
     on("join", "submit", || viewer::start(&value("room"), &value("pin"), true));
     on("share", "submit", || {
@@ -61,6 +61,7 @@ pub fn setup() {
     let q = |k: &str| {
         hash.trim_start_matches('#').split('&').find_map(|p| p.strip_prefix(k)?.strip_prefix('=').map(String::from))
     };
+    crate::look::go(video::look::Tab::Watch);
     if let Some(room) = q("stanza") {
         let pin = q("pin").and_then(|p| js_sys::decode_uri_component(&p).ok()?.as_string()).unwrap_or_default();
         set_value("room", &room);
@@ -88,7 +89,7 @@ fn copy_link() {
     });
 }
 
-fn fill(p: &Params) {
+fn set_params(p: &Params) {
     select("codec", CODECS.iter().position(|c| *c == p.codec).unwrap_or(0));
     set_value("fps", &p.fps.to_string());
     set_value("bitrate", &p.bitrate_kbps.to_string());

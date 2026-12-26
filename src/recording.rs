@@ -94,11 +94,20 @@ pub struct Recording {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Dove finiscono registrazioni e lavagne.
+pub fn folder() -> std::result::Result<PathBuf, String> {
+    let test = std::env::var_os("PROJ_HOME").map(|h| PathBuf::from(h).join("video"));
+    let dir = test.or_else(dirs::video_dir).or_else(dirs::home_dir).ok_or("nessuna cartella dove salvare")?;
+    create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 impl Recording {
     pub fn start(plan: Plan, screen: Screen, names: Names, notify: Notify) -> Result<(Recording, Sender<Packet>)> {
-        let test = std::env::var_os("PROJ_HOME").map(|h| PathBuf::from(h).join("video"));
-        let home = || test.or_else(dirs::video_dir).or_else(dirs::home_dir);
-        let dir = plan.dir.clone().or_else(home).ok_or("nessuna cartella dove salvare")?;
+        let dir = match &plan.dir {
+            Some(d) => d.clone(),
+            None => folder()?,
+        };
         create_dir_all(&dir).map_err(|e| e.to_string())?;
         let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S").to_string();
         let base = dir.join(format!("chiamata-{now}"));

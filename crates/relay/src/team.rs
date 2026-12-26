@@ -2,21 +2,25 @@
 //! Il video non passa di qui: una trasmissione del team è una stanza con nome e PIN casuali,
 //! che il server rivela solo a chi può vederla.
 
+use crate::admin::{Admin, Change};
 use crate::files::Files;
 use crate::gate::Pass;
 use crate::mail::{valid, Mail, News};
-use crate::oidc::{Denied, User, Verifier};
+use crate::oidc::{Denied, Rank, User, Verifier};
+use crate::past::{Marks, Past};
 use crate::post::{Inbox, Post};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::time::{interval, interval_at, timeout};
+use video::admin::Act;
+use video::board::{Board, Op};
 use video::chat::*;
 use video::team::*;
 
@@ -44,11 +48,19 @@ const GUEST: &str = "ospite-";
 const MAX_GUESTS: usize = 200;
 const MAX_MEETINGS: usize = 300;
 const MAX_EMAILS: usize = 50;
+const MAX_GROUPS: usize = 500;
+const MAX_ROOMS: usize = 20;
+const MAX_LATER: usize = 100;
+/// Oltre questi messaggi in coda si saltano le immagini delle webcam: la voce deve passare.
+const CAMERA_QUEUE: usize = 10;
+const MAX_MEMBERS: usize = 300;
 
 #[derive(Clone, Copy, Default)]
 struct Here {
     mic: bool,
     recording: bool,
+    hand: bool,
+    cam: bool,
 }
 
 struct Session {
@@ -59,12 +71,16 @@ struct Session {
     tx: Sender<Message>,
     /// Trasmissioni seguite, e cosa ci fa.
     joined: HashMap<u32, Here>,
-    /// Ultimo elenco mandato, per non ripeterlo uguale.
-    sent: String,
+    /// Ultimi elenchi mandati, per non ripeterli uguali.
+    sent: Vec<String>,
     ticket: String,
     budget: (f32, Instant),
     /// Ha aperto la posta; vero se salva i messaggi.
     chat: Option<bool>,
+    email: Option<String>,
+    rank: Rank,
+    /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
+    shot: Instant,
 }
 
 /// Dove arriva la posta di una persona, anche quando non è collegata.
@@ -75,6 +91,44 @@ struct Home {
     name: String,
     /// Una casella per computer, e l'ultima volta che si è visto.
     boxes: HashMap<String, u64>,
+    /// Quando è arrivato nel team (millisecondi): la cronologia di prima non la vede.
+    #[serde(default)]
+    since: u64,
+    #[serde(default)]
+    wishes: Wishes,
+    #[serde(default)]
+    status: Status,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    key: String,
+    /// Solo se ha chiesto gli avvisi per posta.
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    read: Marks,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Circle {
+    org: String,
+    group: Group,
+    /// Da quando ognuno è dentro.
+    since: HashMap<String, u64>,
+}
+
+/// Un avviso per posta da mandare se intanto non torna.
+struct Due {
+    at: Instant,
+    from: BTreeSet<String>,
+    sent: bool,
+}
+
+/// Un messaggio programmato; `said.at` è quando parte.
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    org: String,
+    said: Said,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +142,10 @@ struct Planned {
 struct Saved {
     homes: Vec<Home>,
     meetings: Vec<Planned>,
+    #[serde(default)]
+    circles: Vec<Circle>,
+    #[serde(default)]
+    later: Vec<Pending>,
 }
 
 /// Il PIN personale per il video, uno per computer.
@@ -120,6 +178,9 @@ struct Live {
     meeting: Option<String>,
     /// Schermo mostrato dentro una chiamata: compare solo a chi c'è.
     within: Option<u32>,
+    /// È una stanza di questa chiamata.
+    of: Option<u32>,
+    board: Board,
     /// Da quando in chiamata non c'è nessuno.
     empty: Option<Instant>,
     /// Chi riceve il video, con quanti collegamenti.
@@ -138,6 +199,15 @@ struct Inner {
     tickets: HashMap<String, Ticket>,
     homes: Vec<Home>,
     meetings: Vec<Planned>,
+    circles: Vec<Circle>,
+    later: Vec<Pending>,
+    rules: Rules,
+    due: HashMap<(String, String), Due>,
+    minute: Duration,
+    /// Il server sa gestire le persone.
+    desk: bool,
+    /// C'è qualcosa da salvare.
+    dirty: bool,
 }
 
 pub struct Team {
@@ -147,6 +217,8 @@ pub struct Team {
     pub post: Post,
     pub files: Files,
     mail: Option<Arc<Mail>>,
+    admin: Option<Admin>,
+    past: Option<Arc<Past>>,
     data: Option<PathBuf>,
     saving: Mutex<()>,
     /// Diverso a ogni avvio.
@@ -162,7 +234,13 @@ fn secret() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
-fn now() -> u64 {
+/// Come si riconosce una persona senza dire chi è in Zitadel.
+fn tag(org: &str, sub: &str) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, format!("{org}\n{sub}").as_bytes());
+    hex(&hash.as_ref()[..12])
+}
+
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
@@ -176,6 +254,20 @@ fn mailbox(org: &str, tag: &str, device: &str) -> String {
     format!("posta.{}", hex(&ring::digest::digest(&ring::digest::SHA256, all.as_bytes()).as_ref()[..16]))
 }
 
+fn short_hash(s: &str) -> String {
+    hex(&ring::digest::digest(&ring::digest::SHA256, s.as_bytes()).as_ref()[..16])
+}
+
+/// Il nome con cui si conserva una conversazione, uguale visto da tutti e due.
+fn conversation(org: &str, me: &str, to: &str) -> String {
+    let who = match to {
+        EVERYONE => String::new(),
+        g if is_group(g) => g.into(),
+        p => format!("{}\n{}", me.min(p), me.max(p)),
+    };
+    short_hash(&format!("{org}\n{who}"))
+}
+
 fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().into()
 }
@@ -185,11 +277,69 @@ fn guest_of(tag: &str) -> Option<&str> {
     tag.strip_prefix(GUEST)?.split('-').next()
 }
 
+/// Un messaggio scritto come si deve.
+fn proper(said: &String, body: &Body) -> Result<(), String> {
+    let id_ok = |i: &String| !i.is_empty() && i.len() <= 64;
+    let long = |t: &String| !t.trim().is_empty() && t.chars().count() <= MAX_MESSAGE_CHARS;
+    let fine = match body {
+        Body::Text { text, reply, mentions } => {
+            long(text) && reply.iter().all(id_ok) && mentions.len() <= 50 && mentions.iter().all(|m| m.len() <= 64)
+        }
+        Body::File { name, file, key, .. } => {
+            !name.is_empty() && name.len() <= 255 && file.len() == 32 && key.is_none()
+        }
+        Body::React { to, emoji } => id_ok(to) && emoji.len() <= 32,
+        Body::Seen { ids, .. } => ids.len() <= 200 && ids.iter().all(id_ok),
+        Body::Edit { to, text } => id_ok(to) && long(text),
+        Body::Delete { to } | Body::Pin { to, .. } => id_ok(to),
+        Body::Poll { question, options, .. } => {
+            let short = |o: &String| !o.trim().is_empty() && o.chars().count() <= 200;
+            short(question) && (2..=10).contains(&options.len()) && options.iter().all(short)
+        }
+        Body::Vote { to, picks } => id_ok(to) && picks.len() <= 10,
+        Body::Sealed(s) => {
+            !s.to.is_empty() && s.to.len() <= 2000 && s.about.iter().all(id_ok) && s.file.iter().all(|f| f.len() == 32)
+        }
+    };
+    if !fine || !id_ok(said) {
+        return Err("messaggio non valido".into());
+    }
+    Ok(())
+}
+
 fn sane(at: [f32; 2]) -> bool {
     at.iter().all(|v| (0.0..=1.0).contains(v))
 }
 
 impl Live {
+    fn call(
+        org: String,
+        device: String,
+        ticket: String,
+        only: Vec<String>,
+        meeting: Option<String>,
+        share: Share,
+    ) -> Live {
+        Live {
+            org,
+            device,
+            key: secret(),
+            ticket,
+            only,
+            link: None,
+            call: true,
+            meeting,
+            within: None,
+            of: None,
+            board: Board::default(),
+            empty: None,
+            watching: HashMap::new(),
+            live: true,
+            since: Instant::now(),
+            share,
+        }
+    }
+
     fn visible(&self, org: &str, me: &Person) -> bool {
         let chosen = match guest_of(&me.tag) {
             Some(m) => self.meeting.as_deref() == Some(m),
@@ -222,7 +372,9 @@ impl Inner {
         let over: Vec<u32> = self
             .shares
             .iter()
-            .filter(|(_, l)| l.call && l.empty.is_some_and(|t| t.elapsed() > EMPTY))
+            .filter(|(id, l)| {
+                l.call && l.of.is_none() && self.family(**id).all(|l| l.empty.is_some_and(|t| t.elapsed() > EMPTY))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in over {
@@ -230,7 +382,17 @@ impl Inner {
         }
     }
 
+    /// Una chiamata e le sue stanze.
+    fn family(&self, main: u32) -> impl Iterator<Item = &Live> {
+        self.shares.iter().filter(move |(id, l)| **id == main || l.of == Some(main)).map(|(_, l)| l)
+    }
+
     fn hang_up(&mut self, id: u32) {
+        let rooms: Vec<u32> = self.shares.iter().filter(|(_, l)| l.of == Some(id)).map(|(id, _)| *id).collect();
+        for r in rooms {
+            self.shares.remove(&r);
+            self.sessions.values_mut().for_each(|s| _ = s.joined.remove(&r));
+        }
         let Some(l) = self.shares.remove(&id) else { return };
         self.sessions.values_mut().for_each(|s| _ = s.joined.remove(&id));
         if let Some(m) = l.meeting {
@@ -256,13 +418,98 @@ impl Inner {
         old.iter().for_each(|o| _ = s.joined.remove(o));
         s.joined.entry(call).or_default();
         old.into_iter().for_each(|o| self.if_empty(o));
+        // Anche vuota: chi rientra dopo una caduta può averne una vecchia.
+        if let Some(l) = self.shares.get(&call) {
+            let strokes = l.board.strokes.clone();
+            self.send(id, &Tell::Board { share: call, op: Op::All { strokes } });
+        }
+    }
+
+    /// Chi può dividere in stanze: chi ha aperto la chiamata o, se non c'è, chiunque del team.
+    fn leads(&self, id: u64, call: u32) -> bool {
+        let (Some(s), Some(l)) = (self.sessions.get(&id), self.shares.get(&call)) else { return false };
+        let inside = self.shares.iter().any(|(n, l)| (*n == call || l.of == Some(call)) && s.joined.contains_key(n));
+        let by = |s: &Session| s.me.id == l.share.by.id;
+        let here = self.sessions.values().any(|s| {
+            s.org == l.org
+                && by(s)
+                && s.joined.keys().any(|j| *j == call || self.shares.get(j).is_some_and(|r| r.of == Some(call)))
+        });
+        l.call && l.of.is_none() && l.org == s.org && inside && (by(s) || !here)
+    }
+
+    fn rooms(&mut self, id: u64, call: u32, rooms: Vec<Vec<u32>>) {
+        if !self.leads(id, call) || self.family(call).count() > 1 {
+            return self.notice(id, "le stanze le apre chi ha cominciato la chiamata, una volta sola");
+        }
+        if !(1..=MAX_ROOMS).contains(&rooms.len()) {
+            return self.notice(id, "le stanze possono essere da 1 a 20");
+        }
+        let main = &self.shares[&call];
+        let (org, by, device) = (main.org.clone(), main.share.by.clone(), main.device.clone());
+        let (ticket, only, meeting) = (main.ticket.clone(), main.only.clone(), main.meeting.clone());
+        let mut moves = Vec::new();
+        for (n, people) in rooms.into_iter().enumerate() {
+            let number = self.number();
+            let l = Live {
+                of: Some(call),
+                ..Live::call(
+                    org.clone(),
+                    device.clone(),
+                    ticket.clone(),
+                    only.clone(),
+                    meeting.clone(),
+                    Share {
+                        id: number,
+                        by: by.clone(),
+                        title: format!("Stanza {}", n + 1),
+                        room: format!("call-{}", secret()),
+                        pin: secret(),
+                        guests: Vec::new(),
+                        control: Vec::new(),
+                    },
+                )
+            };
+            self.shares.insert(number, l);
+            let inside =
+                self.sessions.iter().filter(|(_, s)| s.joined.contains_key(&call) && people.contains(&s.me.id));
+            moves.extend(inside.map(|(id, _)| (*id, number)));
+        }
+        self.relocate(moves);
+    }
+
+    fn reunite(&mut self, id: u64, call: u32) {
+        if !self.leads(id, call) {
+            return self.notice(id, "le stanze le chiude chi ha cominciato la chiamata");
+        }
+        let rooms: Vec<u32> = self.shares.iter().filter(|(_, l)| l.of == Some(call)).map(|(id, _)| *id).collect();
+        let away = self.sessions.iter().filter(|(_, s)| rooms.iter().any(|r| s.joined.contains_key(r)));
+        let moves = away.map(|(id, _)| (*id, call)).collect();
+        self.relocate(moves);
+        rooms.iter().for_each(|r| _ = self.shares.remove(r));
+        self.refresh();
+    }
+
+    /// Sposta le persone. Microfono e webcam si richiudono: li riapre ognuno, sapendo chi ascolta.
+    fn relocate(&mut self, moves: Vec<(u64, u32)>) {
+        for (id, to) in &moves {
+            self.enter_call(*id, *to);
+        }
+        // Prima l'elenco, perché chi si sposta trovi la stanza nuova.
+        self.refresh();
+        for (id, share) in moves {
+            self.send(id, &Tell::Called { share });
+        }
     }
 
     /// Chi esce per ultimo chiude.
     fn if_empty(&mut self, call: u32) {
-        let inside = self.sessions.values().any(|s| s.joined.contains_key(&call) && guest_of(&s.me.tag).is_none());
-        if !inside && self.shares.get(&call).is_some_and(|l| l.call) {
-            self.hang_up(call);
+        let Some(l) = self.shares.get(&call).filter(|l| l.call) else { return };
+        let main = l.of.unwrap_or(call);
+        let all: Vec<u32> = self.family(main).map(|l| l.share.id).collect();
+        let staff = |s: &&Session| guest_of(&s.me.tag).is_none();
+        if !self.sessions.values().filter(staff).any(|s| all.iter().any(|c| s.joined.contains_key(c))) {
+            self.hang_up(main);
         }
     }
 
@@ -282,7 +529,10 @@ impl Inner {
                 (p.meeting.title.clone(), only)
             }
         };
-        let open = self.shares.values().find(|l| l.call && l.org == org && meeting.is_some() && l.meeting == meeting);
+        let open = self
+            .shares
+            .values()
+            .find(|l| l.call && l.of.is_none() && l.org == org && meeting.is_some() && l.meeting == meeting);
         let call = match open {
             Some(l) => l.share.id,
             None => {
@@ -297,22 +547,7 @@ impl Inner {
                     guests: Vec::new(),
                     control: Vec::new(),
                 };
-                let live = Live {
-                    org,
-                    device,
-                    key: secret(),
-                    ticket,
-                    only,
-                    link: None,
-                    call: true,
-                    meeting,
-                    within: None,
-                    empty: None,
-                    watching: HashMap::new(),
-                    live: true,
-                    since: Instant::now(),
-                    share,
-                };
+                let live = Live::call(org, device, ticket, only, meeting, share);
                 self.shares.insert(number, live);
                 number
             }
@@ -330,14 +565,257 @@ impl Inner {
 
     fn home(&mut self, org: &str, tag: &str) -> &mut Home {
         let at = self.homes.iter().position(|h| h.org == org && h.tag == tag).unwrap_or_else(|| {
-            self.homes.push(Home { org: org.into(), tag: tag.into(), ..Home::default() });
+            self.homes.push(Home { org: org.into(), tag: tag.into(), since: now(), ..Home::default() });
             self.homes.len() - 1
         });
         &mut self.homes[at]
     }
 
     fn saved(&self) -> Saved {
-        Saved { homes: self.homes.clone(), meetings: self.meetings.clone() }
+        Saved {
+            homes: self.homes.clone(),
+            meetings: self.meetings.clone(),
+            circles: self.circles.clone(),
+            later: self.later.clone(),
+        }
+    }
+
+    fn circle(&self, org: &str, tag: &str, id: &str) -> Option<&Circle> {
+        self.circles.iter().find(|c| c.org == org && c.group.id == id && c.group.has(tag))
+    }
+
+    /// Chi legge quello che `me` scrive a `to`, compreso lui. None se non può scrivere lì.
+    fn readers(&self, org: &str, me: &str, to: &str) -> Option<Vec<&Home>> {
+        let all = self.homes.iter().filter(|h| h.org == org);
+        Some(match to {
+            EVERYONE => all.collect(),
+            g if is_group(g) => {
+                let c = self.circle(org, me, g)?;
+                all.filter(|h| c.group.has(&h.tag)).collect()
+            }
+            p => {
+                let two: Vec<_> = all.filter(|h| h.tag == p || h.tag == me).collect();
+                two.iter().any(|h| h.tag == p).then_some(two)?
+            }
+        })
+    }
+
+    /// Basta che lo voglia uno di quelli che ci sono dentro.
+    fn wanted(rule: Rule, wants: fn(&Wishes, &str) -> bool, me: &str, to: &str, readers: &[&Home]) -> bool {
+        let person = to != EVERYONE && !is_group(to);
+        rule == Rule::On
+            || rule == Rule::Choice
+                && readers.iter().any(|h| wants(&h.wishes, if person && h.tag != me { me } else { to }))
+    }
+
+    fn kept(&self, me: &str, to: &str, readers: &[&Home]) -> bool {
+        Self::wanted(self.rules.history, Wishes::keeps, me, to, readers)
+    }
+
+    /// Quello che è di tutti resta leggibile da chi arriva dopo, salvo regola del server.
+    fn sealed(&self, org: &str, me: &str, to: &str, readers: &[&Home]) -> bool {
+        let open = to == EVERYONE || self.circle(org, me, to).is_some_and(|c| c.group.members.is_empty());
+        let rule = if open && self.rules.seal == Rule::Choice { Rule::Off } else { self.rules.seal };
+        Self::wanted(rule, Wishes::seals, me, to, readers)
+    }
+
+    fn office(&self, s: &Session, homes: &HashMap<(&str, &str), &Home>) -> Office {
+        let Some(mine) = homes.get(&(s.org.as_str(), s.me.tag.as_str())) else { return Office::default() };
+        let me = s.me.tag.as_str();
+        let circles = self.circles.iter().filter(|c| c.org == s.org && c.group.has(me));
+        let groups: Vec<Group> = circles.map(|c| c.group.clone()).collect();
+        let (mut kept, mut sealed) = (Vec::new(), Vec::new());
+        let mut look = |to: &str, readers: &[&Home]| {
+            if self.kept(me, to, readers) {
+                kept.push(to.to_string());
+            }
+            if self.sealed(&s.org, me, to, readers) {
+                sealed.push(to.to_string());
+            }
+        };
+        let team: Vec<&Home> = self.homes.iter().filter(|h| h.org == s.org).collect();
+        look(EVERYONE, &team);
+        for g in &groups {
+            let inside: Vec<&Home> = team.iter().filter(|h| g.has(&h.tag)).copied().collect();
+            look(&g.id, &inside);
+        }
+        team.iter().filter(|h| h.tag != me).for_each(|h| look(&h.tag, &[mine, h]));
+        Office {
+            rules: self.rules,
+            mine: mine.wishes.clone(),
+            cards: Vec::new(),
+            groups,
+            kept,
+            sealed,
+            read: mine.read.clone(),
+            email: s.email.is_some(),
+            admin: self.desk && s.rank > Rank::Member,
+        }
+    }
+
+    fn notice(&mut self, id: u64, message: &str) {
+        self.send(id, &Tell::Notice { message: message.into() });
+    }
+
+    /// Le riunioni che si ripetono, finite da un po', passano alla volta dopo.
+    fn advance(&mut self, now: u64) {
+        let busy: Vec<String> = self.shares.values().filter_map(|l| l.meeting.clone()).collect();
+        let mut moved = false;
+        for p in self.meetings.iter_mut().filter(|p| !busy.contains(&p.meeting.id)) {
+            while p.meeting.end() + 600 < now && again(&mut p.meeting).is_some() {
+                moved = true;
+            }
+        }
+        if moved {
+            self.dirty = true;
+            self.refresh();
+        }
+    }
+
+    /// Crea o cambia un gruppo.
+    fn group(&mut self, id: u64, g: Group) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
+        let (org, me) = (s.org.clone(), s.me.tag.clone());
+        let name = clean(&g.name, 60);
+        if name.is_empty() {
+            return self.notice(id, "scrivi un nome per il gruppo");
+        }
+        let known = |t: &String| self.homes.iter().any(|h| h.org == org && h.tag == *t);
+        let mut members: Vec<String> = g.members.into_iter().filter(known).collect();
+        if !members.is_empty() {
+            members.push(me.clone());
+            members.sort();
+            members.dedup();
+        }
+        if members.len() > MAX_MEMBERS {
+            return self.notice(id, "troppe persone per un gruppo: crea un canale aperto a tutti");
+        }
+        let at = now();
+        if g.id.is_empty() {
+            if self.circles.iter().filter(|c| c.org == org).count() >= MAX_GROUPS {
+                return self.notice(id, "ci sono già troppi gruppi");
+            }
+            let since = members.iter().map(|m| (m.clone(), at)).collect();
+            let group = Group { id: format!("g{}", secret()), name, by: me, members };
+            self.circles.push(Circle { org, group, since });
+        } else {
+            let mine = |c: &&mut Circle| c.org == org && c.group.id == g.id && c.group.by == me;
+            let Some(c) = self.circles.iter_mut().find(mine) else {
+                return self.notice(id, "può cambiarlo solo chi lo ha creato");
+            };
+            // Un canale aperto non diventa segreto, né il contrario: chi ha già letto ha letto.
+            if c.group.members.is_empty() != members.is_empty() {
+                return self.notice(id, "un canale resta aperto e un gruppo resta chiuso: creane uno nuovo");
+            }
+            c.since.retain(|t, _| members.contains(t));
+            members.iter().for_each(|m| _ = c.since.entry(m.clone()).or_insert(at));
+            (c.group.name, c.group.members) = (name, members);
+        }
+        self.dirty = true;
+        self.refresh();
+    }
+
+    fn quit(&mut self, id: u64, group: &str) {
+        let Some(s) = self.sessions.get(&id) else { return };
+        let (org, me) = (s.org.clone(), s.me.tag.clone());
+        let Some(at) = self.circles.iter().position(|c| c.org == org && c.group.id == group && c.group.has(&me)) else {
+            return;
+        };
+        let g = &mut self.circles[at];
+        if g.group.by == me {
+            self.circles.remove(at);
+        } else if !g.group.members.is_empty() {
+            g.group.members.retain(|m| *m != me);
+            g.since.remove(&me);
+        }
+        self.dirty = true;
+        self.refresh();
+    }
+
+    /// Le mie preferenze, la mia chiave, il mio stato, fin dove ho letto.
+    fn mine(&mut self, id: u64, a: Ask) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
+        let (org, me, email) = (s.org.clone(), s.me.tag.clone(), s.email.clone());
+        let mail = self.rules.mail;
+        let short = |v: &[String]| v.len() <= 1000 && v.iter().all(|k| k.len() <= 64);
+        let h = self.home(&org, &me);
+        match a {
+            Ask::Prefer { mut wishes } if [&wishes.keep, &wishes.seal, &wishes.mute].into_iter().all(|v| short(v)) => {
+                wishes.mail = wishes.mail.filter(|_| mail && email.is_some()).map(|m| m.clamp(1, 24 * 60));
+                h.email = email.filter(|_| wishes.mail.is_some());
+                h.wishes = wishes;
+            }
+            Ask::Key { key, replace } => {
+                let fine = key.len() == 86 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if !fine || h.key == key || !(replace || h.key.is_empty()) {
+                    return;
+                }
+                h.key = key;
+            }
+            Ask::Status { status, note } => (h.status, h.note) = (status, clean(&note, 80)),
+            Ask::Read { with, at } if with.len() <= 64 && at <= now() + DAY * 1000 => {
+                let old = h.read.entry(with).or_default();
+                if *old >= at {
+                    return;
+                }
+                *old = at;
+                if h.read.len() > 5000 {
+                    h.read.clear();
+                }
+                self.due.remove(&(org, me));
+            }
+            _ => return,
+        }
+        self.dirty = true;
+        self.refresh();
+    }
+
+    fn typing(&mut self, id: u64, to: &str) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
+        let me = s.me.tag.clone();
+        let Some(readers) = self.readers(&s.org, &me, to) else { return };
+        let tags: HashSet<&str> = readers.iter().map(|h| h.tag.as_str()).filter(|t| *t != me).collect();
+        let with = if to == EVERYONE || is_group(to) { to.to_string() } else { me.clone() };
+        let m = text(&Tell::Typing { with, by: Contact { tag: me, name: s.me.name.clone() } });
+        for o in self.sessions.values().filter(|o| o.org == s.org && o.kind == Kind::Window && o.chat.is_some()) {
+            // Se la coda è piena non importa: non è un messaggio.
+            if tags.contains(o.me.tag.as_str()) && o.tx.capacity() > QUEUE / 2 {
+                let _ = o.tx.try_send(m.clone());
+            }
+        }
+    }
+
+    /// Chi ha chiesto un avviso per posta e adesso non c'è.
+    fn remind(&mut self, org: &str, me: &Contact, to: &str, body: &Body) {
+        if !body.letter() || !self.rules.mail {
+            return;
+        }
+        let named = match body {
+            Body::Text { mentions, .. } => mentions.clone(),
+            _ => Vec::new(),
+        };
+        let open = to == EVERYONE || self.circle(org, &me.tag, to).is_some_and(|c| c.group.members.is_empty());
+        let here: HashSet<&str> = self
+            .sessions
+            .values()
+            .filter(|s| s.org == org && s.kind == Kind::Window)
+            .map(|s| s.me.tag.as_str())
+            .collect();
+        let Some(readers) = self.readers(org, &me.tag, to) else { return };
+        let away: Vec<(String, u32)> = readers
+            .iter()
+            .filter(|h| h.tag != me.tag && h.email.is_some() && !here.contains(h.tag.as_str()))
+            // Dove scrivono tutti, solo se è nominato.
+            .filter(|h| !open || named.iter().any(|n| *n == h.tag || n == EVERYONE))
+            .filter_map(|h| Some((h.tag.clone(), h.wishes.mail?)))
+            .collect();
+        for (tag, minutes) in away {
+            let at = Instant::now() + self.minute * minutes;
+            let d = self.due.entry((org.into(), tag)).or_insert(Due { at, from: BTreeSet::new(), sent: false });
+            if d.from.len() < 10 {
+                d.from.insert(me.name.clone());
+            }
+        }
     }
 
     /// Un client che non legge più viene scollegato: rientrerà con lo stato aggiornato.
@@ -373,8 +851,14 @@ impl Inner {
             for (share, here) in &s.joined {
                 let list = guests.entry(*share).or_default();
                 match list.iter_mut().find(|g| g.person == s.me.id) {
-                    Some(g) => (g.mic, g.recording) = (g.mic | here.mic, g.recording | here.recording),
-                    None => list.push(Guest { person: s.me.id, mic: here.mic, recording: here.recording }),
+                    Some(g) => {
+                        (g.mic, g.recording) = (g.mic | here.mic, g.recording | here.recording);
+                        (g.hand, g.cam) = (g.hand | here.hand, g.cam | here.cam);
+                    }
+                    None => {
+                        let Here { mic, recording, hand, cam } = *here;
+                        list.push(Guest { person: s.me.id, mic, recording, hand, cam })
+                    }
                 }
             }
         }
@@ -385,7 +869,7 @@ impl Inner {
             // Anche chi guarda senza dirlo deve comparire.
             for p in l.watching.keys() {
                 if !g.iter().any(|g| g.person == *p) {
-                    g.push(Guest { person: *p, mic: false, recording: false });
+                    g.push(Guest { person: *p, mic: false, recording: false, hand: false, cam: false });
                 }
             }
             g.sort_by_key(|g| g.person);
@@ -411,6 +895,14 @@ impl Inner {
         for h in &self.homes {
             contacts.entry(&h.org).or_default().push(Contact { tag: h.tag.clone(), name: h.name.clone() });
         }
+        let homes: HashMap<_, _> = self.homes.iter().map(|h| ((h.org.as_str(), h.tag.as_str()), h)).collect();
+        let mut cards: HashMap<&str, Vec<Card>> = HashMap::new();
+        for h in &self.homes {
+            let c = Card { tag: h.tag.clone(), status: h.status, note: h.note.clone(), key: h.key.clone() };
+            cards.entry(&h.org).or_default().push(c);
+        }
+        let cards: HashMap<&str, String> =
+            cards.into_iter().map(|(o, cards)| (o, json(&Tell::Cards { cards }))).collect();
         contacts.values_mut().for_each(|c| c.sort_by_key(|c| (c.name.to_lowercase(), c.tag.clone())));
         let mut updates = Vec::new();
         for (id, s) in &self.sessions {
@@ -440,13 +932,16 @@ impl Inner {
                             name: name(g.person),
                             mic: g.mic,
                             recording: g.recording,
+                            hand: g.hand,
+                            cam: g.cam,
                         });
                         Call {
                             id: l.share.id,
                             title: l.share.title.clone(),
                             by: l.share.by.clone(),
                             meeting: l.meeting.clone(),
-                            ring: l.meeting.is_none() && !l.only.is_empty(),
+                            ring: l.of.is_none() && l.meeting.is_none() && !l.only.is_empty(),
+                            of: l.of,
                             people: people.collect(),
                         }
                     })
@@ -463,6 +958,13 @@ impl Inner {
                 if s.kind == Kind::Window {
                     let contacts = contacts.get(s.org.as_str()).cloned().unwrap_or_default();
                     out.push(json(&Tell::Contacts { contacts }));
+                    // Prima le chiavi, poi chi le deve usare.
+                    out.extend(cards.get(s.org.as_str()).cloned());
+                    out.push(json(&Tell::Office { office: Box::new(self.office(s, &homes)) }));
+                    let mine = self.later.iter().filter(|p| p.org == s.org && p.said.from.tag == s.me.tag);
+                    let mut list: Vec<Said> = mine.map(|p| p.said.clone()).collect();
+                    list.sort_by_key(|s| s.at);
+                    out.push(json(&Tell::Later { list }));
                 }
             }
             if s.kind == Kind::Agent {
@@ -478,12 +980,18 @@ impl Inner {
                 out.push(people[s.org.as_str()].clone());
             }
             out.push(json(&Tell::Shares { shares }));
-            let now = out.concat();
-            if now != s.sent {
-                if out.into_iter().any(|m| s.tx.try_send(Message::text(m)).is_err()) {
+            if out != s.sent {
+                let same = out.len() == s.sent.len();
+                let new = |i: &usize| !same || out[*i] != s.sent[*i];
+                // Chi c'è e chi trasmette vanno sempre insieme alle chiamate.
+                let first = (0..out.len()).find(new).unwrap_or(0);
+                let calls = out[first].starts_with("{\"t\":\"calls\"");
+                let last = out.len() - 1;
+                let all = (0..out.len()).filter(|i| new(i) || calls && *i == last);
+                if all.into_iter().any(|i| s.tx.try_send(Message::text(out[i].clone())).is_err()) {
                     dead.push(*id);
                 }
-                updates.push((*id, now));
+                updates.push((*id, out));
             }
         }
         for (id, now) in updates {
@@ -512,6 +1020,8 @@ impl Inner {
             Ask::Leave { .. }
                 | Ask::Mic { on: false, .. }
                 | Ask::Recording { .. }
+                | Ask::Hand { on: false, .. }
+                | Ask::Camera { on: false, .. }
                 | Ask::OpenLink { on: false, .. }
                 | Ask::Point { .. }
                 | Ask::Input { .. }
@@ -523,7 +1033,14 @@ impl Inner {
         // Un ospite ascolta, guarda, parla e indica.
         let allowed = matches!(
             ask,
-            Ask::Join { .. } | Ask::Leave { .. } | Ask::Mic { .. } | Ask::Point { .. } | Ask::Draw { .. }
+            Ask::Join { .. }
+                | Ask::Leave { .. }
+                | Ask::Mic { .. }
+                | Ask::Hand { .. }
+                | Ask::Camera { .. }
+                | Ask::Board { op: Op::Add { .. } | Op::Undo { .. }, .. }
+                | Ask::Point { .. }
+                | Ask::Draw { .. }
         );
         if !allowed && self.sessions.get(&id).is_some_and(|s| guest_of(&s.me.tag).is_some()) {
             return;
@@ -576,6 +1093,8 @@ impl Inner {
                     call: false,
                     meeting,
                     within,
+                    of: None,
+                    board: Board::default(),
                     empty: None,
                     watching: HashMap::new(),
                     live: false,
@@ -614,6 +1133,44 @@ impl Inner {
                 self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().recording = on;
                 self.refresh();
             }
+            Ask::Hand { share, on } if s.joined.get(&share).is_some_and(|h| h.hand != on) => {
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().hand = on;
+                self.refresh();
+            }
+            Ask::Camera { share, on } if s.joined.get(&share).is_some_and(|h| h.cam != on) => {
+                let used = self.shares.get(&share).map_or(0, |l| l.share.guests.iter().filter(|g| g.cam).count());
+                if on && used >= MAX_CAMERAS {
+                    return self.notice(id, "ci sono già troppe webcam accese");
+                }
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().cam = on;
+                self.refresh();
+            }
+            Ask::Rooms { share, rooms } => self.rooms(id, share, rooms),
+            Ask::Reunite { share } => self.reunite(id, share),
+            Ask::Board { share, op } if joined(&share) => {
+                let Some(l) = self.shares.get_mut(&share).filter(|l| l.call) else { return };
+                match l.board.accept(op, me.id) {
+                    Ok(Some(op)) => {
+                        for to in self.members(share) {
+                            self.send(to, &Tell::Board { share, op: op.clone() });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.notice(id, &e),
+                }
+            }
+            Ask::NotLater { id: said } => {
+                let (org, before) = (s.org.clone(), self.later.len());
+                self.later.retain(|p| p.org != org || p.said.from.tag != me.tag || p.said.id != said);
+                if self.later.len() != before {
+                    self.dirty = true;
+                    self.refresh();
+                }
+            }
+            Ask::Group { group } => self.group(id, group),
+            Ask::Quit { group } => self.quit(id, &group),
+            Ask::Typing { to } => self.typing(id, &to),
+            a @ (Ask::Prefer { .. } | Ask::Key { .. } | Ask::Status { .. } | Ask::Read { .. }) => self.mine(id, a),
             Ask::AskVoice { share, person } if joined(&share) => {
                 for to in self.members(share) {
                     if self.sessions.get(&to).is_some_and(|s| s.me.id == person) {
@@ -676,7 +1233,24 @@ impl Inner {
         }
     }
 
-    fn voice(&self, id: u64, data: &[u8]) {
+    fn camera(&mut self, id: u64, v: Voice, jpeg: &[u8]) {
+        let Some(s) = self.sessions.get_mut(&id) else { return };
+        if s.shot.elapsed() < Duration::from_millis(25) || !s.joined.get(&v.share).is_some_and(|h| h.cam) {
+            return;
+        }
+        s.shot = Instant::now();
+        let out = Bytes::from(pack_camera(Voice { by: s.me.id, ..v }, jpeg));
+        for (to, o) in &self.sessions {
+            if *to != id && o.joined.contains_key(&v.share) && o.tx.capacity() > QUEUE - CAMERA_QUEUE {
+                let _ = o.tx.try_send(Message::Binary(out.clone()));
+            }
+        }
+    }
+
+    fn sound(&mut self, id: u64, data: &[u8]) {
+        if let Ok((v, jpeg)) = unpack_camera(data) {
+            return self.camera(id, v, jpeg);
+        }
         let Ok((v, opus)) = unpack_voice(data) else { return };
         let Some(s) = self.sessions.get(&id).filter(|s| s.joined.get(&v.share).is_some_and(|h| h.mic)) else { return };
         let out = Bytes::from(pack_voice(Voice { by: s.me.id, ..v }, opus));
@@ -706,30 +1280,61 @@ impl Team {
                 Saved::default()
             }
         };
+        let past = if cfg.oidc.is_some() && cfg.history != Rule::Off { Past::new(cfg) } else { None };
+        let rules = Rules {
+            history: if past.is_some() { cfg.history } else { Rule::Off },
+            days: cfg.days,
+            seal: cfg.encryption,
+            guests: cfg.guests,
+            mail: mail.is_some(),
+        };
+        if cfg.oidc.is_some() && cfg.history == Rule::On && past.is_none() {
+            eprintln!("HISTORY=on richiede DATA o S3_ENDPOINT: la cronologia resta spenta");
+        }
+        let admin = cfg.oidc.as_ref().zip(cfg.zitadel.as_ref());
         Self {
             verifier,
+            past: past.map(Arc::new),
             recheck: cfg.recheck,
             linger: cfg.linger,
             post: Post::new(cfg.amqp.as_ref().map(|a| a.0.as_str())),
             files: Files::new(cfg.data.as_ref(), cfg.max_file),
             mail: mail.map(Arc::new),
+            admin: admin.map(|(o, z)| Admin::new(o, z.clone(), cfg.data.as_ref())),
             data: cfg.data.clone(),
             saving: Mutex::default(),
             boot: secret(),
-            inner: Mutex::new(Inner { homes: saved.homes, meetings: saved.meetings, ..Inner::default() }),
+            inner: Mutex::new(Inner {
+                homes: saved.homes,
+                meetings: saved.meetings,
+                circles: saved.circles,
+                later: saved.later,
+                rules,
+                minute: cfg.minute,
+                desk: admin.is_some(),
+                ..Inner::default()
+            }),
         }
     }
 
     /// Scrive caselle e riunioni. Tutto o niente, uno alla volta e sempre l'ultima versione.
     fn save(self: &Arc<Self>) {
-        let Some(dir) = self.data.clone() else { return };
         let team = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _one = team.saving.lock().unwrap();
-            let all = serde_json::to_vec(&team.inner.lock().unwrap().saved()).unwrap();
+        tokio::task::spawn_blocking(move || team.write());
+    }
+
+    fn write(&self) {
+        let Some(dir) = &self.data else { return };
+        {
+            let _one = self.saving.lock().unwrap();
+            let all = {
+                let mut i = self.inner.lock().unwrap();
+                i.dirty = false;
+                serde_json::to_vec(&i.saved()).unwrap()
+            };
             let tmp = dir.join("team.json.nuovo");
             let write = || {
-                std::fs::create_dir_all(&dir)?;
+                std::fs::create_dir_all(dir)?;
                 let mut o = std::fs::File::options();
                 o.write(true).create(true).truncate(true);
                 #[cfg(unix)]
@@ -740,7 +1345,74 @@ impl Team {
             if let Err(e) = write() {
                 eprintln!("team.json non si salva: {e}");
             }
-        });
+        }
+    }
+
+    /// Prima di spegnersi.
+    pub async fn close(&self) {
+        if self.inner.lock().unwrap().dirty {
+            self.write();
+        }
+        if let Some(p) = &self.past {
+            p.flush().await;
+        }
+    }
+
+    /// Un allegato tenuto con la cronologia. Il suo nome lo sa solo chi ha ricevuto il messaggio.
+    pub async fn kept_file(&self, pass: &str, id: &str) -> Option<(u64, axum::body::Body)> {
+        let org = {
+            let i = self.inner.lock().unwrap();
+            let t = i.tickets.get(pass).filter(|t| t.valid(self.linger) && guest_of(&t.me.tag).is_none())?;
+            short_hash(&t.org)
+        };
+        self.past.as_ref()?.file(&org, id).await
+    }
+
+    /// La conversazione conservata, e da quando questa persona può leggerla.
+    fn story(&self, id: u64, with: &str) -> Result<(String, u64), String> {
+        let mut i = self.inner.lock().unwrap();
+        if !i.afford(id) {
+            return Err("troppe richieste insieme".into());
+        }
+        let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;
+        let (org, me) = (&s.org, &s.me.tag);
+        i.readers(org, me, with).ok_or("questa conversazione non c'è")?;
+        let home = i.homes.iter().find(|h| h.org == *org && h.tag == *me).map_or(0, |h| h.since);
+        let since = match i.circle(org, me, with) {
+            Some(c) if !c.group.members.is_empty() => c.since.get(me).copied().unwrap_or(home),
+            _ => home,
+        };
+        Ok((conversation(org, me, with), since))
+    }
+
+    async fn past(&self, id: u64, with: String, before: u64) -> Tell {
+        let get = async {
+            let (conv, since) = self.story(id, &with)?;
+            match &self.past {
+                Some(p) => p.page(&conv, before, since).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        match get.await {
+            Ok((said, more)) => Tell::Past { with, said, more },
+            Err(message) => Tell::Notice { message },
+        }
+    }
+
+    async fn purge(&self, id: u64, with: &str) -> Result<(), String> {
+        let (conv, _) = self.story(id, with)?;
+        let shared = {
+            let i = self.inner.lock().unwrap();
+            let me = i.sessions.get(&id).map(|s| s.me.tag.clone()).unwrap_or_default();
+            with == EVERYONE || is_group(with) && !i.circles.iter().any(|c| c.group.id == with && c.group.by == me)
+        };
+        if shared {
+            return Err("può cancellarla solo chi ha creato il gruppo".into());
+        }
+        match &self.past {
+            Some(p) => p.purge(&conv).await,
+            None => Ok(()),
+        }
     }
 
     /// Apre la posta di una sessione e restituisce la sua casella.
@@ -752,7 +1424,14 @@ impl Team {
         let name = mailbox(&org, &me.tag, if keeps { &s.device } else { "" });
         let pass = s.ticket.clone();
         let today = now() / 1000;
+        let (email, window) = (s.email.clone(), s.kind == Kind::Window);
+        if window {
+            i.due.remove(&(org.clone(), me.tag.clone()));
+        }
         let h = i.home(&org, &me.tag);
+        if h.wishes.mail.is_some() {
+            h.email = email;
+        }
         let mut new = h.name != me.name;
         h.name = me.name;
         // Un computer sparito da un mese non ha più una casella.
@@ -783,44 +1462,104 @@ impl Team {
         s.kind == Kind::Window || !i.sessions.values().any(window)
     }
 
-    /// Prepara un messaggio, e dice in quali caselle va messo.
-    fn say(&self, id: u64, said: String, to: String, body: Body) -> Result<(Said, Vec<String>), String> {
-        let fine = match &body {
-            Body::Text { text } => !text.trim().is_empty() && text.chars().count() <= MAX_MESSAGE_CHARS,
-            Body::File { name, file, .. } => !name.is_empty() && name.len() <= 255 && file.len() == 32,
-            Body::React { to, emoji } => to.len() <= 64 && emoji.len() <= 32,
-            Body::Seen { ids, .. } => ids.len() <= 200 && ids.iter().all(|i| i.len() <= 64),
-        };
-        if !fine || said.is_empty() || said.len() > 64 {
-            return Err("messaggio non valido".into());
-        }
+    /// Prepara un messaggio, e dice in quali caselle va messo e se va conservato.
+    fn say(&self, id: u64, said: String, to: String, body: Body) -> Result<Letter, String> {
+        proper(&said, &body)?;
         let mut i = self.inner.lock().unwrap();
         if !i.afford(id) {
             return Err("troppi messaggi insieme: aspetta un momento".into());
         }
         let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;
         let own = mailbox(&s.org, &s.me.tag, if s.chat == Some(true) { &s.device } else { "" });
-        let known = i.homes.iter().any(|h| h.org == s.org && h.tag == to);
-        if to != EVERYONE && !known {
-            return Err("questa persona non è nel team".into());
+        let (org, from) = (s.org.clone(), Contact { tag: s.me.tag.clone(), name: s.me.name.clone() });
+        self.letter(&mut i, &org, &own, Said { id: said, from, to, at: now(), body })
+    }
+
+    /// Mette da parte un messaggio per dopo.
+    fn later(&self, id: u64, said: String, to: String, body: Body, at: u64) -> Result<(), String> {
+        proper(&said, &body)?;
+        if !body.letter() || body.file().is_some() {
+            return Err("si possono programmare solo messaggi scritti e sondaggi".into());
         }
+        if at < now() || at > now() + 366 * DAY * 1000 {
+            return Err("scegli un momento da adesso a un anno".into());
+        }
+        let mut i = self.inner.lock().unwrap();
+        if !i.afford(id) {
+            return Err("troppi messaggi insieme: aspetta un momento".into());
+        }
+        let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;
+        let (org, from) = (s.org.clone(), Contact { tag: s.me.tag.clone(), name: s.me.name.clone() });
+        i.readers(&org, &from.tag, &to).ok_or("questa conversazione non c'è")?;
+        i.later.retain(|p| p.org != org || p.said.from.tag != from.tag || p.said.id != said);
+        if i.later.iter().filter(|p| p.org == org && p.said.from.tag == from.tag).count() >= MAX_LATER {
+            return Err("hai già troppi messaggi programmati".into());
+        }
+        i.later.push(Pending { org, said: Said { id: said, from, to, at, body } });
+        i.dirty = true;
+        i.refresh();
+        Ok(())
+    }
+
+    /// I messaggi programmati da mandare adesso.
+    fn ripe(&self) -> Vec<(String, Letter)> {
+        let mut i = self.inner.lock().unwrap();
+        let (ready, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut i.later).into_iter().partition(|p| p.said.at <= now());
+        i.later = rest;
+        if ready.is_empty() {
+            return Vec::new();
+        }
+        i.dirty = true;
+        let mut out = Vec::new();
+        for Pending { org, said } in ready {
+            let said = Said { at: now(), ..said };
+            // Nessuna casella esclusa: chi l'ha scritto lo ritrova anche qui.
+            match self.letter(&mut i, &org, "", said.clone()) {
+                Ok(l) => out.push((org, l)),
+                Err(e) => {
+                    let me = said.from.tag.clone();
+                    let body = Body::text(format!("Un messaggio programmato non è partito: {e}."));
+                    let note = Said { id: secret(), to: me, body, ..said };
+                    out.extend(self.letter(&mut i, &org, "", note).ok().map(|l| (org, l)));
+                }
+            }
+        }
+        i.refresh();
+        out
+    }
+
+    fn letter(&self, i: &mut Inner, org: &str, own: &str, said: Said) -> Result<Letter, String> {
+        let (me, to, body) = (said.from.tag.as_str(), said.to.as_str(), &said.body);
+        let gone = if is_group(to) { "questo gruppo non c'è più" } else { "questa persona non è nel team" };
+        let readers = i.readers(org, me, to).ok_or(gone)?;
+        let quiet = matches!(body, Body::Seen { .. } | Body::Delete { .. } | Body::Pin { .. });
+        let locked = matches!(body, Body::Sealed(_));
+        if locked && i.rules.seal == Rule::Off {
+            return Err("questo server non accetta messaggi cifrati".into());
+        }
+        // Le note a sé stessi non le deve proteggere nessun altro.
+        if !quiet && !locked && to != me && i.sealed(org, me, to, &readers) {
+            return Err("questa conversazione è cifrata: attiva la cifratura nelle impostazioni".into());
+        }
+        let kept = i.kept(me, to, &readers).then(|| conversation(org, me, to));
         let mut boxes = HashSet::new();
-        for h in i.homes.iter().filter(|h| h.org == s.org && (to == EVERYONE || h.tag == to || h.tag == s.me.tag)) {
+        for h in readers {
             boxes.extend(h.boxes.keys().cloned());
             let browser = i.sessions.values().any(|o| o.chat == Some(false) && o.org == h.org && o.me.tag == h.tag);
             if browser || h.boxes.is_empty() {
                 boxes.insert(mailbox(&h.org, &h.tag, ""));
             }
         }
-        boxes.remove(&own);
+        boxes.remove(own);
         let boxes: Vec<String> = boxes.into_iter().collect();
-        if let Body::File { file, .. } = &body {
-            if !self.files.hold(file, &own, &boxes) {
-                return Err("il file non è arrivato al server".into());
-            }
-        }
-        let from = Contact { tag: s.me.tag.clone(), name: s.me.name.clone() };
-        Ok((Said { id: said, from, to, at: now(), body }, boxes))
+        let file = match body.file() {
+            Some(f) if !self.files.hold(f, own, &boxes) => return Err("il file non è arrivato al server".into()),
+            Some(f) => self.files.path(f).map(|p| (short_hash(org), f.to_string(), p)),
+            None => None,
+        };
+        i.remind(org, &said.from, to, body);
+        Ok(Letter { said, boxes, kept, file })
     }
 
     /// La casella di chi ha questo PIN personale, per i file.
@@ -837,6 +1576,27 @@ impl Team {
         } else {
             vec![browser]
         }
+    }
+
+    /// Gli avvisi per posta da mandare adesso: indirizzo e chi ha scritto.
+    fn overdue(&self) -> Vec<(String, Vec<String>)> {
+        let mut i = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        let ready: Vec<_> = i
+            .due
+            .iter_mut()
+            .filter(|(_, d)| !d.sent && d.at <= Instant::now())
+            .map(|(k, d)| {
+                // Uno solo, finché non torna.
+                d.sent = true;
+                (k.clone(), d.from.iter().cloned().collect::<Vec<_>>())
+            })
+            .collect();
+        for ((org, tag), from) in ready {
+            let h = i.homes.iter().find(|h| h.org == org && h.tag == tag && h.wishes.mail.is_some());
+            out.extend(h.and_then(|h| h.email.clone()).map(|e| (e, from)));
+        }
+        out
     }
 
     /// Crea, cambia o annulla una riunione. Restituisce la posta da spedire.
@@ -857,7 +1617,11 @@ impl Team {
         if cancel {
             let mut m = i.meetings.remove(old.unwrap()).meeting;
             m.version += 1;
-            let call = i.shares.values().find(|l| l.call && l.meeting.as_ref() == Some(&m.id)).map(|l| l.share.id);
+            let call = i
+                .shares
+                .values()
+                .find(|l| l.call && l.of.is_none() && l.meeting.as_ref() == Some(&m.id))
+                .map(|l| l.share.id);
             call.into_iter().for_each(|c| i.hang_up(c));
             i.refresh();
             drop(i);
@@ -886,8 +1650,12 @@ impl Team {
             return Err("questo server non manda posta: usa il link".into());
         }
         let before = old.map(|o| i.meetings[o].meeting.clone());
-        // Chi è invitato per posta entra dal link: senza, l'invito non servirebbe.
-        let link = m.link.is_some() || !emails.is_empty();
+        let guests = i.rules.guests;
+        if m.link.is_some() && !guests {
+            return Err("questo server non accetta ospiti senza account".into());
+        }
+        // Chi è invitato per posta entra dal link, se gli ospiti sono ammessi.
+        let link = guests && (m.link.is_some() || !emails.is_empty());
         let link = link.then(|| before.as_ref().and_then(|b| b.link.clone()).unwrap_or_else(secret));
         let new = Meeting {
             id: before.as_ref().map_or_else(secret, |b| b.id.clone()),
@@ -900,6 +1668,9 @@ impl Team {
             emails,
             link,
             version: before.as_ref().map_or(0, |b| b.version + 1),
+            every: m.every,
+            offset: local(&m.zone, m.start).map_or(0, |z| z.offset().seconds()),
+            zone: local(&m.zone, m.start).map_or(String::new(), |_| m.zone),
         };
         if new.link.is_none() {
             i.dismiss(&new.id);
@@ -926,14 +1697,17 @@ impl Team {
         }
         let (org, call) = {
             let i = self.inner.lock().unwrap();
+            if !i.rules.guests {
+                return Err(("questo server non accetta ospiti: serve un account".into(), false));
+            }
             let right = |p: &&Planned| {
                 p.meeting.id == meeting && p.meeting.link.as_ref().is_some_and(|k| crate::room::same(k, pin))
             };
             let Some(p) = i.meetings.iter().find(right) else {
                 return Err(("questo link non vale più".into(), false));
             };
-            let call = i.shares.values().find(|l| l.call && l.meeting.as_deref() == Some(meeting));
-            let Some(l) = call.filter(|l| l.empty.is_none()) else {
+            let call = i.shares.values().find(|l| l.call && l.of.is_none() && l.meeting.as_deref() == Some(meeting));
+            let Some(l) = call.filter(|l| i.family(l.share.id).any(|l| l.empty.is_none())) else {
                 return Err(("la riunione non è ancora iniziata".into(), true));
             };
             if i.sessions.values().filter(|s| guest_of(&s.me.tag) == Some(meeting)).count() >= MAX_GUESTS {
@@ -942,7 +1716,15 @@ impl Team {
             (p.org.clone(), l.share.id)
         };
         let sub = format!("{GUEST}{meeting}-{:08x}", rand::random::<u32>());
-        let u = User { sub, name: format!("{name} (ospite)"), org, org_name: String::new(), expires: 0 };
+        let u = User {
+            sub,
+            name: format!("{name} (ospite)"),
+            org,
+            org_name: String::new(),
+            email: None,
+            expires: 0,
+            rank: Rank::Member,
+        };
         let id = self.enter(u, secret(), Kind::Window, tx);
         let mut i = self.inner.lock().unwrap();
         i.enter_call(id, call);
@@ -1012,6 +1794,62 @@ impl Team {
         i.refresh();
     }
 
+    /// Chi è stato disattivato o eliminato esce subito, senza aspettare il prossimo controllo.
+    fn changed(&self, c: Change) {
+        let mut i = self.inner.lock().unwrap();
+        let gone = match &c {
+            Change::Out { org, sub, .. } => (org, Some(tag(org, sub))),
+            Change::Gone { org } => (org, None),
+            Change::Rank { org, sub, admin } => {
+                let t = tag(org, sub);
+                for s in i.sessions.values_mut().filter(|s| s.org == *org && s.me.tag == t) {
+                    s.rank = if *admin { Rank::Admin.max(s.rank) } else { Rank::Member };
+                }
+                return i.refresh();
+            }
+        };
+        let hit = |org: &str, t: &str| org == gone.0 && gone.1.as_ref().is_none_or(|g| g == t);
+        let out: Vec<u64> = i.sessions.iter().filter(|(_, s)| hit(&s.org, &s.me.tag)).map(|(id, _)| *id).collect();
+        i.tickets.retain(|_, t| !hit(&t.org, &t.me.tag));
+        i.shares.retain(|_, l| l.call && gone.1.is_some() || !hit(&l.org, &l.share.by.tag));
+        out.into_iter().for_each(|id| i.forget(id));
+        if !matches!(c, Change::Out { forever: false, .. }) {
+            i.homes.retain(|h| !hit(&h.org, &h.tag));
+            i.later.retain(|l| !hit(&l.org, &l.said.from.tag));
+        }
+        if gone.1.is_none() {
+            i.circles.retain(|c| c.org != *gone.0);
+            i.meetings.retain(|m| m.org != *gone.0);
+        }
+        i.dirty = true;
+        i.refresh();
+    }
+
+    /// Prima si richiede a Zitadel chi è e cosa può fare, a ogni richiesta.
+    async fn admin(&self, a: &Access, act: Act) -> Tell {
+        let sorry = |message: String| Tell::Desk { desk: None, message, ok: false };
+        let Some(admin) = &self.admin else { return sorry("questo server non gestisce le persone".into()) };
+        let me = match a.verifier.user(&a.sub, a.expires, &a.token).await {
+            Ok(u) => u,
+            Err(Denied::Login(m) | Denied::Role(m) | Denied::Unavailable(m)) => return sorry(m),
+        };
+        // Eliminata un'organizzazione, si torna alla propria.
+        let org = if matches!(act, Act::RemoveCompany { .. }) { String::new() } else { act.org().to_string() };
+        let (message, ok) = match admin.act(&me, act).await {
+            Ok((m, change)) => {
+                if let Some(c) = change {
+                    self.changed(c);
+                }
+                (m, true)
+            }
+            Err(e) => (e, false),
+        };
+        match admin.desk(&me, &org).await {
+            Ok(d) => Tell::Desk { desk: Some(Box::new(d)), message, ok },
+            Err(e) => sorry(if message.is_empty() { e } else { message }),
+        }
+    }
+
     pub fn started(&self, room: &str) {
         let mut i = self.inner.lock().unwrap();
         if let Some(l) = i.shares.values_mut().find(|l| l.share.room == room && !l.live) {
@@ -1035,9 +1873,8 @@ impl Team {
         i.next += 1;
         let id = i.next;
         let n = i.ids.len() as u32 + 1;
-        let hash = ring::digest::digest(&ring::digest::SHA256, format!("{}\n{}", u.org, u.sub).as_bytes());
         // `expires` a zero lo mette solo `guest`: un accesso vero non può fingersi ospite, né il contrario.
-        let tag = if u.expires == 0 { u.sub.clone() } else { hex(&hash.as_ref()[..12]) };
+        let tag = if u.expires == 0 { u.sub.clone() } else { tag(&u.org, &u.sub) };
         let person = *i.ids.entry((u.org.clone(), u.sub)).or_insert(n);
         let me = Person { id: person, tag, name: u.name };
         let mut same: Vec<u64> =
@@ -1055,7 +1892,21 @@ impl Team {
         i.tickets.entry(ticket.clone()).or_insert_with(new).sessions += 1;
         let _ = tx.try_send(text(&Tell::Welcome { me: me.clone(), team: u.org_name }));
         let (joined, budget) = (HashMap::new(), (COSTLY_BURST, Instant::now()));
-        let s = Session { org: u.org, me, device, kind, tx, joined, sent: String::new(), ticket, budget, chat: None };
+        let s = Session {
+            org: u.org,
+            me,
+            device,
+            kind,
+            tx,
+            joined,
+            sent: Vec::new(),
+            ticket,
+            budget,
+            chat: None,
+            email: u.email,
+            rank: u.rank,
+            shot: Instant::now(),
+        };
         i.sessions.insert(id, s);
         i.refresh();
         id
@@ -1172,12 +2023,33 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                             let r = deliver(team, id, &said, to, body).await;
                             if !matches!(timeout(Duration::from_secs(10), sink.send(text(&r))).await, Ok(Ok(()))) { break }
                         }
+                        Ok(Ask::Later { id: said, to, body, at }) => {
+                            if let Err(e) = team.later(id, said, to, body, at) {
+                                team.inner.lock().unwrap().notice(id, &e);
+                            }
+                        }
+                        Ok(Ask::Past { with, before }) => {
+                            let r = team.past(id, with, before).await;
+                            if !matches!(timeout(Duration::from_secs(20), sink.send(text(&r))).await, Ok(Ok(()))) { break }
+                        }
+                        Ok(Ask::Admin { act }) => {
+                            let Some(a) = &access else { continue };
+                            let r = team.admin(a, act).await;
+                            if !matches!(timeout(Duration::from_secs(10), sink.send(text(&r))).await, Ok(Ok(()))) { break }
+                        }
+                        Ok(Ask::Purge { with }) => {
+                            let message = match team.purge(id, &with).await {
+                                Ok(()) => "Conversazione cancellata dal server.".into(),
+                                Err(e) => e,
+                            };
+                            team.inner.lock().unwrap().notice(id, &message);
+                        }
                         Ok(Ask::Plan { meeting }) => planned(team, id, meeting, false),
                         Ok(Ask::Cancel { meeting }) => planned(team, id, Meeting { id: meeting, ..Meeting::default() }, true),
                         Ok(a) => team.inner.lock().unwrap().handle(id, a),
                         Err(_) => {}
                     },
-                    Some(Ok(Message::Binary(b))) => team.inner.lock().unwrap().voice(id, &b),
+                    Some(Ok(Message::Binary(b))) => team.inner.lock().unwrap().sound(id, &b),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     _ => break,
                 }
@@ -1196,8 +2068,8 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                     if let Some(i) = &mut inbox { i.got(n).await }
                     continue;
                 };
-                if let Body::File { file, .. } = &said.body {
-                    files.insert(n, file.clone());
+                if let Some(file) = said.body.file() {
+                    files.insert(n, file.into());
                 }
                 text(&Tell::Said { n, said })
             }
@@ -1219,7 +2091,15 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                 let error = match a.verifier.user(&a.sub, a.expires, &a.token).await {
                     Err(Denied::Login(m)) => Tell::Error { message: m, again: true },
                     Err(Denied::Role(m)) => Tell::Error { message: m, again: false },
-                    _ => continue,
+                    Ok(u) => {
+                        let mut i = team.inner.lock().unwrap();
+                        if let Some(s) = i.sessions.get_mut(&id).filter(|s| s.rank != u.rank) {
+                            s.rank = u.rank;
+                            i.refresh();
+                        }
+                        continue;
+                    }
+                    Err(Denied::Unavailable(_)) => continue,
                 };
                 // Un token solo vecchio si rinnova: chi non ci riesce perde anche il video dopo `linger`.
                 if matches!(error, Tell::Error { again: false, .. }) {
@@ -1235,6 +2115,73 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
     }
 }
 
+/// Un messaggio pronto da consegnare.
+struct Letter {
+    said: Said,
+    boxes: Vec<String>,
+    /// Con che nome si conserva, se si conserva.
+    kept: Option<String>,
+    file: Option<(String, String, PathBuf)>,
+}
+
+/// I lavori da fare ogni tanto: salvare, mandare gli avvisi, buttare il vecchio.
+/// L'ora in quel fuso. None se il fuso non esiste.
+fn local(zone: &str, secs: u64) -> Option<jiff::ZonedDateTime> {
+    let fine = !zone.is_empty() && zone.len() <= 64;
+    let tz = fine.then(|| jiff::tz::TimeZone::get(zone).ok()).flatten()?;
+    Some(jiff::Timestamp::from_second(secs as i64).ok()?.to_zoned_datetime(tz))
+}
+
+/// Porta una riunione che si ripete alla prossima volta, alla stessa ora di chi l'ha creata.
+fn again(m: &mut Meeting) -> Option<()> {
+    let z = local(&m.zone, m.start).or_else(|| local("UTC", m.start))?;
+    let zero = jiff::civil::date(1970, 1, 1);
+    let day = m.every.after((z.date() - zero).get_days().into())?;
+    let (year, month, d) = video::chat::date(day);
+    let date = jiff::civil::Date::new(year as i16, month as i8, d as i8).ok()?;
+    let next = date.to_datetime(z.time()).to_zoned_datetime(z.time_zone().clone()).ok()?;
+    (m.start, m.offset) = (next.timestamp().as_second() as u64, next.offset().seconds());
+    Some(())
+}
+
+pub async fn chores(team: Arc<Team>) {
+    let mut tick = interval(Duration::from_secs(1));
+    let mut n = 0u64;
+    loop {
+        tick.tick().await;
+        if team.inner.lock().unwrap().dirty {
+            team.save();
+        }
+        if let Some(p) = &team.past {
+            p.flush().await;
+            if n.is_multiple_of(6 * 3600) {
+                p.sweep().await;
+            }
+        }
+        n += 1;
+        if n.is_multiple_of(30) {
+            team.inner.lock().unwrap().advance(now() / 1000);
+        }
+        for (org, l) in team.ripe() {
+            let said = l.said.clone();
+            if let Err(e) = post(&team, l).await {
+                // Si riprova tra un minuto: chi l'ha scritto non deve accorgersene.
+                eprintln!("messaggio programmato non consegnato: {e}");
+                let mut i = team.inner.lock().unwrap();
+                i.later.push(Pending { org, said: Said { at: now() + 60_000, ..said } });
+                i.dirty = true;
+            }
+        }
+        if let Some(mail) = &team.mail {
+            for (to, from) in team.overdue() {
+                if let Err(e) = mail.unread(&to, &from).await {
+                    eprintln!("avviso non spedito: {e}");
+                }
+            }
+        }
+    }
+}
+
 async fn next(inbox: &mut Option<Inbox>) -> Option<(u64, String)> {
     match inbox {
         Some(i) => i.next().await,
@@ -1243,19 +2190,31 @@ async fn next(inbox: &mut Option<Inbox>) -> Option<(u64, String)> {
 }
 
 /// "Spedito" si dice solo quando il messaggio è in tutte le caselle.
-async fn deliver(team: &Team, id: u64, said: &str, to: String, body: Body) -> Tell {
+async fn deliver(team: &Arc<Team>, id: u64, said: &str, to: String, body: Body) -> Tell {
     let fail = |message| Tell::Unsent { id: said.into(), message };
-    let (s, boxes) = match team.say(id, said.into(), to, body) {
-        Ok(r) => r,
-        Err(e) => return fail(e),
-    };
+    match team.say(id, said.into(), to, body) {
+        Ok(l) => post(team, l).await.unwrap_or_else(fail),
+        Err(e) => fail(e),
+    }
+}
+
+async fn post(team: &Arc<Team>, l: Letter) -> Result<Tell, String> {
+    let Letter { said: s, boxes, kept, file } = l;
+    let keep = kept.zip(team.past.clone());
+    if let (Some((_, past)), Some((org, id, path))) = (&keep, &file) {
+        // Prima di consegnarlo: appena lo hanno tutti, l'originale sparisce.
+        let _ = past.keep_file(org, id, path).await;
+    }
     let data = json(&s);
     for b in boxes {
-        if let Err(e) = team.post.put(&b, &data).await {
-            return fail(e);
-        }
+        team.post.put(&b, &data).await?;
     }
-    Tell::Sent { id: s.id, at: s.at }
+    let sent = Tell::Sent { id: s.id.clone(), at: s.at };
+    if let Some((conv, past)) = keep {
+        // Un S3 lento non deve far aspettare chi scrive.
+        tokio::spawn(async move { past.add(&conv, &s).await });
+    }
+    Ok(sent)
 }
 
 fn planned(team: &Arc<Team>, id: u64, m: Meeting, cancel: bool) {
@@ -1281,4 +2240,22 @@ fn planned(team: &Arc<Team>, id: u64, m: Meeting, cancel: bool) {
             ok,
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn le_nove_restano_le_nove() {
+        let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second() as u64;
+        // La domenica in mezzo comincia l'ora legale.
+        let start = at("2027-03-26T09:00:00+01:00");
+        let mut m = Meeting { start, every: Every::Workday, zone: "Europe/Rome".into(), ..Meeting::default() };
+        again(&mut m).unwrap();
+        assert_eq!((m.start, m.offset), (at("2027-03-29T09:00:00+02:00"), 7200));
+        m.every = Every::Never;
+        assert!(again(&mut m).is_none());
+        assert!(local("Marte/Olimpo", 0).is_none() && local("../../etc/passwd", 0).is_none());
+    }
 }

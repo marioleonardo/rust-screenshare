@@ -69,6 +69,48 @@ impl Drop for Camera {
     }
 }
 
+/// La webcam in una chiamata: immagini piccole, pronte da mandare. Si spegne quando si butta via.
+pub struct Feed {
+    pub camera: Arc<Camera>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Feed {
+    /// `size` dice altezza e immagini al secondo.
+    pub fn start(
+        id: &str,
+        size: impl Fn() -> (u32, u32) + Send + 'static,
+        mut send: impl FnMut(Vec<u8>) + Send + 'static,
+    ) -> Feed {
+        let (camera, stop) = (Arc::new(Camera::open(id)), Arc::new(AtomicBool::new(false)));
+        let (c, end) = (camera.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut seen = 0;
+            while !end.load(Relaxed) {
+                let (height, fps) = size();
+                std::thread::sleep(Duration::from_millis(1000 / fps.max(1) as u64));
+                let (Some(f), n) = c.last() else { continue };
+                if n == seen || end.load(Relaxed) {
+                    continue;
+                }
+                seen = n;
+                match video::camera(&f, height) {
+                    Ok(b) => send(b),
+                    Err(e) => log::warn!("webcam: {e}"),
+                }
+            }
+        });
+        Feed { camera, stop }
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        self.camera.shared.stop.store(true, Relaxed);
+    }
+}
+
 impl Shared {
     fn put(&self, f: Frame) {
         let mut l = self.last.lock().unwrap();

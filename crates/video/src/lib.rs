@@ -1,11 +1,15 @@
 //! Moduli di compressione e protocollo, condivisi da app desktop, relay e versione web.
 
+pub mod admin;
+pub mod board;
 pub mod chat;
 #[cfg(feature = "native")]
 mod ffmpeg;
 #[cfg(feature = "native")]
 mod h264;
+pub mod look;
 mod mjpeg;
+pub mod ogg;
 mod params;
 pub mod proto;
 pub mod stun;
@@ -193,4 +197,16 @@ pub fn psnr(a: &Frame, b: &Frame) -> f64 {
 /// Un'immagine JPEG qualsiasi, per esempio di una webcam.
 pub fn jpeg(data: &[u8]) -> Result<Frame> {
     mjpeg::open(data)
+}
+
+/// Un'immagine di webcam pronta da mandare in una chiamata.
+pub fn camera(f: &Frame, height: u32) -> Result<Vec<u8>> {
+    let f = f.clone().fit_height(height);
+    for quality in [60, 40, 20] {
+        let b = mjpeg::compress(&f.rgba, f.width as usize, f.height as usize, quality, jpeg_encoder::ColorType::Rgba)?;
+        if b.len() <= team::MAX_CAMERA {
+            return Ok(b);
+        }
+    }
+    Err("immagine troppo pesante".into())
 }

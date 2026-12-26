@@ -1,6 +1,6 @@
 [package]
 name = "proj"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 default-run = "proj"
 
@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 video = { path = "crates/video" }
 relay = { path = "crates/relay" }
+seal = { path = "crates/seal" }
 eframe = { version = "0.38", features = ["persistence"] }
 # Le emoji a colori del sistema, per la chat.
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
@@ -47,6 +48,11 @@ nokhwa = { version = "0.10", default-features = false, features = ["input-native
 opus = "0.4"
 transcribe-cpp = "0.6"
 sha2 = "0.10"
+# Il riassunto delle riunioni, tutto in Rust.
+candle-core = { version = "0.11", default-features = false }
+candle-transformers = { version = "0.11", default-features = false }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+ahash = "0.8"
 sonora = "0.3"
 enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
 log = "0.4"
@@ -80,7 +86,7 @@ windows = { version = "0.101", features = [
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [workspace]
-members = ["crates/video", "crates/relay", "crates/web", "crates/fakeoidc"]
+members = ["crates/video", "crates/relay", "crates/web", "crates/fakeoidc", "crates/seal"]
 
 [profile.web]
 inherits = "release"

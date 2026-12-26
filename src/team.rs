@@ -1,9 +1,10 @@
 //! Collegamento al team: presenza, avvisi, voce, richieste. Uno per processo.
 
+use crate::camera::{Camera, Feed};
 use crate::chat::{self, Book, Content};
 use crate::login::{self, Failure, Tokens};
 use crate::recording::{Names, Packet, Source, Tap};
-use crate::voice::{self, Voice};
+use crate::voice::{self, Tuning, Voice};
 use crate::Notify;
 use futures_util::{SinkExt, StreamExt};
 use relay::tokio_tungstenite::tungstenite::Message;
@@ -15,9 +16,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
-use video::chat::{Body, Call, Contact, Meeting, Said, EVERYONE};
+use video::admin::Desk;
+use video::board::{Board, Op};
+use video::chat::*;
 use video::proto::Shape;
 use video::team::*;
+
+/// Come cominciano gli id dei promemoria.
+const REMINDER: &str = "promemoria-";
 
 /// Il server si fa sentire ogni 50 secondi.
 const SILENCE: Duration = Duration::from_secs(120);
@@ -82,12 +88,31 @@ pub struct State {
     pub calls: Vec<Call>,
     /// La chiamata in cui sono.
     pub call: Option<u32>,
+    /// Chiamata in cui si vede la mia webcam.
+    pub cam: Option<u32>,
+    /// La lavagna, e di che chiamata è: può arrivare poco prima dello spostamento in una stanza.
+    pub board: (u32, Arc<Board>),
+    /// I miei messaggi programmati.
+    pub later: Vec<Said>,
+    /// Vocali che si stanno trascrivendo.
+    pub writing: HashSet<String>,
     /// La posta è aperta: PIN per i file, peso massimo, inviti per posta.
     pub post: Option<(String, u64, bool)>,
+    /// Regole, gruppi, preferenze e chiavi.
+    pub office: Office,
+    /// Chi sta scrivendo adesso, per conversazione.
+    pub typing: HashMap<String, (Contact, Instant)>,
+    /// Conversazioni di cui il server ha altri messaggi più vecchi.
+    pub more: HashMap<String, bool>,
+    /// Qualcosa non è andato, da far sapere.
+    pub notice: Option<String>,
     /// Novità da notificare: titolo e testo.
     pub notes: Vec<(String, String)>,
     /// Com'è andata con l'ultima riunione salvata.
     pub planned: Option<(String, bool)>,
+    /// La pagina di chi amministra, e com'è andata l'ultima richiesta.
+    pub desk: Option<Desk>,
+    pub ruled: Option<(String, bool)>,
 }
 
 impl State {
@@ -95,6 +120,19 @@ impl State {
         let known = self.people.iter().chain(self.shares.iter().map(|s| &s.by)).find(|p| p.id == person);
         let caller = || self.calls.iter().flat_map(|c| &c.people).find(|p| p.person == person).map(|p| p.name.as_str());
         known.map(|p| p.name.as_str()).or_else(caller).unwrap_or("Qualcuno")
+    }
+
+    /// Il nome di una conversazione: gruppo, persona o tutto il team.
+    pub fn title(&self, with: &str) -> Option<String> {
+        if with == EVERYONE {
+            return Some("Tutto il team".into());
+        }
+        let group = self.office.groups.iter().find(|g| g.id == with).map(|g| g.name.clone());
+        group.or_else(|| self.contacts.iter().find(|c| c.tag == with).map(|c| c.name.clone()))
+    }
+
+    pub fn card(&self, tag: &str) -> Option<&Card> {
+        self.office.cards.iter().find(|c| c.tag == tag)
     }
 
     pub fn in_call(&self) -> Option<&Call> {
@@ -109,8 +147,12 @@ impl State {
 enum Cmd {
     Ask(Ask),
     Voice(Vec<u8>),
+    /// C'è un'immagine della webcam da mandare.
+    Camera,
     /// File da caricare, poi il messaggio: conversazione, id, percorso.
     Upload(String, String, PathBuf),
+    /// Allegato da scaricare: conversazione, id, file, chiave, dove metterlo.
+    Fetch(String, String, String, Option<String>, PathBuf),
 }
 
 /// Quello che gli altri fanno sulla mia trasmissione. Arriva dal thread di rete, così funziona
@@ -123,6 +165,14 @@ pub enum Remote {
 
 type Handler = Box<dyn FnMut(Remote) + Send>;
 
+/// L'ultima immagine arrivata da una webcam, in JPEG: si apre solo se si guarda.
+#[derive(Clone)]
+pub struct Shot {
+    pub jpeg: Arc<Vec<u8>>,
+    pub seq: u16,
+    at: Instant,
+}
+
 struct Shared {
     handler: Mutex<Option<(u32, Handler)>>,
     /// Trasmissione e persone a cui ho concesso io il controllo: non basta che lo dica il server.
@@ -133,6 +183,11 @@ struct Shared {
     /// Quelle di cui si vuole sentire la voce.
     muted: Mutex<HashSet<u32>>,
     voice: Mutex<Option<Voice>>,
+    cam: Mutex<Option<Feed>>,
+    /// Immagine da mandare. Se la rete è lenta resta solo l'ultima.
+    outgoing: Mutex<Option<Vec<u8>>>,
+    shots: Mutex<HashMap<(u32, u32), Shot>>,
+    tuning: Mutex<Tuning>,
     book: Mutex<Option<Book>>,
     /// Chiamate già annunciate.
     rung: Mutex<HashSet<u32>>,
@@ -145,6 +200,27 @@ struct Shared {
 }
 
 impl Shared {
+    /// Non si è più in questa chiamata: via tutto quello che si apriva per lei.
+    fn quit(&self, s: &mut State, share: u32) {
+        self.joined.lock().unwrap().remove(&share);
+        self.tap.close(share);
+        let voice = self.voice.lock().unwrap();
+        if s.mic == Some(share) {
+            s.mic = None;
+            voice.iter().for_each(|v| v.mic(false));
+        }
+        voice.iter().for_each(|v| v.forget(share));
+        if s.cam == Some(share) {
+            s.cam = None;
+            *self.cam.lock().unwrap() = None;
+        }
+        self.shots.lock().unwrap().retain(|k, _| k.0 != share);
+        s.call = s.call.filter(|c| *c != share);
+        if s.board.0 == share {
+            s.board = Default::default();
+        }
+    }
+
     fn update(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.state.lock().unwrap());
         (self.notify)();
@@ -167,6 +243,10 @@ impl Lobby {
             joined: Mutex::default(),
             muted: Mutex::default(),
             voice: Mutex::default(),
+            cam: Mutex::default(),
+            outgoing: Mutex::default(),
+            shots: Mutex::default(),
+            tuning: Mutex::default(),
             book: Mutex::default(),
             rung: Mutex::default(),
             server: server.clone(),
@@ -195,6 +275,16 @@ impl Lobby {
         let _ = self.tx.send(Cmd::Ask(a));
     }
 
+    /// Prima di una nuova richiesta da amministratore: la risposta di prima non vale più.
+    pub fn forget_ruled(&self) {
+        self.shared.update(|s| s.ruled = None);
+    }
+
+    /// Per farsi ridisegnare da un altro thread.
+    pub fn notify(&self) -> Notify {
+        self.shared.notify.clone()
+    }
+
     /// Per chiedere da un altro thread.
     pub fn asker(&self) -> impl Fn(Ask) + Send + 'static {
         let tx = self.tx.clone();
@@ -208,14 +298,10 @@ impl Lobby {
     }
 
     pub fn leave(&self, share: u32) {
-        self.shared.joined.lock().unwrap().remove(&share);
-        self.shared.tap.close(share);
-        if self.state().mic == Some(share) {
+        if self.shared.state.lock().unwrap().mic == Some(share) {
             self.mic(None);
         }
-        if let Some(v) = &*self.shared.voice.lock().unwrap() {
-            v.forget(share);
-        }
+        self.shared.quit(&mut self.shared.state.lock().unwrap(), share);
         self.ask(Ask::Leave { share });
     }
 
@@ -226,20 +312,83 @@ impl Lobby {
 
     pub fn enter(&self, call: u32) {
         self.hang_up();
-        self.join(call, true);
         self.shared.update(|s| s.call = Some(call));
+        self.join(call, true);
     }
 
     pub fn hang_up(&self) {
-        let old = self.shared.state.lock().unwrap().call.take();
+        let old = self.shared.state.lock().unwrap().call;
         if let Some(c) = old {
             self.leave(c);
         }
         (self.shared.notify)();
     }
 
+    /// Accende la webcam nella chiamata in cui sono, o la spegne. Solo su un gesto di chi usa il computer.
+    pub fn camera(&self, id: Option<&str>) {
+        let mut s = self.shared.state.lock().unwrap();
+        if let Some(share) = s.cam.take() {
+            *self.shared.cam.lock().unwrap() = None;
+            self.ask(Ask::Camera { share, on: false });
+        }
+        if let (Some(id), Some(share)) = (id, s.call) {
+            let (weak, tx) = (Arc::downgrade(&self.shared), self.tx.clone());
+            let people = Arc::downgrade(&self.shared);
+            let size = move || {
+                let n = people.upgrade().and_then(|s| Some(s.state.lock().unwrap().in_call()?.people.len()));
+                camera_size(n.unwrap_or(2))
+            };
+            let mut seq = 0u16;
+            let send = move |jpeg: Vec<u8>| {
+                let Some(s) = weak.upgrade() else { return };
+                seq = seq.wrapping_add(1);
+                let b = pack_camera(video::team::Voice { seq, share, by: 0 }, &jpeg);
+                if s.outgoing.lock().unwrap().replace(b).is_none() {
+                    let _ = tx.send(Cmd::Camera);
+                }
+                (s.notify)();
+            };
+            *self.shared.cam.lock().unwrap() = Some(Feed::start(id, size, send));
+            s.cam = Some(share);
+            self.ask(Ask::Camera { share, on: true });
+        }
+        drop(s);
+        (self.shared.notify)();
+    }
+
+    /// La mia webcam, per rivedermi.
+    pub fn mirror(&self) -> Option<Arc<Camera>> {
+        self.shared.cam.lock().unwrap().as_ref().map(|f| f.camera.clone())
+    }
+
+    /// L'ultima immagine della webcam di una persona, se è fresca.
+    pub fn shot(&self, share: u32, person: u32) -> Option<Shot> {
+        let s = self.shared.shots.lock().unwrap().get(&(share, person)).cloned();
+        s.filter(|s| s.at.elapsed() < Duration::from_secs(5))
+    }
+
+    /// Un messaggio che parte più tardi. A sé stessi è un promemoria.
+    pub fn say_later(&self, to: &str, body: Body, at: u64) -> Result<(), String> {
+        if self.state().post.is_none() {
+            return Err("non sei collegato: riprova tra poco".into());
+        }
+        let mine = self.state().me.is_some_and(|m| m.tag == to);
+        let id = if mine { format!("{REMINDER}{}", chat::new_id()) } else { chat::new_id() };
+        let body = self.book(|b| b.dress(to, &id, &body)).unwrap_or(Ok(body))?;
+        self.ask(Ask::Later { id, to: to.into(), body, at });
+        Ok(())
+    }
+
+    /// Con "Non disturbare" non ce ne sono.
     pub fn take_notes(&self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.shared.state.lock().unwrap().notes)
+        let mut s = self.shared.state.lock().unwrap();
+        let all = std::mem::take(&mut s.notes);
+        let me = s.me.as_ref().and_then(|m| s.card(&m.tag));
+        if me.is_some_and(|c| c.status == Status::Quiet) {
+            Vec::new()
+        } else {
+            all
+        }
     }
 
     /// I messaggi salvati qui. None finché non ci si è collegati almeno una volta.
@@ -247,21 +396,43 @@ impl Lobby {
         self.shared.book.lock().unwrap().as_mut().map(f)
     }
 
-    /// Manda qualcosa: resta in lista anche a linea caduta, e parte appena torna.
-    pub fn say(&self, to: &str, body: Body) {
+    /// Manda qualcosa: i messaggi restano in lista anche a linea caduta, e partono appena torna.
+    pub fn say(&self, to: &str, body: Body) -> Result<(), String> {
         let id = chat::new_id();
-        let quiet = matches!(body, Body::Seen { .. } | Body::React { .. });
+        if !body.letter() && self.state().post.is_none() {
+            // Il "letto" si perde e basta: non vale la pena di inseguirlo.
+            let quiet = matches!(body, Body::Seen { .. });
+            return if quiet { Ok(()) } else { Err("non sei collegato: riprova tra poco".into()) };
+        }
         let sent = self.book(|b| {
+            let body = b.dress(to, &id, &body)?;
             let said = Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body: body.clone() };
             b.add(said);
+            Ok::<_, String>(body)
         });
-        // Reazioni e "letto" a linea caduta si perdono: non vale la pena di inseguirli.
-        if sent.is_some() && (!quiet || self.state().post.is_some()) {
-            self.ask(Ask::Say { id, to: to.into(), body });
+        let body = sent.unwrap_or(Err("non ti sei ancora collegato al team".into()))?;
+        self.ask(Ask::Say { id, to: to.into(), body });
+        Ok(())
+    }
+
+    /// Manda un messaggio vocale: i pacchetti Opus di `voice::Recorder`.
+    pub fn send_voice(&self, to: &str, packets: &[Vec<u8>]) -> Result<(), String> {
+        if packets.is_empty() {
+            return Err("non si è sentita nessuna voce".into());
         }
+        let name = format!("vocale-{}.ogg", jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S"));
+        let path = self.book(|b| b.place_for(&chat::new_id(), &name)).ok_or("non ti sei ancora collegato al team")?;
+        let save = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&path, video::ogg::write(packets)));
+        save.map_err(|e| format!("il messaggio non si salva: {e}"))?;
+        self.send(to, path, Some(name), Some(video::ogg::seconds(packets.len())))
     }
 
     pub fn send_file(&self, to: &str, path: PathBuf) -> Result<(), String> {
+        self.send(to, path, None, None)
+    }
+
+    fn send(&self, to: &str, path: PathBuf, name: Option<String>, voice: Option<u32>) -> Result<(), String> {
         let size = std::fs::metadata(&path).map_err(|e| format!("il file non si legge: {e}"))?;
         if !size.is_file() {
             return Err("si possono mandare solo file, non cartelle".into());
@@ -269,33 +440,107 @@ impl Lobby {
         if let Some((_, max, _)) = self.state().post.filter(|p| size.len() > p.1) {
             return Err(format!("il file supera i {} MB", max >> 20));
         }
-        let name = chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy());
+        let name = name.unwrap_or_else(|| chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy()));
         let id = chat::new_id();
-        self.book(|b| {
-            let body = Body::File { name, size: size.len(), file: String::new() };
+        let ready = self.book(|b| {
+            let body = Body::File { name, size: size.len(), file: String::new(), key: None, voice };
+            b.dress(to, &id, &body)?;
             b.add(Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body });
             b.saved(to, &id, path.clone());
+            Ok::<_, String>(())
         });
+        ready.unwrap_or(Err("non ti sei ancora collegato al team".into()))?;
         let _ = self.tx.send(Cmd::Upload(to.into(), id, path));
         Ok(())
     }
 
+    /// Mette per iscritto un messaggio vocale, su questo computer.
+    pub fn transcribe(&self, with: &str, id: &str, model: PathBuf, language: String) {
+        let path = |b: &mut Book| match &b.thread(with)?.find(id)?.content {
+            Content::File { path: Some(p), .. } => Some(p.clone()),
+            _ => None,
+        };
+        let Some(path) = self.book(path).flatten() else { return };
+        self.shared.update(|s| _ = s.writing.insert(id.into()));
+        let (shared, with, id) = (self.shared.clone(), with.to_string(), id.to_string());
+        std::thread::spawn(move || {
+            let run = || {
+                let packets = video::ogg::read(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+                crate::speech::note(&packets, &model, &language).map_err(Into::into)
+            };
+            let r: Result<String, Box<dyn std::error::Error + Send + Sync>> = run();
+            if let (Ok(t), Some(b)) = (&r, shared.book.lock().unwrap().as_mut()) {
+                let t = if t.is_empty() { "(non si capisce nessuna parola)" } else { t };
+                b.heard(&with, &id, t.into());
+            }
+            shared.update(|s| {
+                s.writing.remove(&id);
+                s.notice = r.err().map(|e| format!("Trascrizione non riuscita: {e}")).or(s.notice.take());
+            });
+        });
+    }
+
     /// Rimanda un messaggio che non è partito.
-    pub fn retry(&self, to: &str, id: &str) {
+    pub fn retry(&self, to: &str, id: &str) -> Result<(), String> {
         let m = self.book(|b| b.pending(false).into_iter().find(|(w, m)| w == to && m.id == id)).flatten();
-        match m.map(|m| m.1.content) {
-            Some(Content::Text(text)) => self.ask(Ask::Say { id: id.into(), to: to.into(), body: Body::Text { text } }),
-            Some(Content::File { path: Some(p), .. }) => drop(self.tx.send(Cmd::Upload(to.into(), id.into(), p))),
-            _ => {}
+        let Some((_, m)) = m else { return Ok(()) };
+        if let Content::File { path: Some(p), .. } = m.content {
+            let _ = self.tx.send(Cmd::Upload(to.into(), id.into(), p));
+        } else if let Some(body) = chat::again(&m) {
+            let body = self.book(|b| b.dress(to, id, &body)).unwrap_or(Ok(body))?;
+            self.ask(Ask::Say { id: id.into(), to: to.into(), body });
+        }
+        Ok(())
+    }
+
+    /// Una conversazione è sotto gli occhi: chi ha scritto lo viene a sapere, e gli altri miei computer pure.
+    pub fn read(&self, with: &str) {
+        let read = self.book(|b| {
+            let at = b.thread(with).and_then(|t| t.to_read()).map(|r| r.1);
+            at.map(|at| (b.read(with), at))
+        });
+        let Some((ids, at)) = read.flatten() else { return };
+        self.ask(Ask::Read { with: with.into(), at });
+        if !ids.is_empty() {
+            let _ = self.say(with, Body::Seen { ids, read: true });
         }
     }
 
-    /// Una conversazione è sotto gli occhi: chi ha scritto lo viene a sapere.
-    pub fn read(&self, with: &str) {
-        let ids = self.book(|b| b.read(with)).unwrap_or_default();
-        if !ids.is_empty() {
-            self.say(with, Body::Seen { ids, read: true });
+    /// Chiede al server i messaggi prima dei più vecchi che si hanno qui.
+    pub fn older(&self, with: &str) {
+        let first = self.book(|b| b.thread(with).and_then(|t| t.messages.first().map(|m| m.at))).flatten();
+        self.ask(Ask::Past { with: with.into(), before: first.unwrap_or(u64::MAX) });
+    }
+
+    /// Gli ultimi messaggi conservati, per chi arriva da un altro computer.
+    pub fn latest(&self, with: &str) {
+        self.shared.state.lock().unwrap().more.insert(with.into(), false);
+        self.ask(Ask::Past { with: with.into(), before: u64::MAX });
+    }
+
+    /// Cambia le proprie preferenze, qui e sul server.
+    pub fn prefer(&self, f: impl FnOnce(&mut Wishes)) {
+        let mut wishes = self.state().office.mine;
+        f(&mut wishes);
+        self.shared.update(|s| s.office.mine = wishes.clone());
+        self.ask(Ask::Prefer { wishes });
+    }
+
+    /// Prende un allegato conservato sul server.
+    pub fn fetch(&self, with: &str, id: &str) {
+        let find = |b: &mut Book| match &b.thread(with)?.find(id)?.content {
+            Content::File { name, file, key, .. } => Some((b.place_for(id, name), file.clone(), key.clone())),
+            _ => None,
+        };
+        let Some((path, file, key)) = self.book(find).flatten() else { return };
+        let _ = self.tx.send(Cmd::Fetch(with.into(), id.into(), file, key, path));
+    }
+
+    pub fn tune(&self, t: Tuning) {
+        if let Some(v) = &*self.shared.voice.lock().unwrap() {
+            v.tune(t.clone());
         }
+        *self.shared.tuning.lock().unwrap() = t;
     }
 
     pub fn listen(&self, share: u32, on: bool) {
@@ -415,7 +660,7 @@ fn with_voice(shared: &Arc<Shared>, tx: &UnboundedSender<Cmd>, f: impl FnOnce(&V
     let v = v.get_or_insert_with(|| {
         let (tx, weak) = (tx.clone(), Arc::downgrade(shared));
         let mut seq = 0u16;
-        Voice::start(move |opus| {
+        Voice::start(shared.tuning.lock().unwrap().clone(), move |opus| {
             let share = weak.upgrade().and_then(|s| s.state.lock().unwrap().mic);
             if let (Some(share), Some(s)) = (share, weak.upgrade()) {
                 s.tap.push(share, Source::Me, seq.into(), &opus);
@@ -445,15 +690,23 @@ async fn network(shared: &Arc<Shared>, server: &str, device: &str, kind: Kind, m
                     v.mic(false);
                 }
             }
+            if ended {
+                *shared.cam.lock().unwrap() = None;
+            }
             let (mic, call) = (s.mic.filter(|_| !ended), s.call.filter(|_| !ended));
+            let cam = s.cam.filter(|_| !ended);
             let notes = std::mem::take(&mut s.notes);
             *s = State {
                 phase: end.clone(),
                 mic,
                 call,
+                cam,
+                board: std::mem::take(&mut s.board),
                 notes,
                 me: s.me.clone(),
                 team: s.team.clone(),
+                contacts: std::mem::take(&mut s.contacts),
+                office: std::mem::take(&mut s.office),
                 ..State::default()
             };
         });
@@ -507,6 +760,10 @@ async fn connected(
     let (all, mic) = (shared.joined.lock().unwrap().clone(), shared.state.lock().unwrap().mic);
     joined.extend(all.iter().map(|s| Message::text(json(&Ask::Join { share: *s }))));
     joined.extend(mic.map(|share| Message::text(json(&Ask::Mic { share, on: true }))));
+    let cam = shared.state.lock().unwrap().cam;
+    joined.extend(cam.map(|share| Message::text(json(&Ask::Camera { share, on: true }))));
+    // Rimasta a metà prima della caduta: senza toglierla non se ne manderebbero altre.
+    *shared.outgoing.lock().unwrap() = None;
     let recording = *shared.recording.lock().unwrap();
     joined.extend(recording.map(|share| Message::text(json(&Ask::Recording { share, on: true }))));
     // Quello che ho deciso a linea caduta vale più di quello che ricorda il server.
@@ -536,15 +793,29 @@ async fn connected(
                                 if shared.kind == Kind::Window {
                                     // L'agente può averci scritto mentre ci si collegava.
                                     let mut b = shared.book.lock().unwrap();
-                                    *b = b.take().map(|b| Book::open(&shared.server, b.me, false));
+                                    *b = b.take().map(Book::again);
                                 }
                                 shared.update(|s| s.post = Some((pass, max_file, mail)));
                                 resend(shared, back, &boot);
                             }
+                            Tell::Cards { cards } => {
+                                let o = Office { cards, ..shared.state.lock().unwrap().office.clone() };
+                                learn(shared, back, o);
+                            }
+                            Tell::Office { office } => {
+                                let cards = std::mem::take(&mut shared.state.lock().unwrap().office.cards);
+                                learn(shared, back, Office { cards, ..*office });
+                            }
                             m => tell(shared, m),
                         }
                     }
-                    Some(Ok(Message::Binary(b))) => if let Ok((v, opus)) = unpack_voice(&b) {
+                    Some(Ok(Message::Binary(b))) => if let Ok((v, jpeg)) = unpack_camera(&b) {
+                        if shared.state.lock().unwrap().call == Some(v.share) {
+                            let shot = Shot { jpeg: Arc::new(jpeg.to_vec()), seq: v.seq, at: Instant::now() };
+                            shared.shots.lock().unwrap().insert((v.share, v.by), shot);
+                            (shared.notify)();
+                        }
+                    } else if let Ok((v, opus)) = unpack_voice(&b) {
                         shared.tap.push(v.share, Source::Person(v.by), v.seq.into(), opus);
                         let listen = shared.joined.lock().unwrap().contains(&v.share)
                             && !shared.muted.lock().unwrap().contains(&v.share);
@@ -576,8 +847,16 @@ async fn connected(
         let m = match cmd {
             Some(Cmd::Ask(a)) => Message::text(json(&a)),
             Some(Cmd::Voice(v)) => Message::binary(v),
+            Some(Cmd::Camera) => match shared.outgoing.lock().unwrap().take() {
+                Some(b) => Message::binary(b),
+                None => continue,
+            },
             Some(Cmd::Upload(to, id, path)) => {
                 tokio::spawn(send_file(shared.clone(), back.clone(), to, id, path));
+                continue;
+            }
+            Some(Cmd::Fetch(with, id, file, key, path)) => {
+                tokio::spawn(fetch(shared.clone(), with, id, file, key, path));
                 continue;
             }
             None => return Phase::Connecting,
@@ -588,29 +867,58 @@ async fn connected(
     }
 }
 
+fn learn(shared: &Shared, back: &UnboundedSender<Cmd>, office: Office) {
+    if let Some(b) = shared.book.lock().unwrap().as_mut() {
+        if let Some(a) = b.learn(office.clone()) {
+            let _ = back.send(Cmd::Ask(a));
+        }
+    }
+    shared.update(|s| s.office = office);
+}
+
 /// Il messaggio si conferma solo dopo averlo salvato, file compreso.
 fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Said) {
     let mut book = shared.book.lock().unwrap();
     let Some(b) = book.as_mut() else { return };
     let (mine, with) = (said.from.tag == b.me.tag, said.with(&b.me.tag).to_string());
     let new = b.add(said.clone());
-    if mine {
+    if mine && said.body.letter() {
         b.elsewhere(&with, &said.id, said.at);
     }
-    let place = match &said.body {
-        Body::File { name, file, .. } => Some((b.place_for(&said.id, name), file.clone())),
+    let open = b.ring.unwrap(&said);
+    let place = match &open {
+        Ok(Body::File { name, file, key, .. }) => Some((b.place_for(&said.id, name), file.clone(), key.clone())),
         _ => None,
     };
+    let me = b.me.tag.clone();
+    let group = b.office.groups.iter().find(|g| g.id == with).map(|g| g.name.clone());
     drop(book);
-    let text = match &said.body {
-        Body::Text { text } => Some(text.clone()),
-        Body::File { name, .. } => Some(format!("Ti ha mandato {name}")),
+    let called = matches!(&open, Ok(Body::Text { mentions, .. }) if mentions.iter().any(|m| *m == me || m == EVERYONE));
+    let text = match &open {
+        Ok(Body::Text { text, .. }) if called => Some(format!("Ti ha nominato: {text}")),
+        Ok(Body::Text { text, .. }) => Some(text.clone()),
+        Ok(Body::File { voice: Some(_), .. }) => Some("Ti ha mandato un messaggio vocale".into()),
+        Ok(Body::File { name, .. }) => Some(format!("Ti ha mandato {name}")),
+        Ok(Body::Poll { question, .. }) => Some(format!("Sondaggio: {question}")),
+        Err(_) if said.body.letter() => Some("Messaggio cifrato".into()),
         _ => None,
     };
+    if let (true, Some(text)) = (new && mine && said.id.starts_with(REMINDER), &text) {
+        shared.update(|s| s.notes.push(("Promemoria".into(), text.clone())));
+    }
     if let Some(text) = text.filter(|_| new && !mine) {
-        let title = if with == EVERYONE { format!("{} al team", said.from.name) } else { said.from.name.clone() };
-        shared.update(|s| s.notes.push((title, text)));
-        if with != EVERYONE {
+        let title = match group {
+            _ if with == EVERYONE => format!("{} al team", said.from.name),
+            Some(g) => format!("{} in {g}", said.from.name),
+            None => said.from.name.clone(),
+        };
+        shared.update(|s| {
+            s.typing.remove(&with);
+            if called || !s.office.mine.mute.contains(&with) {
+                s.notes.push((title, text));
+            }
+        });
+        if with != EVERYONE && !is_group(&with) {
             let body = Body::Seen { ids: vec![said.id.clone()], read: false };
             let _ = back.send(Cmd::Ask(Ask::Say { id: chat::new_id(), to: with.clone(), body }));
         }
@@ -618,13 +926,13 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
         (shared.notify)();
     }
     let got = Cmd::Ask(Ask::Got { n });
-    let Some((path, file)) = place else { return drop(back.send(got)) };
+    let Some((path, file, key)) = place else { return drop(back.send(got)) };
     let (shared, back) = (shared.clone(), back.clone());
     tokio::spawn(async move {
         for wait in [0, 5, 30, 120] {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             let Some((pass, ..)) = shared.state.lock().unwrap().post.clone() else { return };
-            match chat::download(&shared.server, &pass, &file, &path).await {
+            match chat::download(&shared.server, &pass, &file, &path, key.as_deref()).await {
                 Ok(found) => {
                     if found.is_some() {
                         if let Some(b) = shared.book.lock().unwrap().as_mut() {
@@ -641,12 +949,45 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
     });
 }
 
+/// Un allegato chiesto a mano, dalla cronologia.
+async fn fetch(shared: Arc<Shared>, with: String, id: String, file: String, key: Option<String>, path: PathBuf) {
+    let Some((pass, ..)) = shared.state.lock().unwrap().post.clone() else { return };
+    let r = chat::download(&shared.server, &pass, &file, &path, key.as_deref()).await;
+    if let Ok(Some(())) = &r {
+        if let Some(b) = shared.book.lock().unwrap().as_mut() {
+            b.saved(&with, &id, path);
+        }
+    }
+    shared.update(|s| match r {
+        Ok(Some(())) => {}
+        Ok(None) => s.notice = Some("Il file sul server non c'è più.".into()),
+        Err(e) => s.notice = Some(format!("File non scaricato: {e}")),
+    });
+}
+
 async fn send_file(shared: Arc<Shared>, back: UnboundedSender<Cmd>, to: String, id: String, path: PathBuf) {
     let Some((pass, ..)) = shared.state.lock().unwrap().post.clone() else { return };
     let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-    let name = chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy());
-    match chat::upload(&shared.server, &pass, path).await {
-        Ok(file) => drop(back.send(Cmd::Ask(Ask::Say { id, to, body: Body::File { name, size, file } }))),
+    let note = |b: &Book| match &b.thread(&to)?.find(&id)?.content {
+        Content::File { name, voice, .. } => Some((name.clone(), *voice)),
+        _ => None,
+    };
+    let known = shared.book.lock().unwrap().as_ref().and_then(note);
+    let (name, voice) =
+        known.unwrap_or_else(|| (chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy()), None));
+    let sealed = shared.book.lock().unwrap().as_ref().is_some_and(|b| b.sealed(&to));
+    let key = sealed.then(seal::new_file_key);
+    let r = chat::upload(&shared.server, &pass, path, key.clone()).await.and_then(|file| {
+        let book = shared.book.lock().unwrap();
+        let b = book.as_ref().ok_or("non collegato")?;
+        // Intanto la conversazione può essere diventata cifrata: il file in chiaro non deve partire.
+        if b.sealed(&to) != sealed {
+            return Err("la conversazione è cambiata: riprova".into());
+        }
+        b.dress(&to, &id, &Body::File { name, size, file, key, voice })
+    });
+    match r {
+        Ok(body) => drop(back.send(Cmd::Ask(Ask::Say { id, to, body }))),
         Err(e) => {
             if let Some(b) = shared.book.lock().unwrap().as_mut() {
                 b.failed(&id, e);
@@ -661,13 +1002,19 @@ fn resend(shared: &Shared, back: &UnboundedSender<Cmd>, boot: &str) {
     if shared.kind == Kind::Agent {
         return;
     }
-    let book = shared.book.lock().unwrap();
-    let Some(b) = book.as_ref() else { return };
+    let mut book = shared.book.lock().unwrap();
+    let Some(b) = book.as_mut() else { return };
     for (to, m) in b.pending(b.restarted(boot)) {
-        let _ = back.send(match m.content {
-            Content::Text(text) => Cmd::Ask(Ask::Say { id: m.id, to, body: Body::Text { text } }),
-            Content::File { path: Some(p), .. } => Cmd::Upload(to, m.id, p),
-            Content::File { .. } => continue,
+        let _ = back.send(match (&m.content, chat::again(&m)) {
+            (Content::File { path: Some(p), .. }, _) => Cmd::Upload(to, m.id, p.clone()),
+            (_, Some(body)) => match b.dress(&to, &m.id, &body) {
+                Ok(body) => Cmd::Ask(Ask::Say { id: m.id, to, body }),
+                Err(e) => {
+                    b.failed(&m.id, e);
+                    continue;
+                }
+            },
+            _ => continue,
         });
     }
 }
@@ -704,11 +1051,36 @@ fn news(shared: &Shared, m: Tell) {
             }
         }
         Tell::Unsent { id, message } => {
+            // Una modifica o un voto rifiutati non hanno un messaggio dove dirlo.
+            let e = shared.book.lock().unwrap().as_mut().and_then(|b| b.failed(&id, message));
+            s.notice = e.or(s.notice.take());
+        }
+        Tell::Desk { desk, message, ok } => {
+            s.desk = desk.map(|d| *d).or(s.desk.take());
+            s.ruled = Some((message, ok));
+        }
+        Tell::Notice { message } => s.notice = Some(message),
+        Tell::Typing { with, by } => drop(s.typing.insert(with, (by, Instant::now()))),
+        Tell::Past { with, said, more } => {
             if let Some(b) = shared.book.lock().unwrap().as_mut() {
-                b.failed(&id, message);
+                b.past(&with, said);
+            }
+            s.more.insert(with, more);
+        }
+        Tell::Later { list } => s.later = list,
+        Tell::Board { share, op } => {
+            if matches!(op, Op::All { .. }) {
+                s.board = (share, Arc::default());
+            }
+            if s.board.0 == share {
+                Arc::make_mut(&mut s.board.1).apply(op);
             }
         }
         Tell::Called { share } => {
+            // Spostati in una stanza: microfono e webcam li riapre chi vuole, sapendo chi c'è.
+            if let Some(old) = s.call.filter(|c| *c != share) {
+                shared.quit(s, old);
+            }
             shared.joined.lock().unwrap().insert(share);
             shared.muted.lock().unwrap().remove(&share);
             s.call = Some(share);
@@ -718,7 +1090,12 @@ fn news(shared: &Shared, m: Tell) {
             let mut rung = shared.rung.lock().unwrap();
             for c in &calls {
                 let inside = c.people.iter().any(|p| Some(p.person) == me);
-                if rung.insert(c.id) && !inside && Some(c.by.id) != me && (c.ring || c.meeting.is_some()) {
+                if rung.insert(c.id)
+                    && !inside
+                    && c.of.is_none()
+                    && Some(c.by.id) != me
+                    && (c.ring || c.meeting.is_some())
+                {
                     let text = if c.ring { "Ti sta chiamando".into() } else { format!("È iniziata: {}", c.title) };
                     s.notes.push((c.by.name.clone(), text));
                 }
@@ -731,7 +1108,9 @@ fn news(shared: &Shared, m: Tell) {
             // Quello che riguarda schermi finiti non serve più.
             let calls: Vec<u32> = s.calls.iter().map(|c| c.id).collect();
             let live = |id: u32| calls.contains(&id) || shares.iter().any(|x| x.id == id);
-            s.call = s.call.filter(|c| calls.contains(c));
+            if let Some(c) = s.call.filter(|c| !calls.contains(c)) {
+                shared.quit(s, c);
+            }
             s.requests.retain(|r| live(r.share));
             s.pointers.retain(|k, _| live(k.0));
             s.talking.retain(|k, _| live(k.0));
@@ -762,7 +1141,13 @@ fn news(shared: &Shared, m: Tell) {
         Tell::Pointed { share, by, at } => {
             s.pointers.insert((share, by), (at, Instant::now()));
         }
-        Tell::Drawn { .. } | Tell::Did { .. } | Tell::Error { .. } | Tell::Said { .. } | Tell::Ready { .. } => {}
+        Tell::Drawn { .. }
+        | Tell::Did { .. }
+        | Tell::Error { .. }
+        | Tell::Said { .. }
+        | Tell::Cards { .. }
+        | Tell::Office { .. }
+        | Tell::Ready { .. } => {}
     });
 }
 
