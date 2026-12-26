@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
 const WEEK: u64 = 7 * 24 * 3600;
@@ -110,9 +110,9 @@ impl Files {
         tokio::fs::create_dir_all(&self.dir).await.map_err(io)?;
         let id = format!("{:032x}", rand::random::<u128>());
         let path = self.dir.join(&id);
+        let mut body = body.into_data_stream();
         let r = async {
             let mut f = tokio::fs::File::create_new(&path).await.map_err(io)?;
-            let mut body = body.into_data_stream();
             while let Some(b) = body.next().await {
                 let b = b.map_err(|_| "invio interrotto")?;
                 mine.add(b.len() as u64);
@@ -135,6 +135,17 @@ impl Files {
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&path).await;
+                // Chiudendo mentre l'altro spedisce ancora, vedrebbe la linea cadere e non il perché.
+                let rest = async {
+                    let mut left = self.max.max(16 << 20);
+                    while let Some(Ok(b)) = body.next().await {
+                        left = left.saturating_sub(b.len() as u64);
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(20), rest).await;
                 Err(e)
             }
         }
@@ -156,6 +167,10 @@ impl Files {
             all.remove(id);
             self.forget(id);
         }
+    }
+
+    pub fn path(&self, id: &str) -> Option<PathBuf> {
+        self.all.lock().unwrap().contains_key(id).then(|| self.dir.join(id))
     }
 
     /// Dov'è, se questa casella lo aspetta.

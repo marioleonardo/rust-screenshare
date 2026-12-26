@@ -33,28 +33,31 @@ impl App {
                 });
             });
         }
+        if self.tab == Tab::Chat {
+            // La chat scorre per conto suo, e arriva fino ai bordi.
+            let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| self.squad.chat(ui));
+            return;
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.tab == Tab::Chat {
-                // La chat scorre per conto suo.
-                ui.add_space(12.0);
-                self.tabs(ui);
-                return self.squad.chat(ui);
-            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let width = ui.available_width().min(560.0);
+                let width = ui.available_width().min(if self.tab == Tab::Calendar { 860.0 } else { 620.0 });
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.add_space(12.0);
-                        self.tabs(ui);
+                        ui.heading(self.tab.label());
+                        if let Some(n) = &self.notice {
+                            alert(ui, n);
+                        }
                         card(ui).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             match self.tab {
                                 Tab::Team | Tab::Chat => self.squad.form(ui),
-                                Tab::Agenda => self.squad.calendar(ui),
+                                Tab::Calendar => self.squad.calendar(ui),
                                 Tab::Cast => self.cast_form(ui, &ctx),
                                 Tab::Watch => self.watch_form(ui, &ctx),
-                                Tab::Shortcuts => self.settings.shortcuts.edit(ui, &mut self.editing),
+                                Tab::Settings => self.settings_form(ui),
                             }
                         });
                         ui.add_space(12.0);
@@ -62,30 +65,6 @@ impl App {
                 });
             });
         });
-    }
-
-    fn tabs(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Condivisione schermo");
-        let unread = self.squad.unread();
-        let chat = if unread > 0 { format!("Chat ({unread})") } else { "Chat".into() };
-        ui.horizontal_wrapped(|ui| {
-            for (t, name) in [
-                (Tab::Team, "Team"),
-                (Tab::Chat, &chat),
-                (Tab::Agenda, "Calendario"),
-                (Tab::Cast, "Trasmetti"),
-                (Tab::Watch, "Guarda"),
-                (Tab::Shortcuts, "Scorciatoie"),
-            ] {
-                if ui.selectable_label(self.tab == t, name).clicked() {
-                    self.tab = t;
-                    self.editing = None;
-                }
-            }
-        });
-        if let Some(n) = &self.notice {
-            alert(ui, n);
-        }
     }
 
     fn cast_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -292,12 +271,13 @@ impl App {
 pub(super) fn camera_menu(ui: &mut egui::Ui, all: &[(String, String)], now: &mut Option<String>) -> bool {
     let before = now.clone();
     let name = now.as_ref().and_then(|n| all.iter().find(|c| c.0 == *n)).map_or("Webcam spenta", |c| &c.1);
-    ComboBox::from_id_salt("webcam").selected_text(name).show_ui(ui, |ui| {
+    let c = ComboBox::from_id_salt("webcam").selected_text(name).show_ui(ui, |ui| {
         ui.selectable_value(now, None, "Webcam spenta");
         for (id, name) in all {
             ui.selectable_value(now, Some(id.clone()), name);
         }
     });
+    c.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Webcam"));
     *now != before
 }
 

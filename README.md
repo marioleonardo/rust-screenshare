@@ -1,6 +1,6 @@
-# Condivisione schermo
+# Rustrovo
 
-Trasmetti il tuo schermo a chi vuoi, dall'app o dal browser. Tutto in Rust: Windows, macOS, Linux e WebAssembly.
+Chat, chiamate, riunioni e schermi condivisi, sul tuo server. Dall'app o dal browser, con la stessa interfaccia. Tutto in Rust: Windows, macOS, Linux e WebAssembly.
 
 ```sh
 sh scripts/web.sh      # la pagina web, inclusa poi nell'app (facoltativo)
@@ -21,12 +21,18 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 
 ## Chat, chiamate e riunioni
 
-- **Chat** con una persona o con tutto il team: emoji, reazioni, file fino a 100 MB, "arrivato" e "letto". I messaggi restano solo sui vostri computer. Il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni; i file al massimo 7.
-- **Chiamate** a una persona, che squillano, o a tutto il team. Lo schermo mostrato in chiamata lo vede solo chi c'è.
-- **Calendario**: riunioni con data, invitati e link. Dal link si entra dal browser senza account, ma solo quando la riunione è iniziata. Gli inviti partono per posta con l'allegato per Outlook, Google e Apple.
+- **Chat** con una persona, un gruppo, un canale o tutto il team: risposte, menzioni, reazioni, correzioni, messaggi fissati, sondaggi, file fino a 100 MB. Di base i messaggi restano solo sui vostri computer; il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni, e i file al massimo 7.
+- **Cronologia sul server**, se chi lo gestisce la permette: ognuno la accende per tutte le chat o solo per alcune, e la ritrova dal browser o da un altro computer.
+- **Cifratura completa**, allo stesso modo: basta che la accenda uno e quella chat è cifrata per tutti e due. Per leggerla altrove serve il codice di recupero, che conosci solo tu.
+- **Chiamate** a una persona, che squillano, o a tutto il team, con la mano alzata. Lo schermo mostrato in chiamata lo vede solo chi c'è. Rumore, eco e volume del microfono si regolano nelle impostazioni.
+- **Calendario**: riunioni con data, invitati e link, anche ogni giorno, settimana o mese. Dal link si entra dal browser senza account, ma solo quando la riunione è iniziata. Gli inviti partono per posta con l'allegato per Outlook, Google e Apple.
+- **Webcam** di tutti in una griglia, **lavagna** da disegnare insieme e salvare, **stanze separate** in cui dividersi e poi tornare. Microfono e webcam li apri sempre tu, anche quando cambi stanza.
+- **Messaggi vocali**, che l'app sa mettere per iscritto. **Messaggi programmati** e promemoria, che partono anche a computer spento.
+- **Organizzazioni**: chi le amministra invita, disattiva ed elimina le persone dalle impostazioni, e la modifica arriva in Zitadel. [Come si attiva](docs/server.md#organizzazioni).
+- **Ctrl+K** cerca persone, gruppi, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
 - **Notifiche** del sistema anche a finestra chiusa, se è attiva l'attesa. "Non disturbare" le spegne.
 
-Dal browser ci sono chat, file fino a 20 MB, chiamate e riunioni già in calendario. Restano solo gli ultimi 300 messaggi, che si cancellano uscendo dal team.
+Dal browser i file arrivano a 20 MB. Quello che resta nel browser si cancella uscendo dal team.
 
 ## Registrazione e trascrizione
 
@@ -44,6 +50,8 @@ La trascrizione la fa il tuo computer: riconosce la lingua, sa chi parla e scriv
 Misurato su 4 core, senza scheda video, con 200 frasi lette da persone in italiano, inglese, francese, tedesco e spagnolo ([FLEURS](https://huggingface.co/datasets/google/fleurs)); *solo 30 frasi. Si rifà con `scripts/speech.py`. Il consigliato conosce 25 lingue europee; cinese e arabo li fanno gli altri, e lì non è misurato nessuno. Con Whisper le frasi brevissime costano quanto quelle lunghe.
 
 [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) è di Moondream, da [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) di NVIDIA, [convertito](https://huggingface.co/handy-computer/parakeet-ultra-gguf) da handy-computer: licenza CC BY 4.0.
+
+**Riassumi** ricava dalla trascrizione un riassunto, le decisioni e le cose da fare, sempre sul tuo computer. Il modello ([Qwen3 1.7B](https://huggingface.co/Qwen/Qwen3-1.7B-GGUF), Apache 2.0) pesa 1,8 GB e vuole circa 6 GB di memoria liberi. Su 4 core una riunione breve richiede circa mezzo minuto, una da più di un'ora anche dieci o più. Può sbagliare nomi, date e importi, soprattutto nelle riunioni lunghe: segnala da solo le cifre che nella trascrizione non trova, ma va riletto.
 
 ## In due, senza server in mezzo
 
@@ -120,7 +128,7 @@ Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guard
 | [Slack](https://slack.com/help/articles/4402059015315-Use-huddles-in-Slack) | – | – | sì, app desktop | – |
 | [Teams](https://support.microsoft.com/en-us/office/present-content-in-microsoft-teams-meetings-fcc2bf59-aecd-4481-8f99-ce55dd836ce8) | – | su approvazione | [sì](https://support.microsoft.com/en-us/teams/meetings-events/use-annotation-while-sharing-your-screen-in-microsoft-teams) | – |
 
-"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Tuple ha in più la cifratura da un capo all'altro, che qui non c'è.
+"–" vuol dire che non l'abbiamo trovato nelle loro pagine, non che manchi di sicuro. Tuple cifra anche le chiamate da un capo all'altro; qui solo la chat.
 
 Le loro app non le abbiamo misurate. Abbiamo però dato le stesse immagini al WebRTC di Chromium, la tecnica delle riunioni nel browser, sullo stesso computer a 1280×720 e 30 fps. Banda e nitidezza (PSNR, più alto è meglio):
 
@@ -141,9 +149,12 @@ Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scor
 - L'accesso è provato con Zitadel 4.23. Gli altri provider seguono lo stesso standard ma non sono provati; quelli che per le app desktop vogliono un segreto, come Google, non funzionano.
 - L'audio del computer è provato con PulseAudio; su macOS serve la versione 14.6 o successiva. La webcam è provata solo con una finta. Trasmettendo dal browser non ci sono né audio del computer né webcam.
 - Mentre un collega parla l'audio del computer tace, o si sentirebbe da solo.
-- Quando si passa dal server, lui vede le immagini. Voce, messaggi e file passano sempre di lì, e non sono cifrati da un capo all'altro.
+- Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì. Messaggi e file li può leggere, se la chat non è cifrata.
+- La cifratura delle chat non è stata controllata da esperti esterni. Se qualcuno ruba il codice di recupero legge anche i messaggi vecchi. Il server vede comunque chi scrive a chi e quando. Dal browser bisogna fidarsi del server, che manda la pagina: per cose riservate usa l'app.
 - Senza RabbitMQ i messaggi non ancora consegnati si perdono se il server si riavvia. L'app rimanda da sola quelli diretti a una persona, non quelli al team.
-- Le riunioni non si ripetono da sole. Dal browser non si registra e non si trascrive.
+- Dal browser non si registra, non si trascrive e non si riassume. I vocali si sentono solo nei browser che leggono Ogg Opus.
+- Le webcam arrivano a 360p e passano dal server; in tanti diventano più piccole. Al massimo 16 accese insieme.
+- I messaggi programmati di una chat non cifrata il server può leggerli finché non partono.
 - Gli inviti sono provati con un server di posta finto, le notifiche non sono provate su Windows e macOS.
 - Dal browser si guarda, si parla e si comanda, ma un browser non può farsi comandare.
 - I puntatori degli altri si vedono nella finestra dell'app, non sopra al desktop.
@@ -154,7 +165,7 @@ Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scor
 
 ## Com'è fatto
 
-`crates/video` codec e protocollo · `crates/relay` server, usato anche dentro l'app · `crates/web` pagina WebAssembly · `crates/fakeoidc` Zitadel finto per le prove · `src` app desktop
+`crates/video` codec e protocollo · `crates/relay` server, usato anche dentro l'app · `crates/seal` chat e cifratura, comuni ad app e browser · `crates/web` pagina WebAssembly · `crates/fakeoidc` Zitadel finto per le prove · `src` app desktop
 
 ```sh
 cargo test --workspace --exclude web                          # tutto tranne il browser

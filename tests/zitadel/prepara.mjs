@@ -16,8 +16,9 @@ async function api(path, body, org) {
 const mine = (await api("/management/v1/orgs/me")).org.id;
 const other = (await api("/management/v1/orgs", { name: "Altra azienda" })).id;
 const project = (await api("/management/v1/projects", { name: "Schermo", projectRoleAssertion: true })).id;
-await api(`/management/v1/projects/${project}/roles`, { roleKey: "schermo", displayName: "Schermo" });
-const grant = (await api(`/management/v1/projects/${project}/grants`, { grantedOrgId: other, roleKeys: ["schermo"] })).grantId;
+for (const roleKey of ["schermo", "admin", "owner"])
+  await api(`/management/v1/projects/${project}/roles`, { roleKey, displayName: roleKey });
+const grant = (await api(`/management/v1/projects/${project}/grants`, { grantedOrgId: other, roleKeys: ["schermo", "admin"] })).grantId;
 
 const app = (name, type, redirect, dev) =>
   api(`/management/v1/projects/${project}/apps/oidc`, {
@@ -40,11 +41,24 @@ for (const [who, org, role] of [["anna", mine, 1], ["bruno", mine, 1], ["carla",
   const u = await api("/management/v1/users/human/_import", { userName: who, profile, email, password }, org);
   ids[who] = u.userId;
   if (role) {
-    const g = { projectId: project, roleKeys: ["schermo"], ...(org === other && { projectGrantId: grant }) };
+    const roleKeys = who === "anna" ? ["schermo", "owner"] : ["schermo"];
+    const g = { projectId: project, roleKeys, ...(org === other && { projectGrantId: grant }) };
     await api(`/management/v1/users/${u.userId}/grants`, g, org);
   }
 }
+// L'account di servizio con cui il server gestisce le persone, con i soli permessi che servono.
+const machine = { userName: "rustrovo", name: "Rustrovo", accessTokenType: "ACCESS_TOKEN_TYPE_BEARER" };
+const service = (await api("/management/v1/users/machine", machine)).userId;
+const roles = (process.env.SERVICE_ROLES ?? "IAM_ORG_MANAGER IAM_USER_MANAGER").split(" ");
+await api("/admin/v1/members", { userId: service, roles });
+const expirationDate = new Date(Date.now() + 864e5).toISOString();
+const key = (await api(`/management/v1/users/${service}/pats`, { expirationDate })).token;
+
 const out = {
+  ZITADEL_SERVICE: key,
+  ZITADEL_PROJECT: project,
+  ZITADEL_ANNA: ids.anna,
+  ZITADEL_DARIO: ids.dario,
   ZITADEL_ISSUER: issuer,
   ZITADEL_PAT: pat,
   ZITADEL_APP: native.clientId,

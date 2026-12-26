@@ -1,4 +1,4 @@
-//! Messaggi, chiamate e riunioni del team. Il server li passa e basta: restano sui computer.
+//! Messaggi, chiamate e riunioni del team. Il server li passa e basta, salvo cronologia accesa.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +23,52 @@ pub struct Contact {
 pub enum Body {
     Text {
         text: String,
+        /// Il messaggio a cui risponde.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<String>,
+        /// `tag` di chi è nominato; `EVERYONE` per tutti.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
     },
     /// Il contenuto si prende dal server con `file`, finché tutti non lo hanno.
     File {
         name: String,
         size: u64,
         file: String,
+        /// Per aprirlo, se la conversazione è cifrata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// È un messaggio vocale, lungo tanti secondi.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<u32>,
     },
+    /// Cambia un messaggio proprio.
+    Edit {
+        to: String,
+        text: String,
+    },
+    /// Elimina un messaggio proprio, per tutti.
+    Delete {
+        to: String,
+    },
+    Pin {
+        to: String,
+        on: bool,
+    },
+    Poll {
+        question: String,
+        options: Vec<String>,
+        /// Si può scegliere più di una risposta.
+        #[serde(default)]
+        many: bool,
+    },
+    /// Le risposte di chi scrive a un sondaggio, al posto di quelle di prima.
+    Vote {
+        to: String,
+        picks: Vec<u8>,
+    },
+    /// Uno degli altri, che il server non può leggere.
+    Sealed(Sealed),
     /// Vuota toglie la reazione.
     React {
         to: String,
@@ -42,12 +81,221 @@ pub enum Body {
     },
 }
 
+impl Body {
+    pub fn text(text: impl Into<String>) -> Body {
+        Body::Text { text: text.into(), reply: None, mentions: Vec::new() }
+    }
+
+    /// È un messaggio, non qualcosa che ne riguarda un altro.
+    pub fn letter(&self) -> bool {
+        matches!(
+            self,
+            Body::Text { .. } | Body::File { .. } | Body::Poll { .. } | Body::Sealed(Sealed { letter: true, .. })
+        )
+    }
+
+    /// Quello che c'è da leggere, se si legge.
+    pub fn words(self) -> Option<String> {
+        match self {
+            Body::Text { text, .. } => Some(text),
+            Body::File { name, .. } => Some(name),
+            Body::Poll { question, .. } => Some(format!("Sondaggio: {question}")),
+            _ => None,
+        }
+    }
+
+    /// L'allegato da prendere dal server.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Body::File { file, .. } => Some(file),
+            Body::Sealed(s) => s.file.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Il messaggio che riguarda.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Body::React { to, .. }
+            | Body::Edit { to, .. }
+            | Body::Delete { to }
+            | Body::Pin { to, .. }
+            | Body::Vote { to, .. } => Some(to),
+            Body::Sealed(s) => s.about.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Un messaggio chiuso per alcune persone. I testi binari sono in base64.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sealed {
+    /// Chiave usata solo per questo messaggio.
+    pub key: String,
+    /// Per ogni persona, la chiave del contenuto chiusa con la sua.
+    pub to: Vec<(String, String)>,
+    pub data: String,
+    pub sign: String,
+    /// Il messaggio che riguarda: il server lo deve sapere per eliminarlo con lui.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// L'allegato, già cifrato: il server lo deve consegnare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// È un messaggio e non una reazione o altro: conta tra quelli da leggere.
+    #[serde(default)]
+    pub letter: bool,
+}
+
+/// Una regola del server: vietato, a scelta di ognuno, o per tutti.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    Off,
+    #[default]
+    Choice,
+    On,
+}
+
+impl std::str::FromStr for Rule {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Rule, String> {
+        match s.to_lowercase().as_str() {
+            "off" | "no" | "false" => Ok(Rule::Off),
+            "choice" | "scelta" => Ok(Rule::Choice),
+            "on" | "yes" | "true" => Ok(Rule::On),
+            _ => Err("off, choice oppure on".into()),
+        }
+    }
+}
+
+/// Quello che ha deciso chi gestisce il server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rules {
+    /// Messaggi conservati sul server.
+    pub history: Rule,
+    /// Per quanti giorni.
+    pub days: u32,
+    /// Cifratura completa.
+    pub seal: Rule,
+    /// Dal link di una riunione si entra senza account.
+    pub guests: bool,
+    pub mail: bool,
+}
+
+/// Le scelte di una persona, uguali su tutti i suoi computer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wishes {
+    /// Conserva sul server tutte le conversazioni, o solo queste.
+    pub keep_all: bool,
+    pub keep: Vec<String>,
+    /// Cifra tutte le conversazioni, o solo queste.
+    pub seal_all: bool,
+    pub seal: Vec<String>,
+    /// Conversazioni senza notifiche, salvo quando si è nominati.
+    pub mute: Vec<String>,
+    /// Dopo quanti minuti avvisare per posta di un messaggio non letto.
+    pub mail: Option<u32>,
+}
+
+impl Wishes {
+    pub fn keeps(&self, with: &str) -> bool {
+        self.keep_all || self.keep.iter().any(|k| k == with)
+    }
+
+    pub fn seals(&self, with: &str) -> bool {
+        self.seal_all || self.seal.iter().any(|k| k == with)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    #[default]
+    Free,
+    Busy,
+    /// Niente notifiche.
+    Quiet,
+    Away,
+}
+
+impl Status {
+    pub const ALL: [Status; 4] = [Status::Free, Status::Busy, Status::Quiet, Status::Away];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Free => "Disponibile",
+            Status::Busy => "Occupato",
+            Status::Quiet => "Non disturbare",
+            Status::Away => "Assente",
+        }
+    }
+}
+
+/// Quello che si sa di una persona, collegata o no.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Card {
+    pub tag: String,
+    pub status: Status,
+    pub note: String,
+    /// La sua chiave pubblica; vuota se non ne ha ancora una.
+    pub key: String,
+}
+
+/// Un gruppo, o un canale aperto a tutto il team se `members` è vuoto.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    /// Vuoto quando è nuovo.
+    pub id: String,
+    pub name: String,
+    /// `tag` di chi lo gestisce.
+    pub by: String,
+    pub members: Vec<String>,
+}
+
+impl Group {
+    pub fn has(&self, tag: &str) -> bool {
+        self.members.is_empty() || self.members.iter().any(|m| m == tag)
+    }
+}
+
+/// Il numero di un gruppo: quelli delle persone non hanno la `g`.
+pub fn is_group(to: &str) -> bool {
+    to.len() == 33 && to.starts_with('g') && to[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Tutto quello che non cambia spesso, in un colpo solo.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Office {
+    pub rules: Rules,
+    pub mine: Wishes,
+    /// Arrivano a parte, con `Cards`.
+    #[serde(skip)]
+    pub cards: Vec<Card>,
+    pub groups: Vec<Group>,
+    /// Conversazioni conservate sul server, perché lo vuole almeno uno.
+    pub kept: Vec<String>,
+    /// Conversazioni che il server accetta solo cifrate.
+    pub sealed: Vec<String>,
+    /// Fin dove ho letto, da qualsiasi computer.
+    pub read: std::collections::BTreeMap<String, u64>,
+    /// L'accesso dice a che indirizzo scrivermi.
+    pub email: bool,
+    /// Posso gestire le persone della mia organizzazione.
+    pub admin: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Said {
     /// Lo sceglie chi scrive: se arriva due volte si riconosce.
     pub id: String,
     pub from: Contact,
-    /// `tag` di chi riceve, o `EVERYONE`.
+    /// `tag` di chi riceve, un gruppo, o `EVERYONE`.
     pub to: String,
     /// Millisecondi dal 1970, dall'orologio del server.
     pub at: u64,
@@ -59,6 +307,7 @@ impl Said {
     pub fn with(&self, me: &str) -> &str {
         match self.to.as_str() {
             EVERYONE => EVERYONE,
+            to if is_group(to) => to,
             to if self.from.tag == me => to,
             _ => &self.from.tag,
         }
@@ -72,6 +321,12 @@ pub struct Caller {
     pub mic: bool,
     #[serde(default)]
     pub recording: bool,
+    /// Ha alzato la mano.
+    #[serde(default)]
+    pub hand: bool,
+    /// Ha la webcam accesa.
+    #[serde(default)]
+    pub cam: bool,
 }
 
 /// Una chiamata in corso. Ci si entra e si parla come in una trasmissione, con lo stesso numero.
@@ -85,6 +340,9 @@ pub struct Call {
     /// Per alcune persone soltanto: deve squillare.
     #[serde(default)]
     pub ring: bool,
+    /// È una stanza di questa chiamata.
+    #[serde(default)]
+    pub of: Option<u32>,
     pub people: Vec<Caller>,
 }
 
@@ -107,6 +365,64 @@ pub struct Meeting {
     pub link: Option<String>,
     /// Quante volte è cambiata: serve ai calendari.
     pub version: u32,
+    pub every: Every,
+    /// Il fuso di chi l'ha creata, come "Europe/Rome": una riunione alle 9 resta alle 9 anche con l'ora legale.
+    pub zone: String,
+    /// Secondi da aggiungere a `start` per avere l'ora in quel fuso. Lo calcola il server.
+    pub offset: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Every {
+    #[default]
+    Never,
+    Day,
+    Workday,
+    Week,
+    TwoWeeks,
+    Month,
+}
+
+impl Every {
+    pub const ALL: [Every; 6] = [Every::Never, Every::Day, Every::Workday, Every::Week, Every::TwoWeeks, Every::Month];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Every::Never => "No",
+            Every::Day => "Ogni giorno",
+            Every::Workday => "Dal lunedì al venerdì",
+            Every::Week => "Ogni settimana",
+            Every::TwoWeeks => "Ogni due settimane",
+            Every::Month => "Ogni mese",
+        }
+    }
+
+    /// Il giorno della volta dopo; i giorni si contano dal 1970.
+    pub fn after(self, day: i64) -> Option<i64> {
+        // Il 1970 è cominciato di giovedì.
+        let weekday = |d: i64| (d + 3).rem_euclid(7);
+        Some(match self {
+            Every::Never => return None,
+            Every::Day => day + 1,
+            Every::Workday => (day + 1..).find(|d| weekday(*d) < 5)?,
+            Every::Week => day + 7,
+            Every::TwoWeeks => day + 14,
+            // Il 31 salta i mesi che non ce l'hanno, come nei calendari.
+            Every::Month => (day + 28..day + 62).find(|d| date(*d).2 == date(day).2)?,
+        })
+    }
+
+    fn rule(self) -> Option<&'static str> {
+        Some(match self {
+            Every::Never => return None,
+            Every::Day => "FREQ=DAILY",
+            Every::Workday => "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            Every::Week => "FREQ=WEEKLY",
+            Every::TwoWeeks => "FREQ=WEEKLY;INTERVAL=2",
+            Every::Month => "FREQ=MONTHLY",
+        })
+    }
 }
 
 impl Meeting {
@@ -114,10 +430,34 @@ impl Meeting {
         self.start + self.minutes as u64 * 60
     }
 
+    /// Quanto manca, se sta per cominciare o è già cominciata. `now` in secondi.
+    pub fn soon(&self, now: u64) -> Option<String> {
+        if now + 600 < self.start || now >= self.end() {
+            return None;
+        }
+        Some(match self.start.saturating_sub(now).div_ceil(60) {
+            0 => format!("{}: adesso", self.title),
+            1 => format!("{}: tra un minuto", self.title),
+            n => format!("{}: tra {n} minuti", self.title),
+        })
+    }
+
     /// L'indirizzo da aprire nel browser, se il link è acceso.
     pub fn url(&self, server: &str) -> Option<String> {
         let pin = self.link.as_ref()?;
         Some(format!("{}/#riunione={}&pin={pin}", server.trim_end_matches('/'), self.id))
+    }
+
+    fn time(&self, name: &str, secs: u64) -> String {
+        match self.every {
+            // Una serie va scritta nel suo fuso, o con l'ora legale si sposta.
+            Every::Never => format!("{name}:{}", utc(secs)),
+            _ if self.zone.is_empty() => format!("{name}:{}", utc(secs)),
+            _ => {
+                let t = utc(secs.saturating_add_signed(self.offset.into()));
+                format!("{name};TZID={}:{}", self.zone, t.trim_end_matches('Z'))
+            }
+        }
     }
 
     /// Per i calendari: Outlook, Google, Apple e simili. `organizer` è l'indirizzo di chi manda.
@@ -133,18 +473,19 @@ impl Meeting {
         let mut l = vec![
             "BEGIN:VCALENDAR".into(),
             "VERSION:2.0".into(),
-            "PRODID:-//condivisione-schermo//IT".into(),
+            "PRODID:-//rustrovo//IT".into(),
             format!("METHOD:{method}"),
             "BEGIN:VEVENT".into(),
             format!("UID:{}@condivisione-schermo", self.id),
             format!("SEQUENCE:{}", self.version),
             format!("DTSTAMP:{}", utc(self.start)),
-            format!("DTSTART:{}", utc(self.start)),
-            format!("DTEND:{}", utc(self.end())),
+            self.time("DTSTART", self.start),
+            self.time("DTEND", self.end()),
             format!("SUMMARY:{}", escape(&self.title)),
             format!("DESCRIPTION:{}", escape(&note)),
             format!("STATUS:{}", if cancelled { "CANCELLED" } else { "CONFIRMED" }),
         ];
+        l.extend(self.every.rule().map(|r| format!("RRULE:{r}")));
         l.extend(url.map(|u| format!("URL:{u}")));
         if let Some(o) = organizer {
             let name: String = self.by.name.chars().filter(|c| !matches!(c, '"' | ';' | ':' | ',')).collect();
@@ -200,6 +541,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn la_volta_dopo() {
+        let day = |y, m, d| (0..40_000).find(|n| date(*n) == (y, m, d)).unwrap();
+        let next = |e: Every, y, m, d| date(e.after(day(y, m, d)).unwrap());
+        assert_eq!(next(Every::Workday, 2027, 1, 1), (2027, 1, 4), "dal venerdì al lunedì");
+        assert_eq!(next(Every::Week, 2026, 12, 30), (2027, 1, 6));
+        assert_eq!(next(Every::Month, 2027, 1, 31), (2027, 3, 31));
+        assert_eq!(next(Every::Month, 2027, 2, 28), (2027, 3, 28));
+        assert_eq!(Every::Never.after(0), None);
+        let m = Meeting { title: "Punto".into(), start: 1000, minutes: 5, ..Meeting::default() };
+        assert_eq!((m.soon(399), m.soon(1300)), (None, None));
+        assert_eq!(
+            (m.soon(701).unwrap().as_str(), m.soon(1200).unwrap().as_str()),
+            ("Punto: tra 5 minuti", "Punto: adesso")
+        );
+    }
+
+    #[test]
     fn invito_per_i_calendari() {
         let m = Meeting {
             id: "ab".into(),
@@ -220,6 +578,9 @@ mod tests {
         assert!(flat.contains("https://x.example/#riunione=ab&pin=77"));
         assert!(flat.contains("CN=\"Anna Prova\":mailto:team@example.com"));
         assert!(m.ics("", None, true).contains("METHOD:CANCEL"));
+        let m = Meeting { every: Every::Workday, zone: "Europe/Rome".into(), offset: 3600, ..m };
+        let i = m.ics("", None, false);
+        assert!(i.contains("DTSTART;TZID=Europe/Rome:20261225T100000\r\n") && i.contains("BYDAY=MO,TU,WE,TH,FR"));
         assert_eq!((date(0), date(19_782), date(-1)), ((1970, 1, 1), (2024, 2, 29), (1969, 12, 31)));
     }
 }

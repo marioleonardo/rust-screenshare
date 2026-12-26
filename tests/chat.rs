@@ -91,6 +91,9 @@ async fn server() -> Server {
         smtp: Some(smtp),
         data: Some(dir.join("server")),
         max_file: 1 << 20,
+        guests: true,
+        history: Rule::Choice,
+        encryption: Rule::Choice,
         // Con AMQP_PROVA le code stanno su un RabbitMQ vero.
         amqp: std::env::var("AMQP_PROVA").ok().map(relay::Secret),
         ..Default::default()
@@ -169,7 +172,7 @@ async fn letter(ws: &mut Socket) -> (u64, Said) {
 }
 
 fn text(t: &str) -> Body {
-    Body::Text { text: t.into() }
+    Body::text(t)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -188,11 +191,11 @@ async fn messaggi_e_file_restano_sui_computer() {
     // Chi è scollegato trova tutto quando torna.
     drop(bruno);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    anna.say(&b, text("ciao 👋"));
+    anna.say(&b, text("ciao 👋")).unwrap();
     let file = std::env::temp_dir().join(format!("proj-allegato-{}.txt", std::process::id()));
     std::fs::write(&file, "contenuto").unwrap();
     anna.send_file(&b, file.clone()).unwrap();
-    anna.say(EVERYONE, text("a tutti"));
+    anna.say(EVERYONE, text("a tutti")).unwrap();
     let ticks = || {
         let all =
             anna.book(|k| k.threads().values().flat_map(|t| t.messages.iter().map(|m| m.tick)).collect::<Vec<_>>());
@@ -208,7 +211,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     let (n, id) = got
         .iter()
         .find_map(|g| match &g.1.body {
-            Body::File { file, name, size: 9 } if name.ends_with(".txt") => Some((g.0, file.clone())),
+            Body::File { file, name, size: 9, .. } if name.ends_with(".txt") => Some((g.0, file.clone())),
             _ => None,
         })
         .unwrap();
@@ -260,7 +263,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     // Bruno manda un file: si scarica da solo e il server lo dimentica.
     let r = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body("foto").send().await.unwrap();
     let id = r.text().await.unwrap();
-    let body = Body::File { name: "../../foto.png".into(), size: 4, file: id };
+    let body = Body::File { name: "../../foto.png".into(), size: 4, file: id, key: None, voice: None };
     say(&mut bruno, Ask::Say { id: b_id("4"), to: me.tag.clone(), body }).await;
     let path = || match find(&b_id("4"))?.content {
         Content::File { path, .. } => path,
@@ -270,8 +273,13 @@ async fn messaggi_e_file_restano_sui_computer() {
     let p = path().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), b"foto");
     assert!(p.starts_with(login::folder()), "{p:?}");
-    let big = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body(vec![0; 2 << 20]).send().await.unwrap();
-    assert_eq!(big.status(), 413);
+    // Più volte e più grande dei buffer: chi spedisce deve leggere il motivo, non una linea caduta.
+    for _ in 0..5 {
+        let r = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body(vec![0; 12 << 20]).send().await;
+        let r = r.unwrap();
+        assert_eq!(r.status(), 413);
+        assert!(r.text().await.unwrap().contains("supera"));
+    }
 
     // Un'altra organizzazione non può scrivere qui.
     say(&mut dario, Ask::Say { id: "x".into(), to: me.tag.clone(), body: text("no") }).await;
@@ -465,4 +473,65 @@ async fn riunioni_chiamate_e_ospiti() {
 fn s_like(fake: &Arc<Fake>, mail: &Arc<Mutex<Vec<String>>>, cfg: &relay::Config) -> Server {
     let stop = tokio::sync::oneshot::channel().0;
     Server { addr: String::new(), fake: fake.clone(), mail: mail.clone(), stop, cfg: cfg.clone() }
+}
+
+/// Basta che lo voglia uno: da lì in poi il server vede solo testo cifrato.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn una_chat_cifrata_la_leggono_solo_loro() {
+    let _one = ONE.lock().await;
+    let s = server().await;
+    sign_in(&s.addr, "anna").await;
+    let anna = lobby(&s.addr, Kind::Window);
+    let me = ready(&anna).me.unwrap().tag;
+    let mut bruno = peer(&s, "bruno", true).await;
+    wait("Bruno in rubrica", || anna.state().contacts.len() == 2);
+    let b = anna.state().contacts.into_iter().find(|c| c.tag != me).unwrap().tag;
+
+    let mut ring = seal::Ring::new(&b);
+    assert!(ring.unlock(&seal::new_code()));
+    say(&mut bruno, Ask::Key { key: ring.public().unwrap(), replace: false }).await;
+    wait("la chiave di Bruno", || anna.state().card(&b).is_some_and(|c| !c.key.is_empty()));
+    let (with, to) = (me.clone(), b.clone());
+    anna.prefer(|w| w.seal.push(to));
+    let mut office = Office::default();
+    while !ring.must(&office, &me) || !office.cards.iter().any(|c| c.tag == me && !c.key.is_empty()) {
+        let next = hear(&mut bruno, |t| match t {
+            Tell::Cards { cards } => Some((Some(cards), None)),
+            Tell::Office { office } => Some((None, Some(office))),
+            _ => None,
+        });
+        match next.await {
+            (Some(cards), _) => office.cards = cards,
+            (_, Some(o)) => office = Office { cards: std::mem::take(&mut office.cards), ..*o },
+            _ => {}
+        }
+        ring.learn(&office);
+    }
+    wait("la conversazione è cifrata", || anna.book(|k| k.sealed(&b)).unwrap());
+
+    anna.say(&b, text("segreto")).unwrap();
+    let (_, said) = letter(&mut bruno).await;
+    assert!(!json(&said).contains("segreto"), "il server lo vede");
+    let open = |said: &Said| ring.unwrap(said).ok().unwrap();
+    assert!(matches!(open(&said), Body::Text { text, .. } if text == "segreto"));
+
+    anna.send_voice(&b, &vec![vec![0xf8, 0xff, 0xfe]; 60]).unwrap();
+    let (_, said) = letter(&mut bruno).await;
+    let Body::File { name, key: Some(_), voice: Some(2), .. } = open(&said) else { panic!("non è un vocale") };
+    assert!(name.starts_with("vocale-") && name.ends_with(".ogg"));
+
+    let file = std::env::temp_dir().join(format!("proj-segreto-{}.txt", std::process::id()));
+    std::fs::write(&file, "dentro").unwrap();
+    anna.send_file(&b, file.clone()).unwrap();
+    let (_, said) = letter(&mut bruno).await;
+    let Body::File { name, key, .. } = open(&said) else { panic!("non è un file") };
+    assert!(name.ends_with(".txt") && key.is_some());
+
+    let id = "da-bruno".to_string();
+    let body = ring.wrap(&office, &with, &id, &text("anche io")).unwrap();
+    say(&mut bruno, Ask::Say { id, to: with, body }).await;
+    let last = || anna.book(|k| k.thread(&b).and_then(|t| t.messages.last().cloned())).flatten();
+    wait("la risposta", || last().is_some_and(|m| m.content == Content::Text("anche io".into()) && m.sealed));
+    let _ = std::fs::remove_file(file);
+    drop(s.stop);
 }

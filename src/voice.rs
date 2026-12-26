@@ -2,10 +2,11 @@
 //! Gli altoparlanti si accendono quando qualcuno parla; il microfono solo quando lo decide chi lo usa.
 
 use crate::audio::{self, Device};
-use sonora::config::{EchoCanceller, GainController2, HighPassFilter, NoiseSuppression};
+use serde::{Deserialize, Serialize};
+use sonora::config::{EchoCanceller, GainController2, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, StreamConfig};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -131,6 +132,74 @@ impl Speaker {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Noise {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Max,
+}
+
+impl Noise {
+    pub const ALL: [Noise; 5] = [Noise::Off, Noise::Low, Noise::Medium, Noise::High, Noise::Max];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Noise::Off => "Spenta",
+            Noise::Low => "Leggera",
+            Noise::Medium => "Media",
+            Noise::High => "Forte",
+            Noise::Max => "Massima",
+        }
+    }
+}
+
+/// Come trattare l'audio delle chiamate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tuning {
+    pub noise: Noise,
+    pub echo: bool,
+    /// Alza chi parla piano e abbassa chi grida.
+    pub gain: bool,
+    /// Toglie rimbombi e colpi sulla scrivania.
+    pub low_cut: bool,
+    /// None = quello del sistema.
+    pub mic: Option<String>,
+    pub speaker: Option<String>,
+    /// Volume delle voci, 1 = com'è.
+    pub volume: f32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning { noise: Noise::Medium, echo: true, gain: true, low_cut: true, mic: None, speaker: None, volume: 1.0 }
+    }
+}
+
+impl Tuning {
+    fn config(&self) -> sonora::Config {
+        let level = match self.noise {
+            Noise::Off => None,
+            Noise::Low => Some(NoiseSuppressionLevel::Low),
+            Noise::Medium => Some(NoiseSuppressionLevel::Moderate),
+            Noise::High => Some(NoiseSuppressionLevel::High),
+            Noise::Max => Some(NoiseSuppressionLevel::VeryHigh),
+        };
+        sonora::Config {
+            high_pass_filter: self.low_cut.then(HighPassFilter::default),
+            echo_canceller: self.echo.then(EchoCanceller::default),
+            noise_suppression: level.map(|level| NoiseSuppression { level, ..Default::default() }),
+            gain_controller2: self
+                .gain
+                .then(|| GainController2 { adaptive_digital: Some(Default::default()), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+}
+
 /// Dal microfono ai pacchetti: toglie eco e rumore, livella il volume, tace se si tace.
 pub struct Mouth {
     apm: AudioProcessing,
@@ -144,25 +213,19 @@ pub struct Mouth {
 }
 
 impl Mouth {
-    pub fn new() -> Result<Mouth, Error> {
+    pub fn new(t: &Tuning) -> Result<Mouth, Error> {
         let mut enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
         enc.set_bitrate(opus::Bitrate::Bits(24_000))?;
         enc.set_inband_fec(true)?;
         enc.set_packet_loss_perc(5)?;
         enc.set_complexity(5)?;
         let one = StreamConfig::new(RATE, 1);
-        let config = sonora::Config {
-            high_pass_filter: Some(HighPassFilter::default()),
-            echo_canceller: Some(EchoCanceller::default()),
-            noise_suppression: Some(NoiseSuppression::default()),
-            gain_controller2: Some(GainController2 {
-                adaptive_digital: Some(Default::default()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let apm = AudioProcessing::builder().config(config).capture_config(one).render_config(one).build();
+        let apm = AudioProcessing::builder().config(t.config()).capture_config(one).render_config(one).build();
         Ok(Mouth { apm, enc, half: Vec::new(), before: VecDeque::new(), floor: 0.001, hang: 0, level: 0.0 })
+    }
+
+    pub fn tune(&mut self, t: &Tuning) {
+        self.apm.apply_config(t.config());
     }
 
     /// Quello che esce dagli altoparlanti, 10 ms alla volta: è l'eco da togliere.
@@ -202,10 +265,190 @@ impl Mouth {
     }
 }
 
+/// Come va la prova della propria voce.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rehearsal {
+    /// Si sta registrando, con che volume.
+    Speak(f32),
+    Listen,
+    Done,
+    Failed(String),
+}
+
+/// Registra qualche secondo e lo fa risentire com'arriva agli altri. Finisce da sola.
+pub fn rehearse(t: &Tuning, mut tell: impl FnMut(Rehearsal)) {
+    let mut run = || -> Result<(), Error> {
+        let mut mouth = Mouth::new(t)?;
+        let mut voice = Vec::new();
+        {
+            let mut d = audio::microphone(t.mic.as_deref())?;
+            let (mut waiting, start) = (VecDeque::new(), Instant::now());
+            while start.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(50));
+                let raw: Vec<f32> = d.ring.lock().unwrap().drain(..).collect();
+                d.resampler.run(&raw, &mut waiting);
+                while waiting.len() >= TEN_MS {
+                    let ten: Vec<f32> = waiting.drain(..TEN_MS).collect();
+                    voice.extend(mouth.say(&ten));
+                }
+                tell(Rehearsal::Speak(mouth.level));
+            }
+        }
+        if voice.is_empty() {
+            return Err("non si sente nessuna voce".into());
+        }
+        tell(Rehearsal::Listen);
+        let mut dec = opus::Decoder::new(RATE, opus::Channels::Mono)?;
+        let mut o = audio::speakers(1, t.speaker.as_deref())?;
+        for p in voice {
+            let mut out = vec![0.0; SAMPLES];
+            dec.decode_float(&p, &mut out, false)?;
+            out.iter_mut().for_each(|v| *v = (*v * t.volume).clamp(-1.0, 1.0));
+            let mut ready = Vec::new();
+            o.resampler.run(&out, &mut ready);
+            o.ring.lock().unwrap().extend(ready);
+        }
+        let end = Instant::now() + Duration::from_secs(6);
+        while !o.ring.lock().unwrap().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(())
+    };
+    let r = run();
+    tell(r.map_or_else(|e| Rehearsal::Failed(e.to_string()), |_| Rehearsal::Done));
+}
+
+/// Pacchetti, volume ed eventuale errore.
+type Taken = (Vec<Vec<u8>>, f32, Option<String>);
+
+/// Un messaggio vocale che si sta registrando.
+pub struct Recorder {
+    now: Arc<Mutex<Taken>>,
+    stop: Arc<AtomicBool>,
+    pub since: Instant,
+}
+
+impl Recorder {
+    /// Dieci minuti, poi si ferma da solo.
+    pub const LONG: Duration = Duration::from_secs(600);
+
+    pub fn start(t: Tuning) -> Recorder {
+        let (now, stop) = (Arc::new(Mutex::new((Vec::new(), 0.0, None))), Arc::new(AtomicBool::new(false)));
+        let (n, end) = (now.clone(), stop.clone());
+        let since = Instant::now();
+        std::thread::spawn(move || {
+            let run = || -> Result<(), Error> {
+                let mut mouth = Mouth::new(&t)?;
+                let mut d = audio::microphone(t.mic.as_deref())?;
+                let mut waiting = VecDeque::new();
+                while !end.load(Relaxed) && since.elapsed() < Self::LONG {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let raw: Vec<f32> = d.ring.lock().unwrap().drain(..).collect();
+                    d.resampler.run(&raw, &mut waiting);
+                    while waiting.len() >= TEN_MS {
+                        let ten: Vec<f32> = waiting.drain(..TEN_MS).collect();
+                        let new = mouth.say(&ten);
+                        n.lock().unwrap().0.extend(new);
+                    }
+                    n.lock().unwrap().1 = mouth.level;
+                    if d.broken.load(Relaxed) {
+                        return Err("si è scollegato".into());
+                    }
+                }
+                Ok(())
+            };
+            if let Err(e) = run() {
+                n.lock().unwrap().2 = Some(format!("Il microfono non va: {e}."));
+            }
+        });
+        Recorder { now, stop, since }
+    }
+
+    /// Volume di adesso, ed eventuale errore.
+    pub fn status(&self) -> (f32, Option<String>) {
+        let n = self.now.lock().unwrap();
+        ((n.1 * 6.0).min(1.0), n.2.clone())
+    }
+
+    pub fn finish(self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.now.lock().unwrap().0)
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+/// Un messaggio vocale che si sta ascoltando.
+pub struct Player {
+    /// Pacchetti già suonati, e vero quando ha finito.
+    now: Arc<(AtomicUsize, AtomicBool)>,
+    stop: Arc<AtomicBool>,
+    pub len: usize,
+    pub error: Arc<Mutex<Option<String>>>,
+}
+
+impl Player {
+    pub fn start(packets: Vec<Vec<u8>>, t: Tuning, notify: crate::Notify) -> Player {
+        let (now, stop, error) = <(Arc<(AtomicUsize, AtomicBool)>, Arc<AtomicBool>, Arc<Mutex<_>>)>::default();
+        let len = packets.len();
+        let (n, end, wrong) = (now.clone(), stop.clone(), error.clone());
+        std::thread::spawn(move || {
+            let run = || -> Result<(), Error> {
+                let mut dec = opus::Decoder::new(RATE, opus::Channels::Mono)?;
+                let mut o = audio::speakers(1, t.speaker.as_deref())?;
+                for p in packets {
+                    while o.ring.lock().unwrap().len() > o.rate as usize / 5 {
+                        if end.load(Relaxed) || o.broken.load(Relaxed) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let mut out = vec![0.0; SAMPLES];
+                    dec.decode_float(&p, &mut out, false)?;
+                    out.iter_mut().for_each(|v| *v = (*v * t.volume).clamp(-1.0, 1.0));
+                    let mut ready = Vec::new();
+                    o.resampler.run(&out, &mut ready);
+                    o.ring.lock().unwrap().extend(ready);
+                    n.0.fetch_add(1, Relaxed);
+                }
+                // Quello che resta in coda si deve ancora sentire.
+                std::thread::sleep(Duration::from_millis(350));
+                Ok(())
+            };
+            if let Err(e) = run() {
+                *wrong.lock().unwrap() = Some(format!("Non riesco a farlo sentire: {e}."));
+            }
+            n.1.store(true, Relaxed);
+            notify();
+        });
+        Player { now, stop, len, error }
+    }
+
+    /// Quanto è avanti, da 0 a 1.
+    pub fn part(&self) -> f32 {
+        self.now.0.load(Relaxed) as f32 / self.len.max(1) as f32
+    }
+
+    pub fn done(&self) -> bool {
+        self.now.1.load(Relaxed)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
 enum Do {
     Play { share: u32, by: u32, seq: u16, data: Vec<u8> },
     Forget(u32),
     Mic(bool),
+    Tune(Tuning),
     Quit,
 }
 
@@ -229,11 +472,11 @@ pub struct Voice {
 
 impl Voice {
     /// `send` riceve i pacchetti da mandare.
-    pub fn start(send: impl FnMut(Vec<u8>) + Send + 'static) -> Voice {
+    pub fn start(t: Tuning, send: impl FnMut(Vec<u8>) + Send + 'static) -> Voice {
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let s = status.clone();
-        Voice { tx, status, thread: Some(std::thread::spawn(move || run(rx, &s, send))) }
+        Voice { tx, status, thread: Some(std::thread::spawn(move || run(rx, &s, t, send))) }
     }
 
     pub fn play(&self, share: u32, by: u32, seq: u16, data: &[u8]) {
@@ -252,6 +495,11 @@ impl Voice {
         let _ = self.tx.send(Do::Mic(on));
     }
 
+    /// Vale subito, anche a metà di una frase.
+    pub fn tune(&self, t: Tuning) {
+        let _ = self.tx.send(Do::Tune(t));
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -266,7 +514,7 @@ impl Drop for Voice {
     }
 }
 
-fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) {
+fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut tuning: Tuning, mut send: impl FnMut(Vec<u8>)) {
     let mut mixer = Mixer::default();
     let mut out: Option<Device> = None;
     let mut mic: Option<(Device, Mouth, VecDeque<f32>)> = None;
@@ -294,7 +542,7 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
                     last = Instant::now();
                     mixer.push(share, by, seq, &data);
                     if out.is_none() && retry <= last {
-                        match audio::speakers(1) {
+                        match audio::speakers(1, tuning.speaker.as_deref()) {
                             Ok(d) => out = Some(d),
                             Err(e) => {
                                 retry = last + REST;
@@ -306,8 +554,26 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
                 }
                 Do::Forget(share) => mixer.forget(share),
                 Do::Mic(false) => (mic, *audio::HEARD.lock().unwrap()) = (None, None),
+                Do::Tune(t) => {
+                    if t.speaker != tuning.speaker {
+                        (out, retry) = (None, Instant::now());
+                    }
+                    if let Some(m) = &mut mic {
+                        if t.mic != tuning.mic {
+                            match audio::microphone(t.mic.as_deref()) {
+                                Ok(d) => m.0 = d,
+                                Err(e) => log::warn!("microfono: {e}"),
+                            }
+                        }
+                        m.1.tune(&t);
+                    }
+                    tuning = t;
+                }
                 Do::Mic(true) if mic.is_none() => {
-                    let open = || Ok::<_, Error>((audio::microphone()?, Mouth::new()?, VecDeque::new()));
+                    let open = || {
+                        let d = audio::microphone(tuning.mic.as_deref())?;
+                        Ok::<_, Error>((d, Mouth::new(&tuning)?, VecDeque::new()))
+                    };
                     match open() {
                         Ok(m) => (mic, status.lock().unwrap().error) = (Some(m), None),
                         Err(e) => {
@@ -334,7 +600,10 @@ fn run(rx: Receiver<Do>, status: &Mutex<Status>, mut send: impl FnMut(Vec<u8>)) 
         if let Some(o) = &mut out {
             // Circa 40 ms pronti da suonare.
             while o.ring.lock().unwrap().len() < o.rate as usize / 25 {
-                let Some(v) = mixer.pull() else { break };
+                let Some(mut v) = mixer.pull() else { break };
+                if tuning.volume != 1.0 {
+                    v.iter_mut().for_each(|v| *v = (*v * tuning.volume).clamp(-1.0, 1.0));
+                }
                 audio::talking();
                 if mic.is_some() {
                     far.extend(v.iter().copied());
@@ -383,7 +652,7 @@ mod tests {
 
     #[test]
     fn si_sente_e_pesa_poco() {
-        let (mut mouth, mut mixer) = (Mouth::new().unwrap(), Mixer::default());
+        let (mut mouth, mut mixer) = (Mouth::new(&Tuning::default()).unwrap(), Mixer::default());
         let (mut bytes, mut seq, mut out) = (0, 0u16, Vec::new());
         for n in 0..500 {
             let ten: Vec<f32> = (0..TEN_MS).map(|i| talk(n * TEN_MS + i)).collect();
@@ -403,7 +672,7 @@ mod tests {
 
     #[test]
     fn nel_silenzio_non_parte_nulla() {
-        let mut mouth = Mouth::new().unwrap();
+        let mut mouth = Mouth::new(&Tuning::default()).unwrap();
         let mut rng = 1u32;
         let mut sent = 0;
         for n in 0..500 {
@@ -420,8 +689,32 @@ mod tests {
     }
 
     #[test]
+    fn il_rumore_scende_quanto_si_chiede() {
+        let left = |noise| {
+            let t = Tuning { noise, gain: false, ..Tuning::default() };
+            let mut mouth = Mouth::new(&Tuning::default()).unwrap();
+            // Cambiata al volo, come dalle impostazioni.
+            mouth.tune(&t);
+            let (mut rng, mut sum) = (1u32, 0.0);
+            for n in 0..400 {
+                let mut hiss = || {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng >> 16) as f32 / 65536.0 * 0.1 - 0.05
+                };
+                let ten: Vec<f32> = (0..TEN_MS).map(|_| hiss()).collect();
+                mouth.say(&ten);
+                sum += if n > 200 { mouth.level } else { 0.0 };
+            }
+            sum
+        };
+        let all = Noise::ALL.map(left);
+        assert!(all.windows(2).all(|w| w[1] < w[0]), "{all:?}");
+        assert!(all[2] < all[0] * 0.4, "la media deve togliere almeno due terzi: {all:?}");
+    }
+
+    #[test]
     fn toglie_l_eco() {
-        let mut mouth = Mouth::new().unwrap();
+        let mut mouth = Mouth::new(&Tuning::default()).unwrap();
         let (mut echo, mut left) = (Vec::new(), 0);
         let delay = 30 * RATE as usize / 1000;
         for n in 0..1500 {

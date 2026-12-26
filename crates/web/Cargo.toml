@@ -7,6 +7,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
+seal = { path = "../seal" }
 video = { path = "../video", default-features = false }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
@@ -17,11 +18,11 @@ js-sys = "0.3.107"
 [dependencies.web-sys]
 version = "0.3.107"
 features = [
-    "AddEventListenerOptions", "AudioBuffer", "AudioContextOptions", "CodecState", "EncodedAudioChunk", "EncodedAudioChunkInit", "EncodedAudioChunkType", "EventTarget", "AudioBufferSourceNode", "AudioContext", "AudioData", "AudioDataCopyToOptions", "AudioDataInit",
+    "AddEventListenerOptions", "CssStyleDeclaration", "HtmlTextAreaElement", "HtmlDialogElement", "HtmlCollection", "NodeList", "Notification", "NotificationOptions", "NotificationPermission", "ScrollIntoViewOptions", "ScrollLogicalPosition", "AudioBuffer", "AudioContextOptions", "CodecState", "EncodedAudioChunk", "EncodedAudioChunkInit", "EncodedAudioChunkType", "EventTarget", "AudioBufferSourceNode", "AudioContext", "AudioData", "AudioDataCopyToOptions", "AudioDataInit",
     "AudioDecoder", "AudioDecoderConfig", "AudioDecoderInit", "AudioDestinationNode", "AudioEncoder",
     "AudioEncoderConfig", "AudioEncoderInit", "AudioNode", "AudioSampleFormat", "BaseAudioContext", "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "Crypto", "Clipboard", "CloseEvent",
     "DisplayMediaStreamConstraints", "Document", "DomTokenList", "Element", "File", "FileList", "EncodedVideoChunk", "EncodedVideoChunkInit",
-    "EncodedVideoChunkType", "Event", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement",
+    "EncodedVideoChunkType", "Event", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement", "HtmlAudioElement", "HtmlMediaElement", "ImageBitmap",
     "HtmlInputElement", "HtmlSelectElement", "HtmlVideoElement", "ImageData", "LatencyMode", "Location",
     "MediaDevices", "MediaStream", "MediaStreamConstraints", "MediaStreamTrack", "MouseEvent", "PointerEvent", "MessageEvent", "Navigator", "Performance", "Request", "RequestInit", "Response", "Storage", "SubtleCrypto", "UrlSearchParams", "History", "DomRect", "MediaStreamAudioSourceNode", "AudioWorklet", "AudioWorkletNode", "MessagePort", "KeyboardEvent", "WheelEvent", "Node", "TextMetrics",
     "Url", "VideoDecoder", "VideoDecoderConfig", "VideoDecoderInit", "VideoEncoder", "VideoEncoderConfig",

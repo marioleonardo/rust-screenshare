@@ -17,7 +17,7 @@ const ORG_NAME: &str = "urn:zitadel:iam:user:resourceowner:name";
 /// Differenza tollerata tra gli orologi.
 const SKEW: u64 = 60;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Oidc {
     pub issuer: String,
     /// App nativa, per il programma desktop.
@@ -31,6 +31,35 @@ pub struct Oidc {
     /// Campo che distingue un team dall'altro, se non è Zitadel. `*`: tutti nello stesso.
     pub team_claim: Option<String>,
     pub scopes: Option<String>,
+    /// Ruolo di chi gestisce le persone della sua organizzazione.
+    pub admin: String,
+    /// Ruolo di chi crea ed elimina le organizzazioni.
+    pub owner: String,
+}
+
+/// Quanto può gestire una persona.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rank {
+    #[default]
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Default for Oidc {
+    fn default() -> Self {
+        Oidc {
+            issuer: String::new(),
+            client_id: String::new(),
+            web_client_id: String::new(),
+            role: None,
+            role_claim: None,
+            team_claim: None,
+            scopes: None,
+            admin: "admin".into(),
+            owner: "owner".into(),
+        }
+    }
 }
 
 /// Un ruolo può arrivare da solo, in un elenco o come chiave, secondo il provider.
@@ -50,8 +79,11 @@ pub struct User {
     /// Persone di organizzazioni diverse non si vedono.
     pub org: String,
     pub org_name: String,
+    /// Dove scrivergli, se l'accesso lo dice.
+    pub email: Option<String>,
     /// Secondi Unix.
     pub expires: u64,
+    pub rank: Rank,
 }
 
 pub enum Denied {
@@ -278,13 +310,23 @@ impl Verifier {
             c => text(c.unwrap_or(ORG)),
         };
         let org = org.ok_or_else(|| Denied::Role("l'accesso non dice di che team sei: vedi OIDC_TEAM_CLAIM".into()))?;
+        // Un ruolo avuto in un'altra organizzazione non vale nella propria.
+        let holds = |role: &str| info[ROLES][role].get(org).is_some();
+        let rank = match (holds(&self.cfg.owner), holds(&self.cfg.admin)) {
+            (true, _) => Rank::Owner,
+            (_, true) => Rank::Admin,
+            _ => Rank::Member,
+        };
         let name = text("name").or(text("preferred_username")).unwrap_or("Senza nome");
         Ok(User {
             sub: sub.into(),
             name: name.chars().filter(|c| !c.is_control()).take(80).collect(),
             org: org.into(),
             org_name: text(ORG_NAME).unwrap_or_default().chars().take(80).collect(),
+            // Un indirizzo non verificato potrebbe essere di qualcun altro.
+            email: text("email").filter(|e| info["email_verified"] == true && crate::mail::valid(e)).map(String::from),
             expires,
+            rank,
         })
     }
 }

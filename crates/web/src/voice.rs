@@ -48,7 +48,12 @@ struct Audio {
     ctx: Option<AudioContext>,
     speakers: HashMap<u32, Speaker>,
     next: HashMap<u32, f64>,
+    /// Quando si è sentito ognuno l'ultima volta.
+    heard: HashMap<u32, f64>,
     mic: Option<Mic>,
+    /// Il messaggio vocale che si sta registrando.
+    memo: Option<Mic>,
+    packets: Vec<Vec<u8>>,
     /// Cambia a ogni apertura o chiusura: un permesso arrivato tardi non apre nulla.
     turn: u32,
 }
@@ -72,6 +77,25 @@ pub fn supported() -> bool {
     ["AudioDecoder", "AudioEncoder"].iter().all(|k| js_sys::Reflect::has(&window(), &(*k).into()).unwrap_or(false))
 }
 
+/// Comincia un messaggio vocale. Va chiamata solo su un gesto della persona.
+pub fn record(done: impl FnOnce(Result<(), String>) + 'static) {
+    AUDIO.with_borrow_mut(|a| (a.memo, a.packets) = (None, Vec::new()));
+    let take = |p| {
+        let _ = AUDIO.with(|a| a.try_borrow_mut().map(|mut a| a.packets.push(p)));
+    };
+    spawn_local(async move {
+        let r = open(take, false).await;
+        done(r.map(|m| AUDIO.with_borrow_mut(|a| a.memo = Some(m))).map_err(|e| explain(&e)));
+    });
+}
+
+/// Quello registrato finora; il microfono si chiude.
+pub fn recorded() -> Vec<Vec<u8>> {
+    let memo = AUDIO.with_borrow_mut(|a| a.memo.take());
+    drop(memo);
+    AUDIO.with_borrow_mut(|a| std::mem::take(&mut a.packets))
+}
+
 /// Va chiamata su un gesto della persona, o il browser resta muto.
 pub fn wake() {
     let _ = AUDIO.with_borrow_mut(context);
@@ -87,8 +111,14 @@ pub fn hush(by: u32) {
     });
 }
 
+/// Si sente adesso.
+pub fn talking(by: u32) -> bool {
+    AUDIO.with_borrow(|a| a.heard.get(&by).is_some_and(|t| now() - t < 400.0))
+}
+
 pub fn play(by: u32, seq: u32, opus: &[u8]) {
     AUDIO.with_borrow_mut(|a| {
+        a.heard.insert(by, now());
         if context(a).is_err() {
             return;
         }
@@ -152,10 +182,10 @@ pub fn silence() {
         for s in a.speakers.values() {
             let _ = s.dec.close();
         }
-        if let Some(c) = a.ctx.take() {
-            let _ = c.close();
-        }
-        *a = Audio { turn: a.turn + 1, ..Audio::default() };
+        let (memo, packets) = (a.memo.take(), std::mem::take(&mut a.packets));
+        // Un messaggio vocale a metà continua.
+        let ctx = a.ctx.take().filter(|c| memo.is_some() || c.close().is_err());
+        *a = Audio { turn: a.turn + 1, ctx, memo, packets, ..Audio::default() };
     });
 }
 
@@ -173,7 +203,7 @@ pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
         a.turn
     });
     spawn_local(async move {
-        let r = open(send).await;
+        let r = open(send, true).await;
         let kept = AUDIO.with_borrow_mut(|a| match r {
             Ok(m) if a.turn == turn => {
                 a.mic = Some(m);
@@ -188,12 +218,14 @@ pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
     });
 }
 
-async fn open(send: impl Fn(Vec<u8>) + 'static) -> Result<Mic, JsValue> {
+/// Con `gate` nelle pause non parte nulla.
+async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsValue> {
     let ctx = AUDIO.with_borrow_mut(context)?;
     let ask = MediaStreamConstraints::new();
     let audio = js_sys::Object::new();
-    for k in ["echoCancellation", "noiseSuppression", "autoGainControl"] {
-        js_sys::Reflect::set(&audio, &k.into(), &JsValue::TRUE)?;
+    let s = crate::setup::sound();
+    for (k, on) in [("echoCancellation", s.echo), ("noiseSuppression", s.noise), ("autoGainControl", s.gain)] {
+        js_sys::Reflect::set(&audio, &k.into(), &on.into())?;
     }
     ask.set_audio(&audio);
     let media = window().navigator().media_devices()?;
@@ -231,7 +263,7 @@ async fn open(send: impl Fn(Vec<u8>) + 'static) -> Result<Mic, JsValue> {
         let level = (f.iter().map(|v| v * v).sum::<f32>() / f.len().max(1) as f32).sqrt();
         floor = if level < floor { level } else { floor * 1.005 + 1e-7 }.clamp(1e-5, 0.02);
         hang = if level > (floor * 3.0).max(0.003) { 15 } else { hang.saturating_sub(1) };
-        if hang == 0 {
+        if gate && hang == 0 {
             return;
         }
         let bytes: Vec<u8> = f.drain(..).flat_map(f32::to_le_bytes).collect();

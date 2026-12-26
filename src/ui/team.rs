@@ -2,12 +2,13 @@
 
 use super::wall::{question, Wall};
 use super::*;
-use crate::login::{self, Auto};
+use crate::login;
 use crate::source::Target;
 use crate::team::{self, Granted, Phase, Request, Wants};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use video::look::Icon;
 use video::team::{Ask, Kind};
 
 pub enum Step {
@@ -24,7 +25,7 @@ pub struct Squad {
     signing: Option<mpsc::Receiver<Result<(), String>>>,
     /// Provider chiesto al server.
     asking: Option<mpsc::Receiver<Result<(String, String), String>>>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     seen: HashSet<String>,
     /// Richiesta di trasmettere mandata, in attesa del permesso.
     asked: Option<(Target, Instant)>,
@@ -37,14 +38,17 @@ pub struct Squad {
     asked_at: Instant,
     alone: bool,
     alerted: usize,
-    autostart: Option<bool>,
-    talk: super::talk::Talk,
+    pub(super) autostart: Option<bool>,
+    pub(super) talk: super::talk::Talk,
     agenda: super::agenda::Agenda,
+    pub(super) stage: super::stage::Stage,
     /// La chat è sullo schermo.
     pub chatting: bool,
     told: HashSet<(String, u64, bool)>,
     /// Chiamate a cui si è detto di no.
     ignored: HashSet<u32>,
+    /// Riunioni proposte e rimandate.
+    later: HashSet<(String, u64)>,
 }
 
 /// Le finestre dell'app in pixel (None = posizione ignota), e se una ha la tastiera.
@@ -124,9 +128,11 @@ impl Squad {
             autostart: None,
             talk: Default::default(),
             agenda: Default::default(),
+            stage: Default::default(),
             chatting: false,
             told: HashSet::new(),
             ignored: HashSet::new(),
+            later: HashSet::new(),
         };
         s.connect(ctx);
         s
@@ -162,9 +168,18 @@ impl Squad {
         let p = &self.prefs;
         self.lobby = (p.signed_in && !p.server.is_empty())
             .then(|| Lobby::start(p.server.clone(), p.device.clone(), Kind::Window, waker(ctx)));
+        if let Some(l) = &self.lobby {
+            l.tune(p.sound.clone());
+        }
     }
 
-    fn save(&mut self) {
+    pub(super) fn sign_out(&mut self) {
+        login::sign_out(&self.prefs.server);
+        (self.lobby, self.wall, self.prefs.signed_in) = (None, Wall::default(), false);
+        self.save();
+    }
+
+    pub(super) fn save(&mut self) {
         if let Err(e) = self.prefs.save() {
             self.error = Some(e);
         }
@@ -218,7 +233,7 @@ impl Squad {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
         }
         if !focused || bell {
-            notes.into_iter().for_each(|(t, n)| crate::chat::notify(t, n));
+            self.prefs.hush(notes).into_iter().for_each(|(t, n)| crate::chat::notify(t, n));
         }
         if !s.meetings.is_empty() {
             // Per avvisare delle riunioni anche se non succede altro.
@@ -299,6 +314,41 @@ impl Squad {
         });
     }
 
+    /// La riunione che sta per cominciare, con un pulsante solo per entrare.
+    pub fn soon(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = &self.lobby else { return };
+        let s = l.state();
+        let inside = s.in_call().and_then(|c| c.meeting.clone());
+        let fresh = |m: &&video::chat::Meeting| {
+            Some(&m.id) != inside.as_ref() && !self.later.contains(&(m.id.clone(), m.start))
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let next = s.meetings.iter().filter(fresh).find_map(|m| Some((m.soon(now)?, m)));
+        let Some((what, m)) = next.filter(|_| s.phase == Phase::Online) else { return };
+        egui::Panel::top("tra-poco").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(what);
+                if ui.add(primary(ui, "Entra ora")).clicked() {
+                    l.call(String::new(), vec![], Some(m.id.clone()));
+                }
+                if ui.button("Dopo").clicked() {
+                    self.later.insert((m.id.clone(), m.start));
+                }
+            });
+        });
+    }
+
+    /// Apre la prossima conversazione da leggere: prima quelle in cui mi hanno nominato.
+    pub fn next_unread(&mut self) -> bool {
+        let Some(l) = &self.lobby else { return false };
+        let me = l.state().me.map(|m| m.tag).unwrap_or_default();
+        let next = l.book(|b| {
+            let new = b.threads().iter().filter(|(w, t)| t.unread() > 0 && self.talk.with.as_ref() != Some(w));
+            new.min_by_key(|(_, t)| (!t.called(&me), t.messages.last().map(|m| m.at))).map(|(w, _)| w.clone())
+        });
+        next.flatten().map(|w| self.talk.open(w, None)).is_some()
+    }
+
     /// Chi sta chiamando e la chiamata in corso, qualunque pagina sia aperta. `side`: la chat sta di lato.
     pub fn call_bar(&mut self, ui: &mut egui::Ui, side: bool) {
         let unread = self.unread();
@@ -325,37 +375,72 @@ impl Squad {
         if let Some(c) = s.in_call() {
             egui::Panel::top("chiamata").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("In chiamata: {}", c.title));
-                    super::wall::mic(ui, l, &s, c.id);
-                    if !side {
-                        // Se c'è uno schermo aperto, il pulsante è lì.
-                        self.record.bar(ui, Some((l, c.id)), None, |_| {});
-                    }
-                    super::record::who(ui, &s, c.id);
-                    if side && ui.selectable_label(self.talk.side, format!("Chat ({unread})")).clicked() {
-                        self.talk.side = !self.talk.side;
-                    }
-                    if ui.add(danger("Esci dalla chiamata")).clicked() {
-                        l.hang_up();
-                    }
+                    ui.strong(&c.title);
                     let mut all: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).collect();
-                    all.sort_by_key(|p| !p.mic);
+                    all.sort_by_key(|p| (!p.hand, !p.mic));
                     for p in &all {
                         let talking = super::wall::talking(&s, c.id, p.person);
-                        let t = RichText::new(if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) });
-                        ui.label(if talking { t.color(accent(ui)).strong() } else { t });
+                        let tag = s.people.iter().find(|x| x.id == p.person).map_or(p.name.as_str(), |x| &x.tag);
+                        parts::seat(ui, tag, &p.name, talking);
+                        let hand = if p.hand { "✋ " } else { "" };
+                        ui.label(format!("{hand}{}{}", p.name, if p.mic { "" } else { " (muto)" }));
                     }
                     if all.is_empty() {
                         ui.weak("Per ora ci sei solo tu.");
                     }
+                    super::record::who(ui, &s, c.id);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    super::wall::mic(ui, l, &s, c.id);
+                    self.stage.camera(ui, l, &s, &self.prefs.camera);
+                    let up = c.people.iter().any(|p| Some(p.person) == me && p.hand);
+                    if parts::big(ui, Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" }, up, false)
+                        .clicked()
+                    {
+                        l.ask(Ask::Hand { share: c.id, on: !up });
+                    }
+                    if side {
+                        let name = if unread > 0 { format!("Chat ({unread})") } else { "Chat".into() };
+                        if parts::big_with(ui, Tab::Chat.icon(), &name, self.talk.side, false).clicked() {
+                            self.talk.side = !self.talk.side;
+                        }
+                    } else {
+                        // Se c'è uno schermo aperto, il pulsante è lì.
+                        self.record.bar(ui, Some((l, c.id)), None, |_| {});
+                    }
+                    self.stage.tools(ui, l, &s, c);
+                    // Lontano dal microfono: così non si esce per sbaglio.
+                    ui.add_space(16.0);
+                    if parts::big(ui, Icon::Hang, "Esci dalla chiamata", false, true).clicked() {
+                        l.hang_up();
+                    }
                 });
             });
-            if !side {
+            if !side && self.record.speaks() {
                 egui::Panel::top("registrazione").show(ui, |ui| self.record.captions(ui));
             }
+            self.stage.faces(ui, l, &s, c, side);
+            if side && self.stage.drawing(&s) {
+                let half = ui.available_width() * 0.5;
+                egui::Panel::right("lavagna-di-lato").default_size(half).show(ui, |ui| self.stage.board(ui, l, &s));
+            }
             if side && self.talk.side {
+                self.talk.speech = self.record.speech();
+                self.talk.sound.clone_from(&self.prefs.sound);
                 egui::Panel::right("chat-di-lato").default_size(320.0).show(ui, |ui| self.talk.show(ui, l, true));
             }
+        }
+    }
+
+    /// La lavagna prende il posto della sezione aperta.
+    pub fn drawing(&self) -> bool {
+        self.lobby.as_ref().is_some_and(|l| self.stage.drawing(&l.state()))
+    }
+
+    pub fn board(&mut self, ui: &mut egui::Ui) {
+        if let Some(l) = &self.lobby {
+            let s = l.state();
+            egui::CentralPanel::default().show(ui, |ui| self.stage.board(ui, l, &s));
         }
     }
 
@@ -364,8 +449,10 @@ impl Squad {
     }
 
     pub fn chat(&mut self, ui: &mut egui::Ui) {
+        self.talk.speech = self.record.speech();
+        self.talk.sound.clone_from(&self.prefs.sound);
         match &self.lobby {
-            Some(l) => self.talk.show(ui, l, ui.available_width() < 560.0),
+            Some(l) => self.talk.show(ui, l, ui.available_width() < 600.0),
             None => drop(ui.label("Per scrivere ai colleghi entra prima nel team.")),
         }
     }
@@ -574,11 +661,6 @@ impl Squad {
             if let Some(m) = &s.me {
                 ui.weak(&m.name);
             }
-            if ui.button("Esci dal team").clicked() {
-                login::sign_out(&self.prefs.server);
-                (self.lobby, self.wall, self.prefs.signed_in) = (None, Wall::default(), false);
-                self.save();
-            }
         });
 
         let live: Vec<_> = s.shares.iter().filter(|x| Some(x.by.id) != me).collect();
@@ -598,7 +680,8 @@ impl Squad {
             });
         }
 
-        let calls: Vec<_> = s.calls.iter().filter(|c| Some(c.id) != s.call).collect();
+        // Le stanze di una riunione si scelgono da dentro.
+        let calls: Vec<_> = s.calls.iter().filter(|c| Some(c.id) != s.call && c.of.is_none()).collect();
         if !calls.is_empty() {
             ui.separator();
             ui.strong("Chiamate in corso");
@@ -620,7 +703,13 @@ impl Squad {
         let mut changed = false;
         for p in s.people.iter().filter(|p| Some(p.id) != me) {
             ui.horizontal(|ui| {
+                let card = s.card(&p.tag).cloned().unwrap_or_default();
+                let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                let dot = parts::state_color(true, card.status);
+                parts::avatar(ui.painter(), r.center(), 32.0, &p.tag, &p.name, Some(dot), &parts::colors(ui));
                 ui.label(&p.name);
+                let state = card.status.label();
+                ui.weak(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
                 let mut fav = self.prefs.favorites.contains(&p.tag);
                 if ui.checkbox(&mut fav, "preferito").changed() {
                     self.prefs.favorites.retain(|f| *f != p.tag);
@@ -635,37 +724,6 @@ impl Squad {
             ui.weak("Per ora ci sei solo tu.");
         }
 
-        ui.separator();
-        ui.strong("Quando qualcuno trasmette");
-        ui.horizontal_wrapped(|ui| {
-            for (a, name) in
-                [(Auto::Everyone, "Apri subito"), (Auto::Favorites, "Solo i preferiti"), (Auto::Never, "Non aprire")]
-            {
-                changed |= ui.selectable_value(&mut self.prefs.auto, a, name).changed();
-            }
-        });
-        changed |= ui.checkbox(&mut self.prefs.listen, "Fammi sentire subito la voce").changed();
-        ui.weak("Il tuo microfono resta chiuso finché non lo apri tu.");
-        let direct = ui.checkbox(&mut self.prefs.direct, "In due, collegati direttamente senza passare dal server");
-        if direct.on_hover_text("L'altro computer vede il tuo indirizzo di rete.").changed() {
-            changed = true;
-            crate::direct::ON.store(self.prefs.direct, std::sync::atomic::Ordering::Relaxed);
-        }
-        let mut on = *self
-            .autostart
-            .get_or_insert_with(|| crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false)));
-        if ui.checkbox(&mut on, "Resta in attesa anche a finestra chiusa, e all'avvio del computer").changed() {
-            let done = crate::agent::autostart().map(|a| if on { a.enable() } else { a.disable() });
-            match done {
-                Some(Ok(())) => {
-                    self.autostart = Some(on);
-                    if on {
-                        crate::agent::spawn();
-                    }
-                }
-                _ => self.error = Some("Non riesco a cambiare l'avvio automatico.".into()),
-            }
-        }
         if changed {
             self.save();
         }

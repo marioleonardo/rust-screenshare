@@ -112,7 +112,7 @@ impl Player {
                         last = Instant::now();
                         queue.push(seq, p);
                         if out.is_none() {
-                            out = audio::speakers(2).ok();
+                            out = audio::speakers(2, None).ok();
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
