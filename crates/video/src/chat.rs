@@ -309,6 +309,9 @@ pub struct Caller {
     /// Ha alzato la mano.
     #[serde(default)]
     pub hand: bool,
+    /// Ha la webcam accesa.
+    #[serde(default)]
+    pub cam: bool,
 }
 
 /// Una chiamata in corso. Ci si entra e si parla come in una trasmissione, con lo stesso numero.
@@ -322,6 +325,9 @@ pub struct Call {
     /// Per alcune persone soltanto: deve squillare.
     #[serde(default)]
     pub ring: bool,
+    /// È una stanza di questa chiamata.
+    #[serde(default)]
+    pub of: Option<u32>,
     pub people: Vec<Caller>,
 }
 

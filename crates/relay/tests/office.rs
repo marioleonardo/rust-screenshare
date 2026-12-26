@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
+use video::board::{Op, Stroke};
 use video::chat::*;
 use video::team::*;
 
@@ -422,4 +423,173 @@ async fn letto_vale_su_tutti_i_computer() {
     one.ask(Ask::Read { with: "b".into(), at: 60 }).await;
     let o = two.office(|o| o.read.len() == 2).await;
     assert_eq!(o.read[EVERYONE], 50, "non torna indietro");
+}
+
+async fn call(o: &mut One, meeting: Option<String>) -> u32 {
+    o.ask(Ask::Call { title: "Prova".into(), only: vec![], meeting }).await;
+    o.called().await
+}
+
+impl One {
+    async fn called(&mut self) -> u32 {
+        self.hear(|t| if let Tell::Called { share } = t { Some(share) } else { None }).await
+    }
+
+    async fn calls(&mut self, f: impl Fn(&[Call]) -> bool) -> Vec<Call> {
+        self.hear(|t| match t {
+            Tell::Calls { calls } if f(&calls) => Some(calls),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn board(&mut self) -> Op {
+        self.hear(|t| if let Tell::Board { op, .. } = t { Some(op) } else { None }).await
+    }
+
+    /// Le webcam arrivate in questo tempo: chi, e quanto pesa.
+    async fn shots(&mut self, ms: u64) -> Vec<(u32, usize)> {
+        let mut all = Vec::new();
+        let _ = timeout(Duration::from_millis(ms), async {
+            while let Some(Ok(m)) = self.ws.next().await {
+                if let Message::Binary(b) = m {
+                    all.extend(unpack_camera(&b).map(|(v, j)| (v.by, j.len())));
+                }
+            }
+        })
+        .await;
+        all
+    }
+}
+
+#[tokio::test]
+async fn webcam_solo_accese_e_solo_a_chi_e_dentro() {
+    let s = server(Config::default()).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut carla = One::enter(&s, "carla", true).await;
+    let share = call(&mut anna, None).await;
+    bruno.ask(Ask::Join { share }).await;
+    bruno.calls(|c| c.iter().any(|c| c.people.len() == 2)).await;
+    let photo = |n: usize| Message::binary(pack_camera(Voice { seq: 1, share, by: 99 }, &vec![7; n]));
+    // Spenta: non passa.
+    anna.ws.send(photo(500)).await.unwrap();
+    assert!(bruno.shots(200).await.is_empty());
+    anna.ask(Ask::Camera { share, on: true }).await;
+    let c = bruno.calls(|c| c.iter().any(|c| c.people.iter().any(|p| p.cam))).await;
+    let id = c[0].people.iter().find(|p| p.cam).unwrap().person;
+    for n in [500, MAX_CAMERA + 1, 600] {
+        sleep(Duration::from_millis(40)).await;
+        anna.ws.send(photo(n)).await.unwrap();
+    }
+    assert_eq!(bruno.shots(300).await, [(id, 500), (id, 600)]);
+    assert!(carla.shots(100).await.is_empty());
+    // Una raffica si dirada.
+    for _ in 0..50 {
+        anna.ws.send(photo(100)).await.unwrap();
+    }
+    assert!(bruno.shots(300).await.len() < 15);
+    drop(s.stop);
+}
+
+#[tokio::test]
+async fn stanze_separate_e_ritorno() {
+    let s = server(Config::default()).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut carla = One::enter(&s, "carla", true).await;
+    let main = call(&mut anna, None).await;
+    for o in [&mut bruno, &mut carla] {
+        o.ask(Ask::Join { share: main }).await;
+    }
+    let c = anna.calls(|c| c.iter().any(|c| c.people.len() == 3)).await;
+    let id = |n: &str| c[0].people.iter().find(|p| p.name.to_lowercase().starts_with(n)).unwrap().person;
+    let rooms = vec![vec![id("bruno")], vec![id("carla")]];
+    // Non le apre chi non ha cominciato la chiamata.
+    bruno.ask(Ask::Rooms { share: main, rooms: rooms.clone() }).await;
+    bruno.notice().await;
+    anna.ask(Ask::Rooms { share: main, rooms }).await;
+    let (one, two) = (bruno.called().await, carla.called().await);
+    assert!(one != two && one != main && two != main);
+    let c = anna.calls(|c| c.iter().filter(|c| c.of == Some(main) && c.people.len() == 1).count() == 2).await;
+    assert!(c.iter().all(|c| !c.ring) && c.iter().any(|c| c.id == main && c.people.len() == 1));
+    // Anche con la chiamata vuota le stanze restano, e si può cambiare stanza.
+    anna.ask(Ask::Join { share: one }).await;
+    let c = anna.calls(|c| c.iter().any(|c| c.id == one && c.people.len() == 2)).await;
+    assert_eq!(c.len(), 3);
+    anna.ask(Ask::Reunite { share: main }).await;
+    assert_eq!((bruno.called().await, carla.called().await), (main, main));
+    let c = anna.calls(|c| c.len() == 1).await;
+    assert_eq!((c[0].id, c[0].people.len()), (main, 3));
+    // Usciti tutti, finisce.
+    for o in [&mut anna, &mut bruno, &mut carla] {
+        o.ask(Ask::Leave { share: main }).await;
+    }
+    anna.calls(|c| c.is_empty()).await;
+    drop(s.stop);
+}
+
+#[tokio::test]
+async fn la_lavagna_e_uguale_per_tutti() {
+    let s = server(Config::default()).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let share = call(&mut anna, None).await;
+    let stroke = |color| Stroke { color, points: vec![[1, 1], [900, 900]], n: 77, by: 77, ..Stroke::default() };
+    // Chi non è dentro non può scriverci.
+    bruno.ask(Ask::Board { share, op: Op::Add { stroke: stroke(0) } }).await;
+    anna.ask(Ask::Board { share, op: Op::Add { stroke: stroke(2) } }).await;
+    let first = anna.board().await;
+    let Op::Add { stroke: mine } = (if matches!(first, Op::All { .. }) { anna.board().await } else { first }) else {
+        panic!("non è un tratto")
+    };
+    assert!(mine.n == 1 && mine.by != 77 && mine.color == 2);
+    bruno.ask(Ask::Join { share }).await;
+    assert_eq!(bruno.board().await, Op::All { strokes: vec![mine] });
+    // Il suo ultimo tratto non c'è: quello di Anna resta.
+    bruno.ask(Ask::Board { share, op: Op::Undo { n: 1 } }).await;
+    bruno.ask(Ask::Board { share, op: Op::Clear }).await;
+    assert_eq!(bruno.board().await, Op::Clear);
+    drop(s.stop);
+}
+
+#[tokio::test]
+async fn i_messaggi_programmati_partono_da_soli() {
+    let data = folder("dopo");
+    let s = server(Config { data: Some(data.clone()), ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let later = |id: &str, to: &str, at| Ask::Later { id: id.into(), to: to.into(), body: Body::text(id), at };
+    anna.ask(later("ieri", &bruno.tag, now() - 1000)).await;
+    anna.notice().await;
+    let list = |n: usize| {
+        move |t| match t {
+            Tell::Later { list } if list.len() == n => Some(list),
+            _ => None,
+        }
+    };
+    anna.ask(later("tolto", &bruno.tag, now() + 5000)).await;
+    anna.hear(list(1)).await;
+    anna.ask(Ask::NotLater { id: "tolto".into() }).await;
+    anna.hear(list(0)).await;
+    anna.ask(later("dopo", &bruno.tag, now() + 3000)).await;
+    anna.ask(later("nota", &anna.tag.clone(), now() + 3000)).await;
+    assert_eq!(anna.hear(list(2)).await[0].to, bruno.tag);
+    // Un riavvio non li perde, e parte anche se chi l'ha scritto non c'è.
+    sleep(Duration::from_millis(1500)).await;
+    let (fake, cfg) = (s.fake.clone(), s.cfg.clone());
+    drop(anna);
+    drop(s.stop);
+    let _ = timeout(Duration::from_secs(5), async { while bruno.ws.next().await.is_some_and(|m| m.is_ok()) {} }).await;
+    let s = run(fake, cfg).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let said = bruno.letter().await;
+    assert_eq!((said.id.as_str(), &said.body), ("dopo", &Body::text("dopo")));
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut got = [anna.letter().await.id, anna.letter().await.id];
+    got.sort();
+    assert_eq!(got, ["dopo", "nota"]);
+    let _ = std::fs::remove_dir_all(data);
+    drop(s.stop);
 }
