@@ -264,6 +264,7 @@ impl Talk {
         all
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn thread(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, with: &str, name: &str, narrow: bool, list: &[Line]) {
         self.shown = self.shown.max(PAGE);
         let ctx = ui.ctx().clone();

@@ -126,6 +126,7 @@ impl Message {
 /// Una riga salvata.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // si scrive e si legge una riga alla volta
 pub enum Line {
     Said { said: Said },
     Sent { id: String, at: u64 },
