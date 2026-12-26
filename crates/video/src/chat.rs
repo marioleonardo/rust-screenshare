@@ -1,4 +1,4 @@
-//! Messaggi, chiamate e riunioni del team. Il server li passa e basta: restano sui computer.
+//! Messaggi, chiamate e riunioni del team. Il server li passa e basta, salvo cronologia accesa.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +23,49 @@ pub struct Contact {
 pub enum Body {
     Text {
         text: String,
+        /// Il messaggio a cui risponde.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<String>,
+        /// `tag` di chi è nominato; `EVERYONE` per tutti.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
     },
     /// Il contenuto si prende dal server con `file`, finché tutti non lo hanno.
     File {
         name: String,
         size: u64,
         file: String,
+        /// Per aprirlo, se la conversazione è cifrata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
+    /// Cambia un messaggio proprio.
+    Edit {
+        to: String,
+        text: String,
+    },
+    /// Elimina un messaggio proprio, per tutti.
+    Delete {
+        to: String,
+    },
+    Pin {
+        to: String,
+        on: bool,
+    },
+    Poll {
+        question: String,
+        options: Vec<String>,
+        /// Si può scegliere più di una risposta.
+        #[serde(default)]
+        many: bool,
+    },
+    /// Le risposte di chi scrive a un sondaggio, al posto di quelle di prima.
+    Vote {
+        to: String,
+        picks: Vec<u8>,
+    },
+    /// Uno degli altri, che il server non può leggere.
+    Sealed(Sealed),
     /// Vuota toglie la reazione.
     React {
         to: String,
@@ -42,12 +78,207 @@ pub enum Body {
     },
 }
 
+impl Body {
+    pub fn text(text: impl Into<String>) -> Body {
+        Body::Text { text: text.into(), reply: None, mentions: Vec::new() }
+    }
+
+    /// È un messaggio, non qualcosa che ne riguarda un altro.
+    pub fn letter(&self) -> bool {
+        matches!(
+            self,
+            Body::Text { .. } | Body::File { .. } | Body::Poll { .. } | Body::Sealed(Sealed { letter: true, .. })
+        )
+    }
+
+    /// L'allegato da prendere dal server.
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Body::File { file, .. } => Some(file),
+            Body::Sealed(s) => s.file.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Il messaggio che riguarda.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Body::React { to, .. }
+            | Body::Edit { to, .. }
+            | Body::Delete { to }
+            | Body::Pin { to, .. }
+            | Body::Vote { to, .. } => Some(to),
+            Body::Sealed(s) => s.about.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Un messaggio chiuso per alcune persone. I testi binari sono in base64.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sealed {
+    /// Chiave usata solo per questo messaggio.
+    pub key: String,
+    /// Per ogni persona, la chiave del contenuto chiusa con la sua.
+    pub to: Vec<(String, String)>,
+    pub data: String,
+    pub sign: String,
+    /// Il messaggio che riguarda: il server lo deve sapere per eliminarlo con lui.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// L'allegato, già cifrato: il server lo deve consegnare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// È un messaggio e non una reazione o altro: conta tra quelli da leggere.
+    #[serde(default)]
+    pub letter: bool,
+}
+
+/// Una regola del server: vietato, a scelta di ognuno, o per tutti.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    Off,
+    #[default]
+    Choice,
+    On,
+}
+
+impl std::str::FromStr for Rule {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Rule, String> {
+        match s.to_lowercase().as_str() {
+            "off" | "no" | "false" => Ok(Rule::Off),
+            "choice" | "scelta" => Ok(Rule::Choice),
+            "on" | "yes" | "true" => Ok(Rule::On),
+            _ => Err("off, choice oppure on".into()),
+        }
+    }
+}
+
+/// Quello che ha deciso chi gestisce il server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rules {
+    /// Messaggi conservati sul server.
+    pub history: Rule,
+    /// Per quanti giorni.
+    pub days: u32,
+    /// Cifratura completa.
+    pub seal: Rule,
+    /// Dal link di una riunione si entra senza account.
+    pub guests: bool,
+    pub mail: bool,
+}
+
+/// Le scelte di una persona, uguali su tutti i suoi computer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wishes {
+    /// Conserva sul server tutte le conversazioni, o solo queste.
+    pub keep_all: bool,
+    pub keep: Vec<String>,
+    /// Cifra tutte le conversazioni, o solo queste.
+    pub seal_all: bool,
+    pub seal: Vec<String>,
+    /// Dopo quanti minuti avvisare per posta di un messaggio non letto.
+    pub mail: Option<u32>,
+}
+
+impl Wishes {
+    pub fn keeps(&self, with: &str) -> bool {
+        self.keep_all || self.keep.iter().any(|k| k == with)
+    }
+
+    pub fn seals(&self, with: &str) -> bool {
+        self.seal_all || self.seal.iter().any(|k| k == with)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    #[default]
+    Free,
+    Busy,
+    /// Niente notifiche.
+    Quiet,
+    Away,
+}
+
+impl Status {
+    pub const ALL: [Status; 4] = [Status::Free, Status::Busy, Status::Quiet, Status::Away];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Free => "Disponibile",
+            Status::Busy => "Occupato",
+            Status::Quiet => "Non disturbare",
+            Status::Away => "Assente",
+        }
+    }
+}
+
+/// Quello che si sa di una persona, collegata o no.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Card {
+    pub tag: String,
+    pub status: Status,
+    pub note: String,
+    /// La sua chiave pubblica; vuota se non ne ha ancora una.
+    pub key: String,
+}
+
+/// Un gruppo, o un canale aperto a tutto il team se `members` è vuoto.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Group {
+    /// Vuoto quando è nuovo.
+    pub id: String,
+    pub name: String,
+    /// `tag` di chi lo gestisce.
+    pub by: String,
+    pub members: Vec<String>,
+}
+
+impl Group {
+    pub fn has(&self, tag: &str) -> bool {
+        self.members.is_empty() || self.members.iter().any(|m| m == tag)
+    }
+}
+
+/// Il numero di un gruppo: quelli delle persone non hanno la `g`.
+pub fn is_group(to: &str) -> bool {
+    to.len() == 33 && to.starts_with('g') && to[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Tutto quello che non cambia spesso, in un colpo solo.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Office {
+    pub rules: Rules,
+    pub mine: Wishes,
+    /// Arrivano a parte, con `Cards`.
+    #[serde(skip)]
+    pub cards: Vec<Card>,
+    pub groups: Vec<Group>,
+    /// Conversazioni conservate sul server, perché lo vuole almeno uno.
+    pub kept: Vec<String>,
+    /// Conversazioni che il server accetta solo cifrate.
+    pub sealed: Vec<String>,
+    /// Fin dove ho letto, da qualsiasi computer.
+    pub read: std::collections::BTreeMap<String, u64>,
+    /// L'accesso dice a che indirizzo scrivermi.
+    pub email: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Said {
     /// Lo sceglie chi scrive: se arriva due volte si riconosce.
     pub id: String,
     pub from: Contact,
-    /// `tag` di chi riceve, o `EVERYONE`.
+    /// `tag` di chi riceve, un gruppo, o `EVERYONE`.
     pub to: String,
     /// Millisecondi dal 1970, dall'orologio del server.
     pub at: u64,
@@ -59,6 +290,7 @@ impl Said {
     pub fn with(&self, me: &str) -> &str {
         match self.to.as_str() {
             EVERYONE => EVERYONE,
+            to if is_group(to) => to,
             to if self.from.tag == me => to,
             _ => &self.from.tag,
         }
@@ -72,6 +304,9 @@ pub struct Caller {
     pub mic: bool,
     #[serde(default)]
     pub recording: bool,
+    /// Ha alzato la mano.
+    #[serde(default)]
+    pub hand: bool,
 }
 
 /// Una chiamata in corso. Ci si entra e si parla come in una trasmissione, con lo stesso numero.
@@ -133,7 +368,7 @@ impl Meeting {
         let mut l = vec![
             "BEGIN:VCALENDAR".into(),
             "VERSION:2.0".into(),
-            "PRODID:-//condivisione-schermo//IT".into(),
+            "PRODID:-//rustrovo//IT".into(),
             format!("METHOD:{method}"),
             "BEGIN:VEVENT".into(),
             format!("UID:{}@condivisione-schermo", self.id),

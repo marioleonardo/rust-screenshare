@@ -158,6 +158,10 @@ impl Files {
         }
     }
 
+    pub fn path(&self, id: &str) -> Option<PathBuf> {
+        self.all.lock().unwrap().contains_key(id).then(|| self.dir.join(id))
+    }
+
     /// Dov'è, se questa casella lo aspetta.
     pub fn find(&self, id: &str, by: &str) -> Option<(PathBuf, u64)> {
         let all = self.all.lock().unwrap();

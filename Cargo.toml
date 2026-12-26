@@ -80,7 +80,7 @@ windows = { version = "0.101", features = [
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [workspace]
-members = ["crates/video", "crates/relay", "crates/web", "crates/fakeoidc"]
+members = ["crates/video", "crates/relay", "crates/web", "crates/fakeoidc", "crates/seal"]
 
 [profile.web]
 inherits = "release"

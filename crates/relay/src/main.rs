@@ -13,6 +13,18 @@ fn var<T: FromStr>(name: &str) -> Option<T> {
     }
 }
 
+/// `on` o `off`, ma anche `true` e `false`.
+fn switch(name: &str) -> Option<bool> {
+    match var::<String>(name)?.to_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => {
+            eprintln!("{name}: on oppure off");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let base = Config::default();
@@ -46,6 +58,20 @@ async fn main() -> std::io::Result<()> {
         data: var("DATA"),
         amqp: var("AMQP_URL").map(relay::Secret),
         max_file: var::<u64>("MAX_FILE_MB").map_or(base.max_file, |m| m << 20),
+        history: var("HISTORY").unwrap_or_default(),
+        days: var("HISTORY_DAYS").unwrap_or(base.days),
+        encryption: var("ENCRYPTION").unwrap_or_default(),
+        guests: switch("GUESTS").unwrap_or(false),
+        s3: var::<String>("S3_ENDPOINT").map(|endpoint| {
+            let (Some(bucket), Some(key), Some(secret)) =
+                (var("S3_BUCKET"), var("S3_ACCESS_KEY"), var("S3_SECRET_KEY"))
+            else {
+                eprintln!("S3_ENDPOINT richiede S3_BUCKET, S3_ACCESS_KEY e S3_SECRET_KEY");
+                std::process::exit(2);
+            };
+            let region = var("S3_REGION").unwrap_or("us-east-1".into());
+            relay::S3 { endpoint, bucket, region, key: relay::Secret(key), secret: relay::Secret(secret) }
+        }),
         smtp: var::<String>("SMTP_URL").map(|url| {
             let (Some(from), Some(server)) = (var("SMTP_FROM"), var("PUBLIC_URL")) else {
                 eprintln!("SMTP_URL richiede SMTP_FROM e PUBLIC_URL");

@@ -26,6 +26,8 @@ serde_json = "1"
 rand = "0.9"
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
+# La cronologia, su disco o su un S3 compatibile come RustFS.
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
 socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]

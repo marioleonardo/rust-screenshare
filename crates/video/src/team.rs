@@ -1,13 +1,13 @@
 //! Messaggi del team: chi c'è, chi trasmette, voce, puntatori e controllo remoto.
 //! Passano da `/team`, separati dal video: un frame grosso non deve far aspettare la voce.
 
-use crate::chat::{Body, Call, Contact, Meeting, Said};
+use crate::chat::{Body, Call, Card, Contact, Group, Meeting, Office, Said, Status, Wishes};
 use crate::proto::Shape;
 use crate::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const TEAM_VERSION: u32 = 1;
-pub const MAX_TEXT: usize = 16 * 1024;
+pub const TEAM_VERSION: u32 = 2;
+pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
 pub const SAMPLES: usize = 960;
@@ -40,6 +40,8 @@ pub struct Guest {
     /// Sta registrando o trascrivendo: lo devono sapere tutti.
     #[serde(default)]
     pub recording: bool,
+    #[serde(default)]
+    pub hand: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,6 +139,11 @@ pub enum Ask {
         share: u32,
         on: bool,
     },
+    /// Alza o abbassa la mano.
+    Hand {
+        share: u32,
+        on: bool,
+    },
     /// "Vuoi parlare?": l'altro decide se aprire il suo microfono.
     AskVoice {
         share: u32,
@@ -181,6 +188,44 @@ pub enum Ask {
     /// Il messaggio numero `n` è al sicuro: il server può dimenticarlo.
     Got {
         n: u64,
+    },
+    /// Crea o cambia un gruppo.
+    Group {
+        group: Group,
+    },
+    /// Esce da un gruppo; chi lo gestisce lo scioglie.
+    Quit {
+        group: String,
+    },
+    Prefer {
+        wishes: Wishes,
+    },
+    /// La mia chiave pubblica.
+    Key {
+        key: String,
+    },
+    Status {
+        status: Status,
+        #[serde(default)]
+        note: String,
+    },
+    /// Sta scrivendo.
+    Typing {
+        to: String,
+    },
+    /// Letto fino a qui, anche sugli altri miei computer.
+    Read {
+        with: String,
+        at: u64,
+    },
+    /// Messaggi conservati sul server, prima di `before` (millisecondi).
+    Past {
+        with: String,
+        before: u64,
+    },
+    /// Cancella dal server una conversazione conservata.
+    Purge {
+        with: String,
     },
     /// Apre una chiamata, o quella di una riunione. `only` come in `Share`.
     Call {
@@ -271,6 +316,26 @@ pub enum Tell {
     Contacts {
         contacts: Vec<Contact>,
     },
+    Cards {
+        cards: Vec<Card>,
+    },
+    Office {
+        office: Box<Office>,
+    },
+    /// Qualcosa non si può fare.
+    Notice {
+        message: String,
+    },
+    Typing {
+        with: String,
+        by: Contact,
+    },
+    /// Dal più vecchio. `more`: ce ne sono altri prima.
+    Past {
+        with: String,
+        said: Vec<Said>,
+        more: bool,
+    },
     Said {
         n: u64,
         said: Said,
@@ -317,7 +382,7 @@ fn scopes() -> String {
 
 /// Quelli di Zitadel; altri provider ignorano o cambiano gli ultimi due.
 pub const SCOPES: &str =
-    "openid profile offline_access urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:project:roles";
+    "openid profile email offline_access urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:project:roles";
 
 pub fn json(m: &impl Serialize) -> String {
     serde_json::to_string(m).expect("messaggio serializzabile")

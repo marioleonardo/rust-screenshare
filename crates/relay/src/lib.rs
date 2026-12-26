@@ -7,6 +7,7 @@ mod files;
 mod gate;
 mod mail;
 pub mod oidc;
+mod past;
 mod post;
 mod room;
 mod session;
@@ -52,6 +53,16 @@ pub struct Smtp {
     pub server: String,
 }
 
+/// Un S3 compatibile, come RustFS.
+#[derive(Clone, Debug)]
+pub struct S3 {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub key: Secret,
+    pub secret: Secret,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Se presente, serve per trasmettere.
@@ -82,6 +93,16 @@ pub struct Config {
     pub smtp: Option<Smtp>,
     /// Peso massimo di un file nella chat.
     pub max_file: u64,
+    /// Conservare i messaggi sul server: vietato, a scelta di ognuno, sempre.
+    pub history: video::chat::Rule,
+    /// Per quanti giorni.
+    pub days: u32,
+    /// Dove metterli al posto di `data`.
+    pub s3: Option<S3>,
+    /// Cifratura completa delle conversazioni: vietata, a scelta, obbligatoria.
+    pub encryption: video::chat::Rule,
+    /// Dal link di una riunione si entra senza account.
+    pub guests: bool,
     /// Senza, HTTP in chiaro.
     pub tls: Option<tls::Files>,
 }
@@ -104,6 +125,11 @@ impl Default for Config {
             amqp: None,
             smtp: None,
             max_file: 100 << 20,
+            history: Default::default(),
+            days: 90,
+            s3: None,
+            encryption: Default::default(),
+            guests: false,
             tls: None,
         }
     }
@@ -133,8 +159,7 @@ impl App {
     }
 }
 
-pub fn router(cfg: Config) -> Router {
-    let team = Arc::new(team::Team::new(&cfg));
+fn router(cfg: Config, team: Arc<team::Team>) -> Router {
     let app = Arc::new(App { cfg, rooms: Rooms::default(), metrics: Metrics::default(), gate: Arc::default(), team });
     Router::new()
         .route("/ws", get(upgrade))
@@ -183,10 +208,18 @@ async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Pat
     if by.is_empty() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some((path, size)) = by.iter().find_map(|b| app.team.files.find(&id, b)) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let fresh = match by.iter().find_map(|b| app.team.files.find(&id, b)) {
+        Some((path, size)) => {
+            let f = tokio::fs::File::open(path).await.ok();
+            f.map(|f| (size, Body::from_stream(tokio_util::io::ReaderStream::new(f))))
+        }
+        None => None,
     };
-    let Ok(f) = tokio::fs::File::open(path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let found = match fresh {
+        Some(f) => Some(f),
+        None => app.team.kept_file(pass(&headers), &id).await,
+    };
+    let Some((size, body)) = found else { return StatusCode::NOT_FOUND.into_response() };
     let head = [
         ("content-type", "application/octet-stream".to_string()),
         ("content-length", size.to_string()),
@@ -195,7 +228,7 @@ async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Pat
         ("x-content-type-options", "nosniff".into()),
         ("cache-control", "no-store".into()),
     ];
-    (head, Body::from_stream(tokio_util::io::ReaderStream::new(f))).into_response()
+    (head, body).into_response()
 }
 
 async fn join_team(
@@ -308,18 +341,23 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
         }
     }
     let files = cfg.tls.take();
-    let service = router(cfg).into_make_service_with_connect_info::<Peer>();
+    let team = Arc::new(team::Team::new(&cfg));
+    let chores = tokio::spawn(team::chores(team.clone()));
+    let service = router(cfg, team.clone()).into_make_service_with_connect_info::<Peer>();
     let serve = async {
         match files {
             Some(files) => axum::serve(tls::Tls::new(listener, files)?, service).await,
             None => axum::serve(listener, service).await,
         }
     };
-    tokio::select! {
+    let r = tokio::select! {
         r = serve => r,
         _ = where_am_i(udp) => Ok(()),
         _ = stop => Ok(()),
-    }
+    };
+    chores.abort();
+    team.close().await;
+    r
 }
 
 /// Dice a chi chiede da quale indirizzo si vede arrivare.

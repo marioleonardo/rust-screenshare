@@ -1,4 +1,4 @@
-//! Inviti alle riunioni per posta, con l'allegato che i calendari capiscono.
+//! La posta: inviti alle riunioni, con l'allegato per i calendari, e avvisi di messaggi non letti.
 
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -48,6 +48,24 @@ impl Mail {
         failed
     }
 
+    /// Avvisa di messaggi non letti: dice chi ha scritto, mai cosa.
+    pub async fn unread(&self, to: &str, from: &[String]) -> Result<(), String> {
+        let names = from.join(", ");
+        let text = format!(
+            "Hai messaggi non letti da: {names}.\n\nPer leggerli apri l'app, oppure {}\n\nQuesto avviso si spegne in Impostazioni, Avvisi.\n",
+            self.server
+        );
+        let e = |_| "indirizzo non valido".to_string();
+        let m = Message::builder()
+            .from(Mailbox::new(Some("Rustrovo".into()), self.from.clone()))
+            .to(Mailbox::new(None, to.parse().map_err(e)?))
+            .subject(format!("Messaggi non letti da {names}"))
+            .header(ContentType::TEXT_PLAIN)
+            .body(text)
+            .map_err(|e| e.to_string())?;
+        self.smtp.send(m).await.map(|_| ()).map_err(|e| e.to_string().replace(to, "[indirizzo]"))
+    }
+
     fn letter(&self, m: &Meeting, to: &str, news: News) -> Result<Message, String> {
         let e = |e: &dyn std::fmt::Display| e.to_string();
         let what = match news {
@@ -68,6 +86,8 @@ impl Mail {
             }
             if let Some(u) = m.url(&self.server) {
                 text += &format!("\nPer entrare apri questo link nel browser, senza account:\n{u}\n");
+            } else {
+                text += &format!("\nPer entrare apri l'app, oppure {} col tuo account.\n", self.server);
             }
         }
         let method = if news == News::Cancelled { "CANCEL" } else { "REQUEST" };

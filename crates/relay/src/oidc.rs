@@ -50,6 +50,8 @@ pub struct User {
     /// Persone di organizzazioni diverse non si vedono.
     pub org: String,
     pub org_name: String,
+    /// Dove scrivergli, se l'accesso lo dice.
+    pub email: Option<String>,
     /// Secondi Unix.
     pub expires: u64,
 }
@@ -284,6 +286,8 @@ impl Verifier {
             name: name.chars().filter(|c| !c.is_control()).take(80).collect(),
             org: org.into(),
             org_name: text(ORG_NAME).unwrap_or_default().chars().take(80).collect(),
+            // Un indirizzo non verificato potrebbe essere di qualcun altro.
+            email: text("email").filter(|e| info["email_verified"] == true && crate::mail::valid(e)).map(String::from),
             expires,
         })
     }
