@@ -129,7 +129,7 @@ label.button:focus-within { outline: 3px solid var(--accent); }
 @media (max-width: 700px) {
   #home { flex-direction: column-reverse; }
   #rail, .nolabels #rail { width: auto; flex-direction: row; gap: 0; border: 0; border-top: 1px solid var(--line); padding: 2px 2px env(safe-area-inset-bottom); }
-  #rail button { flex: 1; min-width: 0; min-height: 50px; font-size: .68rem; padding: 4px 0; }
+  #rail button { flex: 1; min-width: 0; min-height: 50px; font-size: .62rem; padding: 4px 0; overflow: hidden; }
   #list { width: 100%; border: 0; }
   .talking #list { display: none; }
   #thread:not([hidden]) ~ #nochat { display: none; }

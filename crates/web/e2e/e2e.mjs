@@ -1,5 +1,7 @@
 // Prova la pagina in un browser vero: node crates/web/e2e/e2e.mjs [cartella dei binari] [cartella screenshot]
 // Serve playwright e i binari `relay` e `demo` (feature native).
+import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
@@ -108,11 +110,13 @@ await test("sul telefono si guarda soltanto, e lo dice", async () => {
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(base);
+  await page.click("#tab-cast");
   await page.waitForSelector("#noshare:not([hidden])");
   assert.match(await page.textContent("#noshare"), /telefoni/);
   assert.ok(await page.isDisabled("#start"));
-  assert.ok(await page.isEnabled("#join button"));
   if (shots) await page.screenshot({ path: `${shots}/solo-guardare.png`, fullPage: true });
+  await page.click("#tab-watch");
+  assert.ok(await page.isEnabled("#join button"));
   await ctx.close();
 });
 
@@ -143,6 +147,7 @@ for (const codec of ["Riquadri", "H.264", "MJPEG"]) {
     caster.on("pageerror", (e) => errors.push(e.message));
     await caster.goto(base);
     const room = "da-" + codec.replace(".", "");
+    await caster.click("#tab-cast");
     await caster.fill("#croom", room);
     await caster.fill("#cpin", "777");
     await caster.click("#share summary");
@@ -244,6 +249,7 @@ await test("audio del computer: stereo, solo se chi guarda lo vuole", async () =
 
 await test("telefono: niente scorrimento laterale, regolazioni coerenti", async () => {
   const page = await open(base, { viewport: { width: 360, height: 740 }, deviceScaleFactor: 2 });
+  await page.click("#tab-cast");
   await page.click("#share summary");
   await page.selectOption("#preset", { label: "Video fluido" });
   assert.equal(await page.inputValue("#bitrate"), "6000");
@@ -257,10 +263,11 @@ await test("telefono: niente scorrimento laterale, regolazioni coerenti", async 
 const tport = port + 100;
 const oport = port + 200;
 const tbase = `http://localhost:${tport}`;
+const histories = mkdtempSync(`${tmpdir()}/rustrovo-`);
 run("fakeoidc", [String(oport)]);
 await sleep(300);
 const oidc = { OIDC_ISSUER: `http://127.0.0.1:${oport}`, OIDC_CLIENT_ID: "app", OIDC_WEB_CLIENT_ID: "web" };
-run("relay", [], { LISTEN: `127.0.0.1:${tport}`, ...oidc });
+run("relay", [], { LISTEN: `127.0.0.1:${tport}`, GUESTS: "on", HISTORY: "choice", ENCRYPTION: "choice", DATA: histories, ...oidc });
 await sleep(500);
 const member = async (who) => {
   const ctx = await loud.newContext({ permissions: ["microphone"], viewport: { width: 1100, height: 700 } });
@@ -292,6 +299,7 @@ await test("team: accesso, apertura automatica, voce, puntatore", async () => {
   await bruno.waitForFunction(() => /Anna/.test(document.getElementById("people").textContent));
   if (shots) await bruno.screenshot({ path: `${shots}/team.png` });
 
+  await anna.click("#tab-cast");
   await anna.click("#tshare");
   // Nessuno tocca niente: a Bruno lo schermo si apre da solo.
   await waitPicture(bruno);
@@ -347,23 +355,96 @@ await test("team: accesso, apertura automatica, voce, puntatore", async () => {
 await test("chat, file, chiamata e ospite di una riunione", async () => {
   const anna = await member("anna");
   const bruno = await member("bruno");
-  await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cwith").textContent));
-  await anna.selectOption("#cwith", { label: "Bruno Prova" });
-  await anna.fill("#msg", "Ciao <b>Bruno</b>");
-  await anna.press("#msg", "Enter");
-  await bruno.waitForFunction(() => /\(1\)/.test(document.getElementById("ctitle").textContent));
-  await bruno.selectOption("#cwith", { label: "Anna Prova (1)" });
-  await bruno.waitForFunction(() => /Ciao <b>Bruno/.test(document.getElementById("log").textContent));
-  await anna.waitForFunction(() => /letto/.test(document.getElementById("log").textContent));
+  const talk = (p, name) => p.click(`#talks button:has-text("${name}")`);
+  const says = (p, re) => p.waitForFunction((re) => new RegExp(re).test(document.getElementById("log").textContent), re);
+  const write = async (p, t) => {
+    await p.fill("#msg", t);
+    await p.press("#msg", "Enter");
+  };
+  await anna.click("#tab-chat");
+  await talk(anna, "Bruno Prova");
+  await write(anna, "Ciao <b>Bruno</b>");
+  await bruno.waitForSelector("#tab-chat b");
+  await bruno.click("#tab-chat");
+  await talk(bruno, "Anna Prova");
+  await says(bruno, "Ciao <b>Bruno");
+  await says(anna, "letto");
   await anna.setInputFiles("#file", { name: "nota.txt", mimeType: "text/plain", buffer: Buffer.from("contenuto") });
   const [file] = await Promise.all([bruno.waitForEvent("download"), bruno.click("text=Scarica nota.txt")]);
-  const { readFileSync } = await import("node:fs");
   assert.equal(readFileSync(await file.path(), "utf8"), "contenuto");
   if (shots) await bruno.screenshot({ path: `${shots}/chat.png`, fullPage: true });
+
+  // Risposta, reazione, correzione, sondaggio, eliminazione.
+  const act = async (p, text, what) => {
+    await p.click(`#log li:has-text("${text}") .dots`);
+    await p.click(`#log li:has-text("${text}") >> text="${what}"`);
+  };
+  await act(bruno, "Ciao", "Rispondi");
+  await write(bruno, "Eccomi @Anna Prova");
+  await anna.waitForSelector("#log li.called .quote");
+  await act(anna, "Eccomi", "👍");
+  await says(bruno, "👍 1");
+  await act(bruno, "Eccomi", "Correggi");
+  await write(bruno, "Arrivo");
+  await says(anna, "corretto.*Arrivo|Arrivo");
+  await anna.click("#showpoll");
+  await anna.fill("#question", "Pranzo?");
+  await anna.fill("#options", "Pizza\nRiso");
+  await anna.click("text=Manda sondaggio");
+  await bruno.click("text=Pizza (0)");
+  await anna.waitForSelector("text=Pizza (1)");
+  await write(anna, "da togliere");
+  await act(anna, "da togliere", "Elimina per tutti");
+  await anna.click("text=Sì, elimina");
+  await says(bruno, "Messaggio eliminato");
+
+  // Cifrata: basta che lo scelga uno. Prima ognuno crea il suo codice.
+  for (const p of [anna, bruno]) {
+    await p.click("#tab-settings");
+    await p.click("#topics >> text=Privacy");
+    await p.click("text=Crea il mio codice");
+    await p.waitForSelector("#topic code");
+    await p.click("#tab-chat");
+  }
+  await anna.click("#chead >> text=Altro");
+  await anna.click("text=Conserva sul server");
+  await anna.click("text=Cifra questa conversazione");
+  await bruno.waitForSelector('#chead >> text="Cifrata"');
+  await write(anna, "segretissimo");
+  await says(bruno, "segretissimo");
+  await anna.setInputFiles("#file", { name: "chiusa.txt", mimeType: "text/plain", buffer: Buffer.from("nascosto") });
+  const [shut] = await Promise.all([bruno.waitForEvent("download"), bruno.click("text=Scarica chiusa.txt")]);
+  assert.equal(readFileSync(await shut.path(), "utf8"), "nascosto");
+  await sleep(1500);
+  const inside = readdirSync(histories, { recursive: true, withFileTypes: true }).filter((f) => f.isFile());
+  assert.ok(inside.length > 0, "la cronologia non viene conservata");
+  for (const f of inside) {
+    const b = readFileSync(`${f.parentPath}/${f.name}`);
+    assert.ok(!b.includes("segretissimo") && !b.includes("nascosto"), "il server vede il testo cifrato");
+  }
+  if (shots) await anna.screenshot({ path: `${shots}/cifrata.png` });
+
+  // Un altro browser: la cronologia arriva, e si legge solo col codice.
+  await bruno.click("#tab-settings");
+  const key = await bruno.textContent("#topic code");
+  const other = await member("bruno");
+  await other.click("#tab-chat");
+  await talk(other, "Anna Prova");
+  await says(other, "Messaggio cifrato");
+  assert.ok(!/segretissimo/.test(await other.textContent("#log")));
+  await other.click("#tab-settings");
+  await other.click("#topics >> text=Privacy");
+  await other.fill("#s-code", key);
+  await other.click("text=Usa questo codice");
+  await other.click("#tab-chat");
+  await says(other, "segretissimo");
+  await other.close();
+  await bruno.click("#tab-chat");
 
   // La chiamata squilla, e la voce passa solo quando uno la apre.
   await anna.click("#ring");
   await anna.waitForSelector("#callbar:not([hidden])");
+  await bruno.click("#tab-team");
   await bruno.click("text=ti sta chiamando: rispondi");
   await anna.waitForFunction(() => /Bruno/.test(document.getElementById("cpeople").textContent));
   assert.deepEqual([anna.voice.out, bruno.voice.out], [0, 0]);
@@ -371,47 +452,38 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
   for (let i = 0; i < 40 && !anna.voice.in; i++) await sleep(100);
   assert.ok(anna.voice.in > 0, "la voce non arriva");
   if (shots) await anna.screenshot({ path: `${shots}/chiamata.png` });
+  await bruno.click("#hand");
+  await anna.waitForFunction(() => /✋ Bruno/.test(document.getElementById("cpeople").textContent));
   await bruno.click("#hangup");
   await anna.click("#hangup");
 
-  // Una riunione creata dall'app: qui basta il protocollo.
-  const link = await anna.evaluate(async () => {
-    const real = WebSocket.prototype.send;
-    const ws = await new Promise((ok) => {
-      WebSocket.prototype.send = function (d) {
-        ok(this);
-        return real.call(this, d);
-      };
-      document.getElementById("msg").value = "x";
-      document.getElementById("say").requestSubmit();
-    });
-    WebSocket.prototype.send = real;
-    const found = new Promise((ok) =>
-      ws.addEventListener("message", (e) => {
-        const m = typeof e.data === "string" && JSON.parse(e.data);
-        const all = m && Object.values(m).find((v) => Array.isArray(v) && v[0]?.minutes);
-        if (all) ok(`#riunione=${all[0].id}&pin=${all[0].link}`);
-      }),
-    );
-    const meeting = { title: "Punto", start: Math.floor(Date.now() / 1000), minutes: 30, link: "" };
-    ws.send(JSON.stringify({ t: "plan", meeting }));
-    return found;
-  });
+  await anna.click("#tab-calendar");
+  await anna.click("#newmeeting");
+  await anna.fill("#mtitle", "Punto");
+  await anna.selectOption("#mevery", { label: "Ogni settimana" });
+  await anna.check("#mlink");
+  await anna.context().grantPermissions(["clipboard-read", "clipboard-write", "microphone"]);
+  await anna.click("text=Crea riunione");
+  await anna.click("#meetings >> text=Copia link");
+  if (shots) await anna.screenshot({ path: `${shots}/calendario.png` });
+  const link = new URL(await anna.evaluate(() => navigator.clipboard.readText())).hash;
   const guest = await open(`${tbase}/${link}`);
   await guest.fill("#gname", "Carla");
   await guest.click("text=Entra nella riunione");
   await guest.waitForFunction(() => /non è ancora iniziata/.test(document.getElementById("gstate").textContent));
   if (shots) await guest.screenshot({ path: `${shots}/ospite-attesa.png` });
-  await anna.click("text=Punto");
+  await anna.click("text=Inizia o entra");
   await guest.waitForSelector("#callbar:not([hidden])", { timeout: 15000 });
   await anna.waitForFunction(() => /Carla \(ospite\)/.test(document.getElementById("cpeople").textContent));
-  assert.ok(!(await guest.isVisible("#staff")), "un ospite non vede la chat del team");
+  assert.ok(!(await guest.isVisible("#staff")) && !(await guest.isVisible("#rail")), "un ospite non vede la chat del team");
   if (shots) await guest.screenshot({ path: `${shots}/ospite.png` });
+  await anna.click("#tab-cast");
   await anna.click("#tshare");
   await waitPicture(guest);
   await guest.close();
   await anna.click("#leave");
   await anna.click("#hangup");
+  await anna.click("#tab-team");
   await anna.click("#signout");
   assert.equal(await anna.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("chat")).length), 0);
 });
