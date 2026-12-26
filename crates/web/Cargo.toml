@@ -18,7 +18,7 @@ js-sys = "0.3.107"
 [dependencies.web-sys]
 version = "0.3.107"
 features = [
-    "AddEventListenerOptions", "CssStyleDeclaration", "HtmlTextAreaElement", "Notification", "NotificationOptions", "NotificationPermission", "ScrollIntoViewOptions", "ScrollLogicalPosition", "AudioBuffer", "AudioContextOptions", "CodecState", "EncodedAudioChunk", "EncodedAudioChunkInit", "EncodedAudioChunkType", "EventTarget", "AudioBufferSourceNode", "AudioContext", "AudioData", "AudioDataCopyToOptions", "AudioDataInit",
+    "AddEventListenerOptions", "CssStyleDeclaration", "HtmlTextAreaElement", "HtmlDialogElement", "HtmlCollection", "NodeList", "Notification", "NotificationOptions", "NotificationPermission", "ScrollIntoViewOptions", "ScrollLogicalPosition", "AudioBuffer", "AudioContextOptions", "CodecState", "EncodedAudioChunk", "EncodedAudioChunkInit", "EncodedAudioChunkType", "EventTarget", "AudioBufferSourceNode", "AudioContext", "AudioData", "AudioDataCopyToOptions", "AudioDataInit",
     "AudioDecoder", "AudioDecoderConfig", "AudioDecoderInit", "AudioDestinationNode", "AudioEncoder",
     "AudioEncoderConfig", "AudioEncoderInit", "AudioNode", "AudioSampleFormat", "BaseAudioContext", "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "Crypto", "Clipboard", "CloseEvent",
     "DisplayMediaStreamConstraints", "Document", "DomTokenList", "Element", "File", "FileList", "EncodedVideoChunk", "EncodedVideoChunkInit",

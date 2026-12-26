@@ -192,6 +192,12 @@ impl Panel {
     }
 
     /// Le ultime frasi trascritte, e com'è andata l'ultima registrazione.
+    /// C'è qualcosa da dire sotto la barra della chiamata.
+    pub fn speaks(&self) -> bool {
+        let live = self.now.as_ref().map(|r| r.status());
+        self.notice.is_some() || live.is_some_and(|s| !s.lines.is_empty() || s.error.is_some())
+    }
+
     pub fn captions(&mut self, ui: &mut egui::Ui) {
         if let Some(r) = &self.now {
             let s = r.status();

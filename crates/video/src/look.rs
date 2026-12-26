@@ -20,7 +20,7 @@ macro_rules! choices {
 }
 
 choices!(Theme { System = "Come il sistema", Light = "Chiaro", Dark = "Scuro" });
-choices!(Accent { Blue = "Blu", Violet = "Viola", Green = "Verde", Orange = "Arancio", Pink = "Rosa", Gray = "Grigio" });
+choices!(Accent { Violet = "Viola", Blue = "Blu", Green = "Verde", Orange = "Arancio", Pink = "Rosa", Gray = "Grigio" });
 choices!(Density { Normal = "Normale", Airy = "Ariosa", Compact = "Compatta" });
 choices!(Shape { Bubbles = "Fumetti", Lines = "Righe" });
 choices!(Clock { Day = "24 ore", Half = "12 ore" });
@@ -38,6 +38,34 @@ choices!(
         Labels = "Nomi sotto le icone",
     }
 );
+
+choices!(
+    /// Quali conversazioni si vedono nell'elenco.
+    Filter { All = "Tutte", Unread = "Da leggere", Groups = "Gruppi", Called = "Menzioni" }
+);
+
+impl Filter {
+    pub fn keeps(self, group: bool, unread: usize, called: bool) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Unread => unread > 0,
+            Filter::Groups => group,
+            Filter::Called => called,
+        }
+    }
+}
+
+/// Quanto un nome somiglia a quello che si cerca: più basso è meglio.
+pub fn rank(query: &str, name: &str) -> Option<usize> {
+    let (q, n) = (query.trim().to_lowercase(), name.to_lowercase());
+    if n.starts_with(&q) {
+        return Some(0);
+    }
+    if n.split_whitespace().any(|w| w.starts_with(&q)) {
+        return Some(1);
+    }
+    n.contains(&q).then_some(2)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,7 +137,7 @@ impl Accent {
     pub fn colors(self, dark: bool) -> Colors {
         let (light, bright) = match self {
             Accent::Blue => ([0x1f, 0x5f, 0xd0], [0x7f, 0xb0, 0xff]),
-            Accent::Violet => ([0x5b, 0x3f, 0xc4], [0xb3, 0xa1, 0xff]),
+            Accent::Violet => ([0x4f, 0x52, 0xb2], [0xa6, 0xa9, 0xff]),
             Accent::Green => ([0x15, 0x6f, 0x42], [0x6b, 0xd1, 0x9a]),
             Accent::Orange => ([0xa3, 0x4a, 0x08], [0xff, 0xb0, 0x70]),
             Accent::Pink => ([0xad, 0x25, 0x64], [0xff, 0x94, 0xbf]),
@@ -117,10 +145,10 @@ impl Accent {
         };
         if dark {
             Colors {
-                back: [0x14, 0x16, 0x1a],
-                card: [0x1e, 0x21, 0x27],
-                side: [0x0f, 0x11, 0x14],
-                line: [0x39, 0x3f, 0x4a],
+                back: [0x1b, 0x1b, 0x1f],
+                card: [0x27, 0x27, 0x2d],
+                side: [0x12, 0x12, 0x15],
+                line: [0x37, 0x37, 0x40],
                 text: [0xe8, 0xea, 0xed],
                 soft: [0xa3, 0xaa, 0xb5],
                 accent: bright,
@@ -129,10 +157,10 @@ impl Accent {
             }
         } else {
             Colors {
-                back: [0xf5, 0xf6, 0xf8],
+                back: [0xf7, 0xf7, 0xf9],
                 card: [0xff, 0xff, 0xff],
-                side: [0xe9, 0xeb, 0xf0],
-                line: [0xc9, 0xce, 0xd6],
+                side: [0xeb, 0xeb, 0xf0],
+                line: [0xd9, 0xd9, 0xe1],
                 text: [0x1b, 0x1f, 0x26],
                 soft: [0x56, 0x5e, 0x6a],
                 accent: light,
@@ -253,6 +281,149 @@ impl Tab {
     }
 }
 
+/// I comandi con un disegno.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Search,
+    New,
+    Call,
+    Hang,
+    Mic,
+    Muted,
+    Hand,
+    Emoji,
+    Clip,
+    Poll,
+    Send,
+    More,
+    Reply,
+    Back,
+    Lock,
+}
+
+impl Icon {
+    pub fn strokes(self) -> &'static [Stroke] {
+        use Stroke::*;
+        const PHONE: &[(f32, f32)] = &[
+            (5.0, 3.5),
+            (9.0, 3.5),
+            (10.5, 8.5),
+            (8.2, 10.4),
+            (13.6, 15.8),
+            (15.5, 13.5),
+            (20.5, 15.0),
+            (20.5, 19.0),
+            (18.5, 20.5),
+            (13.0, 19.2),
+            (7.5, 15.5),
+            (4.6, 10.5),
+            (3.5, 5.5),
+            (5.0, 3.5),
+        ];
+        const HORN: &[(f32, f32)] = &[
+            (2.5, 13.0),
+            (5.5, 9.8),
+            (12.0, 8.3),
+            (18.5, 9.8),
+            (21.5, 13.0),
+            (20.5, 16.0),
+            (16.0, 14.8),
+            (15.6, 12.2),
+            (8.4, 12.2),
+            (8.0, 14.8),
+            (3.5, 16.0),
+            (2.5, 13.0),
+        ];
+        const CAPSULE: &[(f32, f32)] = &[
+            (9.0, 5.5),
+            (10.0, 3.6),
+            (12.0, 2.8),
+            (14.0, 3.6),
+            (15.0, 5.5),
+            (15.0, 11.5),
+            (14.0, 13.4),
+            (12.0, 14.2),
+            (10.0, 13.4),
+            (9.0, 11.5),
+            (9.0, 5.5),
+        ];
+        const CUP: &[(f32, f32)] =
+            &[(5.5, 11.0), (6.3, 14.5), (8.6, 17.0), (12.0, 17.9), (15.4, 17.0), (17.7, 14.5), (18.5, 11.0)];
+        const STEM: &[(f32, f32)] = &[(12.0, 18.0), (12.0, 21.5)];
+        match self {
+            Icon::Search => &[Ring(10.5, 10.5, 6.5), Line(&[(15.3, 15.3), (21.0, 21.0)])],
+            Icon::New => &[Line(&[(12.0, 4.5), (12.0, 19.5)]), Line(&[(4.5, 12.0), (19.5, 12.0)])],
+            Icon::Call => &[Line(PHONE)],
+            Icon::Hang => &[Line(HORN)],
+            Icon::Mic => &[Line(CAPSULE), Line(CUP), Line(STEM)],
+            Icon::Muted => &[Line(CAPSULE), Line(CUP), Line(STEM), Line(&[(4.0, 3.5), (20.0, 20.5)])],
+            Icon::Hand => &[Line(&[
+                (8.0, 13.5),
+                (8.0, 5.5),
+                (10.3, 5.5),
+                (10.3, 11.0),
+                (10.3, 3.5),
+                (12.7, 3.5),
+                (12.7, 11.0),
+                (12.7, 4.5),
+                (15.0, 4.5),
+                (15.0, 11.5),
+                (15.0, 7.0),
+                (17.3, 7.0),
+                (17.3, 15.5),
+                (15.5, 20.0),
+                (10.5, 20.5),
+                (7.5, 18.0),
+                (4.0, 12.5),
+                (5.7, 11.3),
+                (8.0, 13.5),
+            ])],
+            Icon::Emoji => &[
+                Ring(12.0, 12.0, 9.0),
+                Ring(9.0, 9.8, 0.7),
+                Ring(15.0, 9.8, 0.7),
+                Line(&[(7.8, 14.0), (9.5, 16.0), (12.0, 16.8), (14.5, 16.0), (16.2, 14.0)]),
+            ],
+            Icon::Clip => &[Line(&[
+                (19.5, 11.0),
+                (11.5, 19.0),
+                (8.3, 20.0),
+                (5.3, 18.6),
+                (4.2, 15.6),
+                (5.3, 12.8),
+                (13.3, 4.8),
+                (15.6, 4.1),
+                (17.8, 5.2),
+                (18.6, 7.4),
+                (17.8, 9.4),
+                (10.4, 16.8),
+                (8.6, 16.6),
+                (8.0, 14.8),
+                (14.6, 8.2),
+            ])],
+            Icon::Poll => &[
+                Line(&[(5.0, 20.0), (5.0, 11.0)]),
+                Line(&[(12.0, 20.0), (12.0, 4.0)]),
+                Line(&[(19.0, 20.0), (19.0, 14.0)]),
+            ],
+            Icon::Send => &[
+                Line(&[(3.5, 4.0), (21.0, 12.0), (3.5, 20.0), (6.2, 12.0), (3.5, 4.0)]),
+                Line(&[(6.2, 12.0), (13.0, 12.0)]),
+            ],
+            Icon::More => &[Ring(5.5, 12.0, 1.0), Ring(12.0, 12.0, 1.0), Ring(18.5, 12.0, 1.0)],
+            Icon::Reply => &[
+                Line(&[(9.5, 5.0), (4.0, 10.5), (9.5, 16.0)]),
+                Line(&[(4.0, 10.5), (14.0, 10.5), (18.5, 12.5), (20.0, 19.0)]),
+            ],
+            Icon::Back => &[Line(&[(14.5, 5.0), (7.5, 12.0), (14.5, 19.0)])],
+            Icon::Lock => &[
+                Line(&[(5.0, 10.5), (19.0, 10.5), (19.0, 20.5), (5.0, 20.5), (5.0, 10.5)]),
+                Line(&[(8.0, 10.5), (8.0, 7.0), (9.5, 4.3), (12.0, 3.4), (14.5, 4.3), (16.0, 7.0), (16.0, 10.5)]),
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stroke {
     Line(&'static [(f32, f32)]),
@@ -296,6 +467,14 @@ mod tests {
         for t in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
             assert!(contrast([255; 3], tint(t)) >= 4.5);
         }
+    }
+
+    #[test]
+    fn prima_chi_somiglia_di_piu() {
+        assert_eq!(rank("an", "Anna Prova"), Some(0));
+        assert_eq!(rank("PRO", "Anna Prova"), Some(1));
+        assert_eq!((rank("ova", "Anna Prova"), rank("x", "Anna Prova")), (Some(2), None));
+        assert!(Filter::Unread.keeps(false, 1, false) && !Filter::Groups.keeps(false, 1, true));
     }
 
     #[test]

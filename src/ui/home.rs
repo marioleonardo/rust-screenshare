@@ -33,21 +33,20 @@ impl App {
                 });
             });
         }
+        if self.tab == Tab::Chat {
+            // La chat scorre per conto suo, e arriva fino ai bordi.
+            let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| self.squad.chat(ui));
+            return;
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.tab == Tab::Chat {
-                // La chat scorre per conto suo.
-                return self.squad.chat(ui);
-            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let width = ui.available_width().min(if self.tab == Tab::Calendar { 860.0 } else { 620.0 });
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            ui.heading(self.tab.label());
-                            ui.weak("Rustrovo");
-                        });
+                        ui.heading(self.tab.label());
                         if let Some(n) = &self.notice {
                             alert(ui, n);
                         }

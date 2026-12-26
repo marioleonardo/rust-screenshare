@@ -200,6 +200,27 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     sees(&mut h, "👍 1");
     sees(&mut h, "inviato");
     shot(&mut h, "chat");
+    // Il messaggio si ritrova scrivendone un pezzo, e il tema si cambia.
+    click(&mut h, "Cerca o vai a…");
+    h.get_by_role(eframe::egui::accesskit::Role::TextInput).type_text("prova di");
+    sees(&mut h, "Messaggio, Bruno Prova");
+    shot(&mut h, "cerca");
+    h.key_press(eframe::egui::Key::Enter);
+    h.run_ok();
+    click(&mut h, "Impostazioni");
+    click(&mut h, "Aspetto");
+    click(&mut h, "Chiaro");
+    click(&mut h, "Chat");
+    shot(&mut h, "chat-chiara");
+    // Stretta come un telefono: le sezioni in basso, un pannello alla volta.
+    h.set_size(Vec2::new(420.0, 720.0));
+    h.run_ok();
+    shot(&mut h, "chat-stretta");
+    click(&mut h, "Indietro");
+    shot(&mut h, "elenco-stretto");
+    h.set_size(Vec2::new(1000.0, 720.0));
+    h.run_ok();
+    click(&mut h, "Bruno Prova");
     for (t, name) in [("Profilo", "profilo"), ("Aspetto", "aspetto"), ("Audio", "audio"), ("Privacy", "privacy")] {
         click(&mut h, "Impostazioni");
         click(&mut h, t);
@@ -207,7 +228,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     }
     click(&mut h, "Chat");
     click(&mut h, "Chiama");
-    sees(&mut h, "In chiamata: Anna Prova e Bruno Prova");
+    sees(&mut h, "Anna Prova e Bruno Prova");
     let call = rt.block_on(hear(&mut bruno, |t| match t {
         Tell::Calls { calls } => calls.first().map(|c| c.id),
         _ => None,

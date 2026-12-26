@@ -2,7 +2,7 @@
 
 use crate::dom::window;
 use crate::dom::*;
-use crate::look::{face, go, look, tab};
+use crate::look::{face, go, icon, look, tab, tool};
 use crate::team::ask;
 use seal::talk::*;
 use seal::{Ring, Standing};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use video::chat::*;
-use video::look::{Clock, Part, Tab};
+use video::look::{Clock, Filter, Icon, Part, Tab};
 use video::team::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -52,6 +52,7 @@ struct Chat {
     office: Office,
     ring: Ring,
     with: Option<String>,
+    filter: Filter,
     pass: String,
     /// Numero di consegna dei file non ancora scaricati: finché non si conferma il server li tiene.
     files: HashMap<String, u64>,
@@ -225,12 +226,13 @@ fn send(to: &str, body: Body) -> Result<(), String> {
         true => c.ring.wrap(&c.office, to, &id, &body),
         false => Ok(body.clone()),
     })?;
-    if body.letter() {
-        let said =
-            Said { id: id.clone(), from: with(|c| c.me.clone()), to: to.into(), at: clock(), body: body.clone() };
-        with(|c| c.write(to, Line::Said { said }));
-        save();
+    if !body.letter() && !crate::team::linked() {
+        return Err("non sei collegato: riprova tra poco".into());
     }
+    // Anche reazioni, correzioni ed eliminazioni: il server non le rimanda a chi le ha fatte.
+    let said = Said { id: id.clone(), from: with(|c| c.me.clone()), to: to.into(), at: clock(), body: body.clone() };
+    with(|c| c.write(to, Line::Said { said }));
+    save();
     ask(Ask::Say { id, to: to.into(), body });
     draw();
     Ok(())
@@ -254,6 +256,46 @@ pub fn open(tag: &str) {
     get::<HtmlTextAreaElement>("msg").set_value(&draft);
     report(Ok(()));
     go(Tab::Chat);
+}
+
+/// Tutte le conversazioni possibili: chi, nome, che cos'è.
+pub fn places() -> Vec<(String, String, &'static str)> {
+    with(|c| {
+        if c.me.tag.is_empty() {
+            return Vec::new();
+        }
+        let people =
+            c.contacts.iter().filter(|p| p.tag != c.me.tag).map(|p| (p.tag.clone(), p.name.clone(), "Persona"));
+        let groups = c.office.groups.iter().map(|g| (g.id.clone(), g.name.clone(), "Gruppo"));
+        people.chain(groups).chain([(EVERYONE.into(), "Tutto il team".into(), "Canale")]).collect()
+    })
+}
+
+/// I messaggi più recenti con quelle parole: conversazione, nome, numero, testo.
+pub fn search(q: &str) -> Vec<(String, String, String, String)> {
+    let q = q.to_lowercase();
+    with(|c| {
+        let all = c.threads.iter().flat_map(|(w, t)| t.messages.iter().filter(|m| m.has(&q)).map(move |m| (w, m)));
+        let mut all: Vec<_> = all.collect();
+        all.sort_by_key(|(_, m)| std::cmp::Reverse(m.at));
+        all.iter().take(6).map(|(w, m)| (w.to_string(), c.name(w), m.id.clone(), m.preview())).collect()
+    })
+}
+
+pub fn show_message(tag: &str, id: &str) {
+    with(|c| c.jump = Some(id.into()));
+    open(tag);
+}
+
+/// La prossima conversazione da leggere: prima quelle in cui ti hanno nominato.
+pub fn next_unread() {
+    let next = with(|c| {
+        let new = c.threads.iter().filter(|(w, t)| t.unread() > 0 && c.with.as_ref() != Some(w));
+        new.min_by_key(|(_, t)| (!t.called(&c.me.tag), t.messages.last().map(|m| m.at))).map(|(w, _)| w.clone())
+    });
+    if let Some(w) = next {
+        open(&w);
+    }
 }
 
 pub fn setup() {
@@ -280,7 +322,7 @@ pub fn setup() {
     let _ = msg.add_event_listener_with_callback("keydown", c.as_ref().unchecked_ref());
     c.forget();
     on("msg", "input", typing);
-    on("query", "input", draw);
+    on("myself", "click", || go(Tab::Settings));
     on("showemoji", "click", || show("emoji", get::<HtmlElement>("emoji").hidden()));
     on("showpoll", "click", || show("poll", true));
     on("nopoll", "click", || show("poll", false));
@@ -705,6 +747,11 @@ pub fn draw() {
     let now_tab = tab();
     let signed = with(|c| !c.me.tag.is_empty());
     crate::look::badge(unread());
+    show("myself", signed);
+    if signed {
+        let (me, card) = with(|c| (c.me.clone(), c.card(&c.me.tag.clone())));
+        fill(&get("myself"), [face(&me.tag, &me.name, Some(color(true, card.status)))]);
+    }
     if now_tab != Tab::Chat {
         return;
     }
@@ -751,8 +798,10 @@ fn read(w: &str) {
 }
 
 fn talks() {
-    let q = value("query").to_lowercase();
     let l = look();
+    let now_filter = with(|c| c.filter);
+    let pills = Filter::ALL.iter().map(|f| toggle(f.label(), *f == now_filter, |_| set(|c| c.filter = *f)));
+    fill(&get("filters"), pills);
     let all = with(|c| {
         let mut tags: HashSet<String> = c.contacts.iter().map(|p| p.tag.clone()).collect();
         tags.extend(c.office.groups.iter().map(|g| g.id.clone()));
@@ -766,6 +815,8 @@ fn talks() {
                 let last = t.and_then(|t| t.messages.last());
                 let writing =
                     c.typing.get(&w).filter(|t| now() - t.1 < 5000.0).map(|t| format!("{} sta scrivendo…", t.0));
+                let draft = c.drafts.get(&w).filter(|d| !d.trim().is_empty() && c.with.as_ref() != Some(&w));
+                let writing = writing.or_else(|| draft.map(|d| format!("Bozza: {d}")));
                 let under =
                     writing.or_else(|| last.map(|m| format!("{}{}", if m.mine { "Tu: " } else { "" }, m.preview())));
                 let card = c.card(&w);
@@ -785,24 +836,34 @@ fn talks() {
                     w,
                 )
             })
-            .filter(|t| q.is_empty() || t.1.to_lowercase().contains(&q))
+            // Quella aperta resta, anche se intanto si è letta.
+            .filter(|t| t.7 || now_filter.keeps(t.8.is_empty() || is_group(&t.8), t.3, t.4))
             .collect();
         all.sort_by(|a, b| (!a.8.is_empty(), b.0, &a.1).cmp(&(!b.8.is_empty(), a.0, &b.1)));
         all
     });
-    let rows = all.into_iter().map(|(_, name, under, unread, called, sealed, dot, on, tag)| {
+    let none = all.is_empty();
+    let rows = all.into_iter().map(|(at, name, under, unread, called, sealed, dot, on, tag)| {
         let li = el("li", "", "");
         let b = el("button", "", "");
         let _ = b.append_child(&face(&tag, &name, dot));
         let who = el("span", "who", "");
-        let _ = who.append_child(&el("span", "", &name));
+        let first = el("span", "line", "");
+        let _ = first.append_child(&el("span", if unread > 0 { "name new" } else { "name" }, &name));
+        if sealed {
+            let _ = first.append_child(&icon(Icon::Lock.strokes()));
+        }
+        if at > 0 {
+            let when = day(at);
+            let when =
+                if when == "Oggi" { hour(at) } else { when.rsplit_once('/').map_or(when.clone(), |d| d.0.into()) };
+            let _ = first.append_child(&el("small", "", &when));
+        }
+        let _ = who.append_child(&first);
         if l.shows(Part::Previews) && !under.is_empty() {
-            let _ = who.append_child(&el("small", "", &under));
+            let _ = who.append_child(&el("small", if under.starts_with("Bozza: ") { "draft" } else { "" }, &under));
         }
         let _ = b.append_child(&who);
-        if sealed {
-            let _ = b.append_child(&el("small", "", "cifrata"));
-        }
         if called {
             let _ = b.append_child(&el("strong", "", "@"));
         }
@@ -816,7 +877,11 @@ fn talks() {
         let _ = li.append_child(&b);
         li
     });
+    let rows: Vec<Element> = rows.collect();
     fill(&get("talks"), rows);
+    if none {
+        let _ = get::<HtmlElement>("talks").append_child(&el("li", "hint", "Niente da mostrare con questo filtro."));
+    }
 }
 
 /// Una scelta che si accende e si spegne.
@@ -837,9 +902,11 @@ fn header(w: &str) {
     let kept = office.kept.iter().any(|k| k == w);
     let group = office.groups.iter().find(|g| g.id == w).cloned();
     let person = w != EVERYONE && !is_group(w);
-    let mut all = vec![button("back", "Indietro", || set(|c| c.with = None)), el("strong", "", &name)];
+    let (card, on) = with(|c| (c.card(w), c.online(w)));
+    let back = tool(Icon::Back, "Indietro", || set(|c| c.with = None));
+    back.set_class_name("tool back");
+    let mut all = vec![back, face(w, &name, person.then(|| color(on, card.status))), el("strong", "", &name)];
     if person {
-        let (card, on) = with(|c| (c.card(w), c.online(w)));
         let state = if on { card.status.label() } else { "Non collegato" };
         let t = if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) };
         all.push(el("span", "hint", &t));
@@ -849,19 +916,24 @@ fn header(w: &str) {
         all.push(el("span", "hint", &t));
     }
     if sealed {
-        all.push(el("span", "hint", "Cifrata"));
+        let e = el("span", "hint pill", "");
+        let _ = e.append_child(&icon(Icon::Lock.strokes()));
+        let _ = e.append_child(&el("span", "", "Cifrata"));
+        all.push(e);
     }
     if kept {
-        all.push(el("span", "hint", "Sul server"));
+        all.push(el("span", "hint pill", "Sul server"));
     }
-    let ring = button("", "Chiama", || {
+    all.push(el("span", "gap", ""));
+    all.push(tool(Icon::Search, "Cerca nei messaggi", || set(|c| c.find = Some(String::new()))));
+    let ring = tool(Icon::Call, "Chiama", || {
         let (title, only) = callees();
         ask(Ask::Call { title, only, meeting: None });
     });
     ring.set_id("ring");
     all.push(ring);
-    let more = toggle("Altro", head, |on| set(|c| c.head = on));
-    more.set_class_name("");
+    let more = tool(Icon::More, "Altro", move || set(|c| c.head = !head));
+    let _ = more.set_attribute("aria-pressed", if head { "true" } else { "false" });
     all.push(more);
     if head {
         let row = el("div", "chips all", "");
@@ -879,7 +951,6 @@ fn header(w: &str) {
             }
         };
         let (rules, mine) = (&office.rules, &office.mine);
-        add(button("small", "Cerca nei messaggi", || set(|c| (c.find, c.head) = (Some(String::new()), false))));
         add(toggle("Silenziosa", mine.mute.iter().any(|k| k == w), flip(|x| &mut x.mute)));
         if rules.history == Rule::Choice && !mine.keep_all {
             add(toggle("Conserva sul server", mine.keeps(w), flip(|x| &mut x.keep)));
@@ -1131,10 +1202,27 @@ fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same:
     let _ = head.append_child(&el("span", "", &info.join(" · ")));
     let menu = with(|c| c.menu.clone()).filter(|x| x.0 == m.id);
     if !gone {
+        // Compaiono passandoci sopra, senza spostare niente.
+        let tools = el("div", "tools", "");
+        if l.shows(Part::Quick) {
+            for e in &QUICK[..3] {
+                let to = m.id.clone();
+                let b = button("tool quick", e, move || here(Body::React { to: to.clone(), emoji: (*e).into() }));
+                let _ = b.set_attribute("aria-label", &format!("Reagisci {e}"));
+                let _ = tools.append_child(&b);
+            }
+        }
+        let (to, what) = (m.id.clone(), m.preview());
+        let _ = tools.append_child(&tool(Icon::Reply, "Rispondi", move || reply(&to, &what)));
         let (id, on) = (m.id.clone(), menu.is_some());
-        let dots = button("dots", "•••", move || set(|c| c.menu = (!on).then(|| (id.clone(), false))));
-        let _ = dots.set_attribute("aria-label", "Altro");
-        let _ = head.append_child(&dots);
+        let dots = tool(Icon::More, "Altro", move || set(|c| c.menu = (!on).then(|| (id.clone(), false))));
+        dots.set_class_name("tool dots");
+        let _ = tools.append_child(&dots);
+        let _ = b.append_child(&tools);
+        // Due clic per rispondere.
+        let (to, what) = (m.id.clone(), m.preview());
+        let c = Closure::<dyn FnMut()>::new(move || reply(&to, &what)).into_js_value();
+        b.unchecked_ref::<HtmlElement>().set_ondblclick(Some(c.unchecked_ref()));
     }
     let _ = b.append_child(&head);
     if let Some(r) = &m.reply {
@@ -1170,6 +1258,11 @@ fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same:
     }
     let _ = li.append_child(&b);
     li
+}
+
+fn reply(to: &str, what: &str) {
+    set(|c| (c.answer, c.menu) = (Some(Answer::Reply(to.into(), what.into())), None));
+    let _ = get::<HtmlElement>("msg").focus();
 }
 
 fn again(w: &str, id: &str) {
@@ -1225,7 +1318,7 @@ fn content(m: &Message, me: &str) -> Vec<Element> {
                 let _ = bar.set_attribute("value", &n.to_string());
                 out.push(bar);
             }
-            out.push(el("small", "", &format!("{total} hanno risposto")));
+            out.push(el("small", "", &format!("Risposte: {total}")));
             out
         }
     }

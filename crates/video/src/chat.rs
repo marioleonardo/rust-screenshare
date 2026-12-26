@@ -409,6 +409,18 @@ impl Meeting {
         self.start + self.minutes as u64 * 60
     }
 
+    /// Quanto manca, se sta per cominciare o è già cominciata. `now` in secondi.
+    pub fn soon(&self, now: u64) -> Option<String> {
+        if now + 600 < self.start || now >= self.end() {
+            return None;
+        }
+        Some(match self.start.saturating_sub(now).div_ceil(60) {
+            0 => format!("{}: adesso", self.title),
+            1 => format!("{}: tra un minuto", self.title),
+            n => format!("{}: tra {n} minuti", self.title),
+        })
+    }
+
     /// L'indirizzo da aprire nel browser, se il link è acceso.
     pub fn url(&self, server: &str) -> Option<String> {
         let pin = self.link.as_ref()?;
@@ -516,6 +528,12 @@ mod tests {
         assert_eq!(next(Every::Month, 2027, 1, 31), (2027, 3, 31));
         assert_eq!(next(Every::Month, 2027, 2, 28), (2027, 3, 28));
         assert_eq!(Every::Never.after(0), None);
+        let m = Meeting { title: "Punto".into(), start: 1000, minutes: 5, ..Meeting::default() };
+        assert_eq!((m.soon(399), m.soon(1300)), (None, None));
+        assert_eq!(
+            (m.soon(701).unwrap().as_str(), m.soon(1200).unwrap().as_str()),
+            ("Punto: tra 5 minuti", "Punto: adesso")
+        );
     }
 
     #[test]

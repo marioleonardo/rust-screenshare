@@ -92,6 +92,8 @@ async fn server() -> Server {
         data: Some(dir.join("server")),
         max_file: 1 << 20,
         guests: true,
+        history: Rule::Choice,
+        encryption: Rule::Choice,
         // Con AMQP_PROVA le code stanno su un RabbitMQ vero.
         amqp: std::env::var("AMQP_PROVA").ok().map(relay::Secret),
         ..Default::default()
@@ -471,4 +473,60 @@ async fn riunioni_chiamate_e_ospiti() {
 fn s_like(fake: &Arc<Fake>, mail: &Arc<Mutex<Vec<String>>>, cfg: &relay::Config) -> Server {
     let stop = tokio::sync::oneshot::channel().0;
     Server { addr: String::new(), fake: fake.clone(), mail: mail.clone(), stop, cfg: cfg.clone() }
+}
+
+/// Basta che lo voglia uno: da lì in poi il server vede solo testo cifrato.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn una_chat_cifrata_la_leggono_solo_loro() {
+    let _one = ONE.lock().await;
+    let s = server().await;
+    sign_in(&s.addr, "anna").await;
+    let anna = lobby(&s.addr, Kind::Window);
+    let me = ready(&anna).me.unwrap().tag;
+    let mut bruno = peer(&s, "bruno", true).await;
+    wait("Bruno in rubrica", || anna.state().contacts.len() == 2);
+    let b = anna.state().contacts.into_iter().find(|c| c.tag != me).unwrap().tag;
+
+    let mut ring = seal::Ring::new(&b);
+    assert!(ring.unlock(&seal::new_code()));
+    say(&mut bruno, Ask::Key { key: ring.public().unwrap(), replace: false }).await;
+    wait("la chiave di Bruno", || anna.state().card(&b).is_some_and(|c| !c.key.is_empty()));
+    let (with, to) = (me.clone(), b.clone());
+    anna.prefer(|w| w.seal.push(to));
+    let mut office = Office::default();
+    while !ring.must(&office, &me) || !office.cards.iter().any(|c| c.tag == me && !c.key.is_empty()) {
+        let next = hear(&mut bruno, |t| match t {
+            Tell::Cards { cards } => Some((Some(cards), None)),
+            Tell::Office { office } => Some((None, Some(office))),
+            _ => None,
+        });
+        match next.await {
+            (Some(cards), _) => office.cards = cards,
+            (_, Some(o)) => office = Office { cards: std::mem::take(&mut office.cards), ..*o },
+            _ => {}
+        }
+        ring.learn(&office);
+    }
+    wait("la conversazione è cifrata", || anna.book(|k| k.sealed(&b)).unwrap());
+
+    anna.say(&b, text("segreto")).unwrap();
+    let (_, said) = letter(&mut bruno).await;
+    assert!(!json(&said).contains("segreto"), "il server lo vede");
+    let open = |said: &Said| ring.unwrap(said).ok().unwrap();
+    assert!(matches!(open(&said), Body::Text { text, .. } if text == "segreto"));
+
+    let file = std::env::temp_dir().join(format!("proj-segreto-{}.txt", std::process::id()));
+    std::fs::write(&file, "dentro").unwrap();
+    anna.send_file(&b, file.clone()).unwrap();
+    let (_, said) = letter(&mut bruno).await;
+    let Body::File { name, key, .. } = open(&said) else { panic!("non è un file") };
+    assert!(name.ends_with(".txt") && key.is_some());
+
+    let id = "da-bruno".to_string();
+    let body = ring.wrap(&office, &with, &id, &text("anche io")).unwrap();
+    say(&mut bruno, Ask::Say { id, to: with, body }).await;
+    let last = || anna.book(|k| k.thread(&b).and_then(|t| t.messages.last().cloned())).flatten();
+    wait("la risposta", || last().is_some_and(|m| m.content == Content::Text("anche io".into()) && m.sealed));
+    let _ = std::fs::remove_file(file);
+    drop(s.stop);
 }

@@ -376,14 +376,16 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
 
   // Risposta, reazione, correzione, sondaggio, eliminazione.
   const act = async (p, text, what) => {
+    await p.hover(`#log li:has-text("${text}")`);
     await p.click(`#log li:has-text("${text}") .dots`);
-    await p.click(`#log li:has-text("${text}") >> text="${what}"`);
+    await p.click(`#log li:has-text("${text}") .chips >> text="${what}"`);
   };
   await act(bruno, "Ciao", "Rispondi");
   await write(bruno, "Eccomi @Anna Prova");
   await anna.waitForSelector("#log li.called .quote");
   await act(anna, "Eccomi", "👍");
   await says(bruno, "👍 1");
+  await says(anna, "👍 1");
   await act(bruno, "Eccomi", "Correggi");
   await write(bruno, "Arrivo");
   await says(anna, "corretto.*Arrivo|Arrivo");
@@ -397,6 +399,7 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
   await act(anna, "da togliere", "Elimina per tutti");
   await anna.click("text=Sì, elimina");
   await says(bruno, "Messaggio eliminato");
+  await says(anna, "Messaggio eliminato");
 
   // Cifrata: basta che lo scelga uno. Prima ognuno crea il suo codice.
   for (const p of [anna, bruno]) {
@@ -406,7 +409,7 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
     await p.waitForSelector("#topic code");
     await p.click("#tab-chat");
   }
-  await anna.click("#chead >> text=Altro");
+  await anna.click('#chead [aria-label="Altro"]');
   await anna.click("text=Conserva sul server");
   await anna.click("text=Cifra questa conversazione");
   await bruno.waitForSelector('#chead >> text="Cifrata"');
@@ -438,6 +441,20 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
   await other.click("text=Usa questo codice");
   await other.click("#tab-chat");
   await says(other, "segretissimo");
+  // Ctrl+K: un messaggio si ritrova scrivendone un pezzo.
+  await other.click("#tab-team");
+  await other.keyboard.press("Control+k");
+  await other.fill("#where", "segretis");
+  await other.waitForSelector("#places >> text=segretissimo");
+  if (shots) await other.screenshot({ path: `${shots}/cerca.png` });
+  await other.keyboard.press("Enter");
+  await says(other, "segretissimo");
+  // Da telefono: le stesse sezioni in basso, un pannello alla volta.
+  await other.setViewportSize({ width: 390, height: 844 });
+  if (shots) await other.screenshot({ path: `${shots}/chat-telefono.png` });
+  await other.click('#chead [aria-label="Indietro"]');
+  assert.ok(await other.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  if (shots) await other.screenshot({ path: `${shots}/elenco-telefono.png` });
   await other.close();
   await bruno.click("#tab-chat");
 

@@ -48,6 +48,8 @@ struct Audio {
     ctx: Option<AudioContext>,
     speakers: HashMap<u32, Speaker>,
     next: HashMap<u32, f64>,
+    /// Quando si è sentito ognuno l'ultima volta.
+    heard: HashMap<u32, f64>,
     mic: Option<Mic>,
     /// Cambia a ogni apertura o chiusura: un permesso arrivato tardi non apre nulla.
     turn: u32,
@@ -87,8 +89,14 @@ pub fn hush(by: u32) {
     });
 }
 
+/// Si sente adesso.
+pub fn talking(by: u32) -> bool {
+    AUDIO.with_borrow(|a| a.heard.get(&by).is_some_and(|t| now() - t < 400.0))
+}
+
 pub fn play(by: u32, seq: u32, opus: &[u8]) {
     AUDIO.with_borrow_mut(|a| {
+        a.heard.insert(by, now());
         if context(a).is_err() {
             return;
         }

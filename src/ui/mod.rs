@@ -3,6 +3,7 @@
 mod agenda;
 mod cast;
 mod home;
+mod jump;
 mod parts;
 mod record;
 mod setup;
@@ -88,6 +89,7 @@ pub struct App {
     editing: Option<Action>,
     squad: team::Squad,
     setup: setup::Setup,
+    jump: jump::Jump,
     /// Porta del relay in rete locale.
     pub port: u16,
 }
@@ -123,6 +125,7 @@ impl App {
             editing: None,
             squad: team::Squad::new(ctx, prefs),
             setup: Default::default(),
+            jump: Default::default(),
             port: caster::PORT,
         };
         app.rescan(ctx);
@@ -276,6 +279,24 @@ impl eframe::App for App {
         self.squad.open_mic(ui);
         self.squad.requests(ui, &ctx);
         let home = matches!(self.page, Page::Home) && !self.squad.watching();
+        if home {
+            match self.jump.bar(ui, &self.squad) {
+                Some(jump::To::Tab(t)) => self.tab = t,
+                Some(jump::To::Talk(tag)) => {
+                    self.squad.talk.open(tag, None);
+                    self.tab = Tab::Chat;
+                }
+                Some(jump::To::Message(tag, id)) => {
+                    self.squad.talk.open(tag, Some(id));
+                    self.tab = Tab::Chat;
+                }
+                None => {}
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)) && self.squad.next_unread() {
+                self.tab = Tab::Chat;
+            }
+        }
+        self.squad.soon(ui);
         self.squad.call_bar(ui, !home);
         if home {
             if let Some(t) = parts::rail(ui, self.tab, self.squad.unread()) {

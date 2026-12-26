@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use video::chat::{is_group, Body, Group, Rule, Status, EMOJI, EVERYONE, MAX_MESSAGE_CHARS};
-use video::look::{Clock, Part, Shape};
+use video::look::{Clock, Filter, Icon, Part, Shape};
 use video::team::Ask;
 
 /// Quanti messaggi si disegnano; gli altri a richiesta.
@@ -17,9 +17,9 @@ const QUICK: [&str; 4] = ["👍", "❤", "😂", "🎉"];
 
 #[derive(Default)]
 pub struct Talk {
-    with: Option<String>,
-    /// Quello che si cerca nell'elenco, e nella conversazione aperta.
-    query: String,
+    pub with: Option<String>,
+    filter: Filter,
+    /// Quello che si cerca nella conversazione aperta.
     find: Option<String>,
     drafts: HashMap<String, String>,
     shown: usize,
@@ -79,6 +79,7 @@ struct Line {
     online: bool,
     status: Status,
     at: u64,
+    draft: bool,
 }
 
 pub fn local(ms: u64) -> jiff::ZonedDateTime {
@@ -104,6 +105,12 @@ fn reveal(p: &std::path::Path) -> Result<(), String> {
 }
 
 impl Talk {
+    pub fn open(&mut self, tag: String, message: Option<String>) {
+        (self.with, self.shown, self.jump) = (Some(tag), PAGE, message);
+        (self.sure, self.answer, self.poll, self.find, self.digits) = (None, None, None, None, false);
+        self.group = None;
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby, narrow: bool) {
         let s = l.state();
         for e in [self.error.clone(), s.notice.clone()].into_iter().flatten() {
@@ -125,7 +132,7 @@ impl Talk {
                 return;
             }
         } else {
-            egui::Panel::left("persone").default_size(250.0).size_range(180.0..=420.0).show(ui, |ui| {
+            egui::Panel::left("persone").default_size(290.0).size_range(200.0..=420.0).show(ui, |ui| {
                 self.list(ui, &list);
             });
         }
@@ -134,27 +141,58 @@ impl Talk {
             return;
         };
         let name = list.iter().find(|p| p.tag == with).map_or("Conversazione", |p| &p.name).to_string();
-        egui::CentralPanel::default().show(ui, |ui| self.thread(ui, l, &s, &with, &name, narrow, &list));
+        let paper = egui::Frame::central_panel(ui.style()).fill(parts::rgb(parts::colors(ui).card));
+        egui::CentralPanel::default().frame(paper).show(ui, |ui| self.thread(ui, l, &s, &with, &name, narrow, &list));
     }
 
     fn list(&mut self, ui: &mut egui::Ui, all: &[Line]) {
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 90.0).max(60.0);
-            let hint = egui::TextEdit::singleline(&mut self.query).hint_text("Cerca").desired_width(w);
-            ui.add(hint).on_hover_text("Cerca persone e gruppi");
-            if ui.button("Nuovo").on_hover_text("Crea un gruppo o un canale").clicked() {
-                self.group = Some(Group::default());
+            ui.label(RichText::new("Chat").size(18.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if parts::tool(ui, Icon::New, "Crea un gruppo o un canale", false).clicked() {
+                    self.group = Some(Group::default());
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+            ui.spacing_mut().interact_size.y = 26.0;
+            for f in Filter::ALL {
+                let on = self.filter == *f;
+                let b = egui::Button::selectable(on, RichText::new(f.label()).size(12.5)).corner_radius(13);
+                if ui.add(b.frame_when_inactive(true)).clicked() {
+                    self.filter = *f;
+                }
             }
         });
-        let q = self.query.trim().to_lowercase();
+        let clock = parts::look(ui.ctx()).clock;
+        let today = jiff::ZonedDateTime::now().date();
         ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical().id_salt("elenco").auto_shrink(false).show(ui, |ui| {
-            for p in all.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q)) {
+            // Quella aperta resta, anche se intanto si è letta.
+            let shown = |p: &&Line| {
+                let group = p.tag == EVERYONE || is_group(&p.tag);
+                self.with.as_ref() == Some(&p.tag) || self.filter.keeps(group, p.unread, p.called)
+            };
+            let shown: Vec<&Line> = all.iter().filter(shown).collect();
+            if shown.is_empty() {
+                ui.weak("Niente da mostrare con questo filtro.");
+            }
+            for p in shown {
+                let date = local(p.at).date();
+                let when = match p.at {
+                    0 => String::new(),
+                    at if date == today => hour(at, clock),
+                    _ => format!("{}/{}", date.day(), date.month()),
+                };
                 let person = p.tag != EVERYONE && !is_group(&p.tag);
                 let r = Row {
                     tag: &p.tag,
                     name: &p.name,
                     under: &p.under,
+                    draft: p.draft,
+                    when: &when,
                     unread: p.unread,
                     called: p.called,
                     dot: person.then(|| parts::state_color(p.online, p.status)),
@@ -162,8 +200,7 @@ impl Talk {
                     on: self.with.as_ref() == Some(&p.tag),
                 };
                 if parts::row(ui, &r) {
-                    (self.with, self.shown) = (Some(p.tag.clone()), PAGE);
-                    (self.sure, self.answer, self.poll, self.find, self.digits) = (None, None, None, None, false);
+                    self.open(p.tag.clone(), None);
                 }
             }
         });
@@ -183,6 +220,7 @@ impl Talk {
             online: s.people.iter().any(|p| p.tag == tag),
             status: s.card(tag).map_or(Status::Free, |c| c.status),
             at: 0,
+            draft: false,
         };
         for c in s.contacts.iter().filter(|c| c.tag != me) {
             all.insert(c.tag.clone(), line(&c.tag, c.name.clone()));
@@ -210,9 +248,13 @@ impl Talk {
             }
         });
         for (w, e) in &mut all {
+            let draft = self.drafts.get(w).filter(|d| !d.trim().is_empty() && self.with.as_ref() != Some(w));
+            if let Some(d) = draft {
+                (e.under, e.draft) = (format!("Bozza: {d}"), true);
+            }
             let writing = s.typing.get(w).filter(|t| t.1.elapsed() < Duration::from_secs(5));
             if let Some(t) = writing {
-                e.under = format!("{} sta scrivendo…", t.0.name);
+                (e.under, e.draft) = (format!("{} sta scrivendo…", t.0.name), false);
             } else if let Some(c) = s.card(w).filter(|c| e.under.is_empty() && !c.note.is_empty()) {
                 e.under.clone_from(&c.note);
             }
@@ -255,29 +297,37 @@ impl Talk {
             l.read(with);
         }
         let sealed = l.book(|b| b.sealed(with)).unwrap_or(false);
-        let head = egui::Panel::top("con-chi").resizable(false);
+        let head = egui::Panel::top("con-chi")
+            .resizable(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)));
         head.show(ui, |ui| self.head(ui, l, s, with, name, narrow, sealed, kept));
         if !pins.is_empty() && find.is_none() {
-            egui::Panel::top("fissati").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.weak(if pins.len() == 1 { "Fissato".into() } else { format!("Fissati: {}", pins.len()) });
-                    if pins.len() > 1 {
-                        ui.menu_button("Tutti", |ui| {
-                            for m in &pins {
-                                if ui.button(m.preview()).clicked() {
-                                    self.jump = Some(m.id.clone());
-                                    ui.close();
+            egui::Panel::top("fissati").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6))).show(
+                ui,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak(if pins.len() == 1 { "Fissato".into() } else { format!("Fissati: {}", pins.len()) });
+                        if pins.len() > 1 {
+                            ui.menu_button("Tutti", |ui| {
+                                for m in &pins {
+                                    if ui.button(m.preview()).clicked() {
+                                        self.jump = Some(m.id.clone());
+                                        ui.close();
+                                    }
                                 }
-                            }
-                        });
-                    }
-                    if ui.add(egui::Button::new(pins[0].preview()).frame(false).truncate()).clicked() {
-                        self.jump = Some(pins[0].id.clone());
-                    }
-                });
-            });
+                            });
+                        }
+                        if ui.add(egui::Button::new(pins[0].preview()).frame(false).truncate()).clicked() {
+                            self.jump = Some(pins[0].id.clone());
+                        }
+                    });
+                },
+            );
         }
-        egui::Panel::bottom("scrivi").show(ui, |ui| self.compose(ui, l, s, with, sealed));
+        egui::Panel::bottom("scrivi")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.compose(ui, l, s, with, sealed));
 
         let mut names: HashMap<String, String> = s.contacts.iter().map(|c| (c.tag.clone(), c.name.clone())).collect();
         let me = s.me.as_ref().map_or("", |m| &m.tag);
@@ -384,30 +434,15 @@ impl Talk {
         let me = s.me.as_ref().map_or("", |m| &*m.tag);
         let group = s.office.groups.iter().find(|g| g.id == with);
         let person = with != EVERYONE && !is_group(with);
-        ui.horizontal_wrapped(|ui| {
-            if narrow && ui.button("Indietro").clicked() {
-                self.with = None;
-            }
-            ui.strong(name);
-            if person {
-                let card = s.card(with).cloned().unwrap_or_default();
-                let here = s.people.iter().any(|p| p.tag == with);
-                let state = if here { card.status.label() } else { "Non collegato" };
-                ui.weak(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
-            } else if let Some(g) = group {
-                ui.weak(match g.members.len() {
-                    0 => "canale aperto al team".into(),
-                    n => format!("{n} persone"),
-                });
-            }
-            if sealed {
-                ui.weak("Cifrata").on_hover_text("La leggono solo i vostri computer, non il server.");
-            }
-            if kept {
-                let days = s.office.rules.days;
-                ui.weak("Sul server").on_hover_text(format!("I messaggi restano sul server per {days} giorni."));
-            }
-            if ui.add_enabled(online && s.call.is_none(), egui::Button::new("Chiama")).clicked() {
+        // Prima i comandi, a destra: il nome prende quello che resta.
+        let line = egui::vec2(ui.available_width(), 36.0);
+        ui.allocate_ui_with_layout(line, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let more = parts::tool(ui, Icon::More, "Altro", false);
+            egui::Popup::menu(&more)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.menu(ui, l, s, with, sealed, kept, group, person));
+            if parts::tool_if(ui, online && s.call.is_none(), Icon::Call, "Chiama", false).clicked() {
                 let my = s.me.as_ref().map_or("", |m| &m.name);
                 let (title, only) = match group {
                     Some(g) => {
@@ -418,7 +453,44 @@ impl Talk {
                 };
                 l.call(title, only, None);
             }
-            ui.menu_button("Altro", |ui| self.menu(ui, l, s, with, sealed, kept, group, person));
+            if parts::tool(ui, Icon::Search, "Cerca nei messaggi", self.find.is_some()).clicked() {
+                self.find = if self.find.is_some() { None } else { Some(String::new()) };
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                if narrow && parts::tool(ui, Icon::Back, "Indietro", false).clicked() {
+                    self.with = None;
+                }
+                if parts::look(ui.ctx()).shows(Part::Avatars) {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                    let here = s.people.iter().any(|p| p.tag == with);
+                    let status = s.card(with).map_or(Status::Free, |c| c.status);
+                    let dot = person.then(|| parts::state_color(here, status));
+                    parts::avatar(ui.painter(), r.center(), 32.0, with, name, dot, &parts::colors(ui));
+                }
+                ui.label(RichText::new(name).size(16.0).strong());
+                if person {
+                    let card = s.card(with).cloned().unwrap_or_default();
+                    let here = s.people.iter().any(|p| p.tag == with);
+                    let state = if here { card.status.label() } else { "Non collegato" };
+                    ui.weak(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
+                } else if let Some(g) = group {
+                    ui.weak(match g.members.len() {
+                        0 => "canale aperto al team".into(),
+                        n => format!("{n} persone"),
+                    });
+                }
+                if sealed {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 20.0), egui::Sense::hover());
+                    parts::lock(ui.painter(), r.center(), parts::rgb(parts::colors(ui).soft));
+                    ui.weak("Cifrata").on_hover_text("La leggono solo i vostri computer, non il server.");
+                }
+                if kept {
+                    let days = s.office.rules.days;
+                    ui.weak("Sul server").on_hover_text(format!("I messaggi restano sul server per {days} giorni."));
+                }
+            });
         });
         if let Some(f) = &mut self.find {
             let mut close = false;
@@ -503,10 +575,6 @@ impl Talk {
                 all.push(with.into());
             }
         };
-        if ui.button("Cerca nei messaggi").clicked() {
-            self.find = Some(String::new());
-            ui.close();
-        }
         let mut mute = mine.mute.iter().any(|k| k == with);
         if ui.checkbox(&mut mute, "Silenziosa").on_hover_text("Avvisa solo se ti nominano.").changed() {
             l.prefer(|w| flip(&mut w.mute, mute));
@@ -654,39 +722,53 @@ impl Talk {
         let id = egui::Id::unique(("messaggio", with));
         let keys = if look.enter { egui::Modifiers::NONE } else { egui::Modifiers::COMMAND };
         let enter = ctx.memory(|m| m.has_focus(id)) && ctx.input_mut(|i| i.consume_key(keys, egui::Key::Enter));
-        let edit = egui::TextEdit::multiline(draft).id(id).desired_rows(2).char_limit(MAX_MESSAGE_CHARS);
-        let r = ui.add(edit.hint_text("Scrivi un messaggio, @ per nominare").desired_width(f32::INFINITY));
-        if r.changed() && !draft.is_empty() && self.typed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+        let mut send = enter;
+        // Un riquadro solo: il testo a sinistra, i comandi a destra.
+        let c = parts::colors(ui);
+        let edge = if ctx.memory(|m| m.has_focus(id)) { c.accent } else { c.line };
+        let frame = egui::Frame::new().fill(parts::rgb(c.back)).stroke(egui::Stroke::new(1.0, parts::rgb(edge)));
+        let frame = frame.corner_radius(10).inner_margin(egui::Margin::symmetric(8, 4));
+        let mut typed = None;
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let w = (ui.available_width() - 4.0 * 36.0 - 8.0).max(60.0);
+                let max = ctx.content_rect().height() * 0.3;
+                let area = egui::ScrollArea::vertical().id_salt("testo").max_height(max).max_width(w);
+                let edit = egui::TextEdit::multiline(draft).id(id).desired_rows(1).char_limit(MAX_MESSAGE_CHARS);
+                let edit = edit.hint_text("Scrivi un messaggio, @ per nominare").frame(egui::Frame::NONE);
+                typed = Some(area.show(ui, |ui| ui.add(edit.desired_width(w))).inner.changed());
+                let smile = parts::tool(ui, Icon::Emoji, "Emoji", false);
+                egui::Popup::menu(&smile).show(|ui| {
+                    if let Some(e) = emoji(ui) {
+                        draft.push_str(e);
+                    }
+                });
+                let waker = ctx.clone();
+                if parts::tool_if(ui, self.picking.is_none(), Icon::Clip, "Allega file", false).clicked() {
+                    // Su macOS la finestra di scelta va creata qui, e aspettata altrove.
+                    let pick = rfd::AsyncFileDialog::new().pick_files();
+                    let (tx, rx) = mpsc::channel();
+                    self.picking = Some(rx);
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                        let found = rt.ok().and_then(|rt| rt.block_on(pick)).unwrap_or_default();
+                        let _ = tx.send(found.iter().map(|f| f.path().to_path_buf()).collect());
+                        waker.request_repaint();
+                    });
+                }
+                if parts::tool(ui, Icon::Poll, "Sondaggio", false).clicked() {
+                    self.poll = Some((String::new(), vec![String::new(); 2], false));
+                }
+                let edit = matches!(self.answer, Some(Answer::Edit(_)));
+                let ready = !draft.trim().is_empty();
+                send |= parts::tool_if(ui, ready, Icon::Send, if edit { "Correggi" } else { "Invia" }, ready).clicked();
+            });
+        });
+        if typed == Some(true) && !draft.is_empty() && self.typed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.typed = Some(Instant::now());
             l.ask(Ask::Typing { to: with.into() });
         }
-        let mut send = enter;
-        ui.horizontal(|ui| {
-            let edit = matches!(self.answer, Some(Answer::Edit(_)));
-            send |= ui
-                .add_enabled(!draft.trim().is_empty(), primary(ui, if edit { "Correggi" } else { "Invia" }))
-                .clicked();
-            ui.menu_button("Emoji", |ui| {
-                if let Some(e) = emoji(ui) {
-                    draft.push_str(e);
-                }
-            });
-            if ui.add_enabled(self.picking.is_none(), egui::Button::new("Allega file")).clicked() {
-                // Su macOS la finestra di scelta va creata qui, e aspettata altrove.
-                let pick = rfd::AsyncFileDialog::new().pick_files();
-                let (tx, rx) = mpsc::channel();
-                self.picking = Some(rx);
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                    let found = rt.ok().and_then(|rt| rt.block_on(pick)).unwrap_or_default();
-                    let _ = tx.send(found.iter().map(|f| f.path().to_path_buf()).collect());
-                    ctx.request_repaint();
-                });
-            }
-            if ui.button("Sondaggio").clicked() {
-                self.poll = Some((String::new(), vec![String::new(); 2], false));
-            }
-        });
         if !send || draft.trim().is_empty() {
             return;
         }
@@ -791,20 +873,67 @@ impl Bubble<'_> {
             let fill = match (bubbles, m.mine) {
                 (false, _) => Color32::TRANSPARENT,
                 (_, true) => parts::rgb(c.accent).gamma_multiply(0.2),
-                _ => parts::rgb(c.card),
+                _ => parts::rgb(c.back),
             };
             let called = m.names_me(self.me);
             let edge = egui::Stroke::new(if called { 1.5 } else { 0.0 }, parts::rgb(c.accent));
             let pad = if bubbles { egui::Margin::symmetric(10, 7) } else { egui::Margin::symmetric(0, 2) };
-            egui::Frame::new().fill(fill).stroke(edge).corner_radius(10).inner_margin(pad).show(ui, |ui| {
+            let frame = egui::Frame::new().fill(fill).stroke(edge).corner_radius(8).inner_margin(pad);
+            let shown = frame.show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width((width - pad.sum().x).max(80.0));
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                     self.inside(ui, act);
                 });
             });
+            if m.content != Content::Gone {
+                self.tools(ui, shown.response.rect, act);
+            }
         })
         .response
+    }
+
+    /// I comandi compaiono passando sul messaggio, senza spostare niente. Due clic per rispondere.
+    fn tools(&self, ui: &mut egui::Ui, r: egui::Rect, act: &mut Option<Act>) {
+        let open = egui::Id::unique("comandi-aperti");
+        let held = ui.data(|d| d.get_temp::<String>(open)).is_some_and(|i| i == self.m.id);
+        let over = ui.rect_contains_pointer(r.expand2(egui::vec2(0.0, 6.0)));
+        if !over && !held {
+            return;
+        }
+        let answer = || Some(Act::Answer(Answer::Reply(self.m.id.clone(), self.m.preview()), None));
+        if over && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
+            *act = answer();
+        }
+        let c = parts::colors(ui);
+        let quick = if self.look.shows(Part::Quick) { &QUICK[..3] } else { &[] };
+        let w = 30.0 * (quick.len() + 2) as f32 + 6.0;
+        let left = (r.right() - w - 6.0).max(ui.clip_rect().left() + 4.0);
+        let area = egui::Rect::from_min_size(egui::pos2(left, r.top() - 15.0), egui::vec2(w, 32.0));
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        let b = egui::UiBuilder::new().max_rect(area.shrink(2.0)).layout(layout).id_salt(("comandi", &self.m.id));
+        let mut ui = ui.new_child(b);
+        let ui = &mut ui;
+        let edge = egui::Stroke::new(1.0, parts::rgb(c.line));
+        ui.painter().rect(area, 8, parts::rgb(c.card), edge, egui::StrokeKind::Inside);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().interact_size.y = 28.0;
+        for e in quick {
+            let b = egui::Button::new(RichText::new(*e).size(15.0)).frame(false);
+            if ui.add_sized([28.0, 28.0], b).clicked() {
+                *act = Some(Act::React(self.m.id.clone(), e.to_string()));
+            }
+        }
+        if parts::tool(ui, Icon::Reply, "Rispondi", false).clicked() {
+            *act = answer();
+        }
+        let more = parts::tool(ui, Icon::More, "Altro", held);
+        let shown = egui::Popup::menu(&more).show(|ui| self.menu(ui, act)).is_some();
+        ui.data_mut(|d| match shown {
+            true => drop(d.insert_temp(open, self.m.id.clone())),
+            false if held => d.remove::<String>(open),
+            false => {}
+        });
     }
 
     /// Quanto serve al testo, senza occupare tutta la riga per un "ok".
@@ -818,6 +947,7 @@ impl Bubble<'_> {
     fn inside(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
         let m = self.m;
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 18.0;
             if !self.same {
                 ui.strong(if m.mine { "Tu" } else { &m.from.name });
             }
@@ -834,11 +964,6 @@ impl Bubble<'_> {
                 info.push("in chiaro".into());
             }
             ui.weak(RichText::new(info.join(" · ")).small());
-            if !matches!(m.content, Content::Gone) {
-                let dots = egui::Button::new(RichText::new("•••").small().weak()).frame(false);
-                let r = egui::containers::menu::MenuButton::from_button(dots).ui(ui, |ui| self.menu(ui, act)).0;
-                r.on_hover_text("Altro");
-            }
         });
         if let Some((id, of)) = &self.quote {
             let t = of.as_ref().map_or("messaggio che qui non c'è".into(), |(w, t)| format!("{w}: {t}"));
@@ -895,7 +1020,7 @@ impl Bubble<'_> {
                     ui.add(egui::ProgressBar::new(part).desired_height(5.0));
                 }
                 let more = if *many { ", anche più di una risposta" } else { "" };
-                ui.weak(format!("{total} hanno risposto{more}"));
+                ui.weak(format!("Risposte: {total}{more}"));
             }
             Content::File { name, size, path, .. } => {
                 ui.horizontal_wrapped(|ui| {
@@ -921,16 +1046,6 @@ impl Bubble<'_> {
 
     fn menu(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
         let m = self.m;
-        if self.look.shows(Part::Quick) {
-            ui.horizontal(|ui| {
-                for e in QUICK {
-                    if ui.add(egui::Button::new(RichText::new(e).size(18.0)).frame(false)).clicked() {
-                        *act = Some(Act::React(m.id.clone(), e.into()));
-                        ui.close();
-                    }
-                }
-            });
-        }
         ui.menu_button("Reagisci", |ui| {
             if let Some(e) = emoji(ui) {
                 *act = Some(Act::React(m.id.clone(), e.into()));

@@ -6,7 +6,7 @@ use crate::team::{Phase, State};
 use egui::{DragValue, TextEdit};
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
-use video::chat::Meeting;
+use video::chat::{Every, Meeting};
 use video::team::Ask;
 
 const MONTHS: [&str; 12] = [
@@ -160,6 +160,9 @@ impl Agenda {
             ui.strong(format!("{} - {}", begin(m).strftime("%H:%M"), end.strftime("%H:%M")));
             ui.label(&m.title);
             ui.weak(if mine { "la tua".into() } else { format!("di {}", m.by.name) });
+            if m.every != Every::Never {
+                ui.weak(m.every.label());
+            }
         });
         if !m.note.is_empty() {
             ui.weak(&m.note);
@@ -238,6 +241,14 @@ impl Agenda {
             let long = ui.label("per");
             ui.add(DragValue::new(&mut f.m.minutes).range(5..=1440).suffix(" min")).labelled_by(long.id);
         });
+        let label = ui.weak("Si ripete");
+        egui::ComboBox::from_id_salt("ripete")
+            .selected_text(f.m.every.label())
+            .show_ui(ui, |ui| {
+                Every::ALL.iter().for_each(|e| drop(ui.selectable_value(&mut f.m.every, *e, e.label())));
+            })
+            .response
+            .labelled_by(label.id);
         ui.weak("Chi del team");
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(f.m.invited.is_empty(), "Tutti").clicked() {
@@ -273,6 +284,7 @@ impl Agenda {
             let with = ZonedDateTime::now().with().date(self.day).hour(f.hour).minute(f.minute);
             if let Ok(t) = with.second(0).subsec_nanosecond(0).build() {
                 let mut m = f.m.clone();
+                m.zone = t.time_zone().iana_name().unwrap_or_default().into();
                 m.start = t.timestamp().as_second().max(0) as u64;
                 m.emails = f.emails.split([',', ';', '\n', ' ']).map(str::trim).map(String::from).collect();
                 m.emails.retain(|e| !e.is_empty());

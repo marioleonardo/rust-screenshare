@@ -9,12 +9,22 @@
 </head>
 <body>
 <p id="recording" role="status" aria-live="assertive" hidden></p>
+<header id="top">
+  <strong>Rustrovo</strong>
+  <button id="palette"><span>Cerca o vai a…</span> <kbd>Ctrl K</kbd></button>
+  <button id="myself" title="Il tuo profilo" hidden></button>
+</header>
+<div id="soon" role="status" aria-live="polite" hidden><span id="soonwhat"></span> <button id="soongo" class="primary">Entra</button> <button id="soonno">Dopo</button></div>
 <div id="callbar" hidden>
-  <strong id="ctopic"></strong> <span id="cpeople" class="hint"></span>
+  <div id="cwho"><strong id="ctopic"></strong> <span id="cpeople"></span></div>
   <button id="cmic" aria-pressed="false">Microfono chiuso</button>
   <button id="hand" aria-pressed="false">Alza la mano</button>
-  <button id="hangup" class="danger">Esci dalla chiamata</button>
+  <button id="hangup" class="danger"><span>Esci</span></button>
 </div>
+<dialog id="jump" aria-label="Cerca o vai a">
+  <input id="where" type="search" placeholder="Persone, gruppi, messaggi, sezioni" aria-label="Cerca" autocomplete="off">
+  <ul id="places"></ul>
+</dialog>
 <div id="home">
   <nav id="rail" aria-label="Sezioni"></nav>
   <main>
@@ -27,7 +37,7 @@
   </form></div>
 
   <section id="p-team" class="page" hidden>
-    <header><h1>Team</h1><span>Rustrovo</span></header>
+    <header><h1>Team</h1></header>
     <div id="team" class="card" hidden>
       <h2 id="tname">Team</h2>
       <p id="tstate" role="status" aria-live="polite">Gli schermi dei colleghi, senza link né PIN.</p>
@@ -49,7 +59,8 @@
 
   <section id="p-chat" class="wide" hidden>
     <aside id="list">
-      <div class="row"><input id="query" type="search" placeholder="Cerca" aria-label="Cerca persone e gruppi"> <button id="newgroup" title="Crea un gruppo o un canale">Nuovo</button></div>
+      <div class="row"><h1>Chat</h1> <button id="newgroup" class="tool" aria-label="Crea un gruppo o un canale"></button></div>
+      <div id="filters" class="chips"></div>
       <ul id="talks"></ul>
     </aside>
     <div id="thread" hidden>
@@ -59,11 +70,11 @@
         <p id="cstate" class="hint" role="status" aria-live="polite"></p>
         <div id="context" class="row" hidden><span id="about"></span> <button id="nocontext" type="button">Annulla</button></div>
         <div id="names" class="chips"></div>
-        <form id="say"><textarea id="msg" aria-label="Messaggio" rows="2" maxlength="6000" placeholder="Scrivi un messaggio, @ per nominare"></textarea>
-          <div class="chips"><button class="primary">Invia</button>
-          <button id="showemoji" type="button">Emoji</button>
-          <label class="button">Allega file<input id="file" type="file"></label>
-          <button id="showpoll" type="button">Sondaggio</button></div></form>
+        <form id="say"><textarea id="msg" aria-label="Messaggio" rows="1" maxlength="6000" placeholder="Scrivi un messaggio, @ per nominare"></textarea>
+          <div class="tools"><button id="showemoji" class="tool" type="button" aria-label="Emoji"></button>
+          <label id="clip" class="tool"><input id="file" type="file" aria-label="Allega file"></label>
+          <button id="showpoll" class="tool" type="button" aria-label="Sondaggio"></button>
+          <button id="send" class="tool" aria-label="Invia"></button></div></form>
         <div id="emoji" hidden></div>
         <form id="poll" class="stack" hidden>
           <label>Domanda <input id="question" required maxlength="200"></label>
@@ -84,7 +95,7 @@
   </section>
 
   <section id="p-calendar" class="page" hidden>
-    <header><h1>Calendario</h1><span>Rustrovo</span></header>
+    <header><h1>Calendario</h1></header>
     <div class="card">
       <p id="mstate" class="hint" role="status" aria-live="polite">Per vedere le riunioni entra prima nel team.</p>
       <ul id="meetings"></ul>
@@ -102,7 +113,7 @@
   </section>
 
   <section id="p-cast" class="page" hidden>
-    <header><h1>Trasmetti</h1><span>Rustrovo</span></header>
+    <header><h1>Trasmetti</h1></header>
     <form id="share" class="card">
       <button id="tshare" type="button" class="primary" hidden>Trasmetti al team</button>
       <p id="orlink" class="hint" hidden>Oppure con stanza e PIN, anche a chi non è nel team:</p>
@@ -127,7 +138,7 @@
   </section>
 
   <section id="p-watch" class="page" hidden>
-    <header><h1>Guarda</h1><span>Rustrovo</span></header>
+    <header><h1>Guarda</h1></header>
     <form id="join" class="card">
       <label>Stanza <input id="room" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Lettere, numeri, - e _" autocomplete="off" autocapitalize="off" value="schermo"></label>
       <label>PIN <input id="pin" maxlength="64" autocomplete="off" inputmode="numeric" placeholder="Lo trovi da chi trasmette"></label>
@@ -136,7 +147,7 @@
   </section>
 
   <section id="p-settings" class="page" hidden>
-    <header><h1>Impostazioni</h1><span>Rustrovo</span></header>
+    <header><h1>Impostazioni</h1></header>
     <div class="card"><div id="topics" class="chips"></div><p id="sstate" role="status" aria-live="polite"></p><div id="topic" class="stack"></div></div>
   </section>
   </main>

@@ -29,6 +29,21 @@ pub fn setup() {
     }
     apply();
     rail(0);
+    for (id, i, name) in [
+        ("palette", Icon::Search, "Cerca o vai a…"),
+        ("newgroup", Icon::New, "Crea un gruppo o un canale"),
+        ("showemoji", Icon::Emoji, "Emoji"),
+        ("clip", Icon::Clip, "Allega file"),
+        ("showpoll", Icon::Poll, "Sondaggio"),
+        ("send", Icon::Send, "Invia"),
+        ("cmic", Icon::Muted, "Microfono chiuso"),
+        ("hand", Icon::Hand, "Alza la mano"),
+        ("hangup", Icon::Hang, "Esci"),
+    ] {
+        // Davanti, senza toccare quello che c'è già dentro.
+        let _ = get::<HtmlElement>(id).prepend_with_node_1(&icon(i.strokes()));
+        let _ = get::<HtmlElement>(id).set_attribute("title", name);
+    }
 }
 
 fn apply() {
@@ -71,13 +86,13 @@ fn apply() {
     }
 }
 
-fn icon(t: Tab) -> Element {
+pub fn icon(all: &[Stroke]) -> Element {
     let ns = Some("http://www.w3.org/2000/svg");
     let make = |tag: &str| document().create_element_ns(ns, tag).unwrap();
     let svg = make("svg");
     let _ = svg.set_attribute("viewBox", "0 0 24 24");
     let _ = svg.set_attribute("aria-hidden", "true");
-    for s in t.icon() {
+    for s in all {
         let e = match s {
             Stroke::Line(l) => {
                 let e = make("polyline");
@@ -98,6 +113,23 @@ fn icon(t: Tab) -> Element {
     svg
 }
 
+/// Un comando col solo disegno: il nome lo dicono il suggerimento e i lettori di schermo.
+pub fn tool(i: Icon, name: &str, f: impl FnMut() + 'static) -> Element {
+    let b = button("tool", "", f);
+    let _ = b.append_child(&icon(i.strokes()));
+    let _ = b.set_attribute("title", name);
+    let _ = b.set_attribute("aria-label", name);
+    b
+}
+
+/// Un comando fisso della pagina, col disegno sopra il nome.
+pub fn named(id: &str, i: Icon, name: &str) {
+    let b: HtmlElement = get(id);
+    if b.text_content().as_deref() != Some(name) || b.query_selector("svg").ok().flatten().is_none() {
+        fill(&b, [icon(i.strokes()), el("span", "", name)]);
+    }
+}
+
 const PAGES: [(Tab, &str); 6] = [
     (Tab::Team, "p-team"),
     (Tab::Chat, "p-chat"),
@@ -116,7 +148,7 @@ pub fn rail(unread: usize) {
         .map(|(t, page)| {
             let b = el("button", "", "");
             b.set_id(&page.replace("p-", "tab-"));
-            let _ = b.append_child(&icon(*t));
+            let _ = b.append_child(&icon(t.icon()));
             let _ = b.append_child(&el("span", "", t.label()));
             let _ = b.set_attribute("title", t.label());
             if *t == now {
@@ -151,6 +183,7 @@ pub fn go(t: Tab) {
     for (x, page) in PAGES {
         show(page, x == t);
     }
+    let _ = get::<HtmlElement>("home").set_attribute("data-tab", PAGES.iter().find(|p| p.0 == t).unwrap().1);
     if t == Tab::Settings {
         crate::setup::draw();
     }
@@ -161,6 +194,7 @@ pub fn go(t: Tab) {
 /// Un ospite non ha sezioni: solo la riunione.
 pub fn bare() {
     show("rail", false);
+    show("top", false);
     PAGES.iter().for_each(|(_, p)| show(p, false));
 }
 

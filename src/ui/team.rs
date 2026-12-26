@@ -8,6 +8,7 @@ use crate::team::{self, Granted, Phase, Request, Wants};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use video::look::Icon;
 use video::team::{Ask, Kind};
 
 pub enum Step {
@@ -38,13 +39,15 @@ pub struct Squad {
     alone: bool,
     alerted: usize,
     pub(super) autostart: Option<bool>,
-    talk: super::talk::Talk,
+    pub(super) talk: super::talk::Talk,
     agenda: super::agenda::Agenda,
     /// La chat è sullo schermo.
     pub chatting: bool,
     told: HashSet<(String, u64, bool)>,
     /// Chiamate a cui si è detto di no.
     ignored: HashSet<u32>,
+    /// Riunioni proposte e rimandate.
+    later: HashSet<(String, u64)>,
 }
 
 /// Le finestre dell'app in pixel (None = posizione ignota), e se una ha la tastiera.
@@ -127,6 +130,7 @@ impl Squad {
             chatting: false,
             told: HashSet::new(),
             ignored: HashSet::new(),
+            later: HashSet::new(),
         };
         s.connect(ctx);
         s
@@ -308,6 +312,41 @@ impl Squad {
         });
     }
 
+    /// La riunione che sta per cominciare, con un pulsante solo per entrare.
+    pub fn soon(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = &self.lobby else { return };
+        let s = l.state();
+        let inside = s.in_call().and_then(|c| c.meeting.clone());
+        let fresh = |m: &&video::chat::Meeting| {
+            Some(&m.id) != inside.as_ref() && !self.later.contains(&(m.id.clone(), m.start))
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let next = s.meetings.iter().filter(fresh).find_map(|m| Some((m.soon(now)?, m)));
+        let Some((what, m)) = next.filter(|_| s.phase == Phase::Online) else { return };
+        egui::Panel::top("tra-poco").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(what);
+                if ui.add(primary(ui, "Entra ora")).clicked() {
+                    l.call(String::new(), vec![], Some(m.id.clone()));
+                }
+                if ui.button("Dopo").clicked() {
+                    self.later.insert((m.id.clone(), m.start));
+                }
+            });
+        });
+    }
+
+    /// Apre la prossima conversazione da leggere: prima quelle in cui mi hanno nominato.
+    pub fn next_unread(&mut self) -> bool {
+        let Some(l) = &self.lobby else { return false };
+        let me = l.state().me.map(|m| m.tag).unwrap_or_default();
+        let next = l.book(|b| {
+            let new = b.threads().iter().filter(|(w, t)| t.unread() > 0 && self.talk.with.as_ref() != Some(w));
+            new.min_by_key(|(_, t)| (!t.called(&me), t.messages.last().map(|m| m.at))).map(|(w, _)| w.clone())
+        });
+        next.flatten().map(|w| self.talk.open(w, None)).is_some()
+    }
+
     /// Chi sta chiamando e la chiamata in corso, qualunque pagina sia aperta. `side`: la chat sta di lato.
     pub fn call_bar(&mut self, ui: &mut egui::Ui, side: bool) {
         let unread = self.unread();
@@ -334,39 +373,46 @@ impl Squad {
         if let Some(c) = s.in_call() {
             egui::Panel::top("chiamata").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("In chiamata: {}", c.title));
-                    super::wall::mic(ui, l, &s, c.id);
-                    if !side {
-                        // Se c'è uno schermo aperto, il pulsante è lì.
-                        self.record.bar(ui, Some((l, c.id)), None, |_| {});
-                    }
-                    super::record::who(ui, &s, c.id);
-                    if side && ui.selectable_label(self.talk.side, format!("Chat ({unread})")).clicked() {
-                        self.talk.side = !self.talk.side;
-                    }
-                    let up = c.people.iter().any(|p| Some(p.person) == me && p.hand);
-                    if ui.selectable_label(up, if up { "Abbassa la mano" } else { "Alza la mano" }).clicked() {
-                        l.ask(Ask::Hand { share: c.id, on: !up });
-                    }
-                    if ui.add(danger("Esci dalla chiamata")).clicked() {
-                        l.hang_up();
-                    }
+                    ui.strong(&c.title);
                     let mut all: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).collect();
                     all.sort_by_key(|p| (!p.hand, !p.mic));
                     for p in &all {
                         let talking = super::wall::talking(&s, c.id, p.person);
-                        let t = RichText::new(if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) });
-                        if p.hand {
-                            ui.colored_label(accent(ui), "✋").on_hover_text(format!("{} vuole parlare", p.name));
-                        }
-                        ui.label(if talking { t.color(accent(ui)).strong() } else { t });
+                        let tag = s.people.iter().find(|x| x.id == p.person).map_or(p.name.as_str(), |x| &x.tag);
+                        parts::seat(ui, tag, &p.name, talking);
+                        let hand = if p.hand { "✋ " } else { "" };
+                        ui.label(format!("{hand}{}{}", p.name, if p.mic { "" } else { " (muto)" }));
                     }
                     if all.is_empty() {
                         ui.weak("Per ora ci sei solo tu.");
                     }
+                    super::record::who(ui, &s, c.id);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    super::wall::mic(ui, l, &s, c.id);
+                    let up = c.people.iter().any(|p| Some(p.person) == me && p.hand);
+                    if parts::big(ui, Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" }, up, false)
+                        .clicked()
+                    {
+                        l.ask(Ask::Hand { share: c.id, on: !up });
+                    }
+                    if side {
+                        let name = if unread > 0 { format!("Chat ({unread})") } else { "Chat".into() };
+                        if parts::big_with(ui, Tab::Chat.icon(), &name, self.talk.side, false).clicked() {
+                            self.talk.side = !self.talk.side;
+                        }
+                    } else {
+                        // Se c'è uno schermo aperto, il pulsante è lì.
+                        self.record.bar(ui, Some((l, c.id)), None, |_| {});
+                    }
+                    // Lontano dal microfono: così non si esce per sbaglio.
+                    ui.add_space(16.0);
+                    if parts::big(ui, Icon::Hang, "Esci dalla chiamata", false, true).clicked() {
+                        l.hang_up();
+                    }
                 });
             });
-            if !side {
+            if !side && self.record.speaks() {
                 egui::Panel::top("registrazione").show(ui, |ui| self.record.captions(ui));
             }
             if side && self.talk.side {

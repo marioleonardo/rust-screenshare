@@ -62,6 +62,11 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `AMQP_URL` | Facoltativo: RabbitMQ per i messaggi in attesa. Senza, stanno in memoria. |
 | `SMTP_URL`, `SMTP_FROM`, `PUBLIC_URL` | Inviti per posta, vedi sotto. |
 | `MAX_FILE_MB` | Peso massimo di un file nella chat, di base 100. |
+| `HISTORY` | Cronologia sul server: `off` (di base), `choice` la accende chi vuole, `on` per tutti. |
+| `HISTORY_DAYS` | Quanti giorni resta, di base 90. |
+| `ENCRYPTION` | Cifratura completa delle chat: `off` (di base), `choice` o `on`. |
+| `GUESTS` | `on` permette di entrare nelle riunioni dal link, senza account. Di base `off`. |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Cronologia su un archivio S3, vedi sotto. |
 | `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
 | `TLS_CERT`, `TLS_KEY` | HTTPS senza proxy davanti, vedi sotto. |
 | `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
@@ -111,6 +116,8 @@ Chi sta nella stessa organizzazione è nello stesso team; le altre organizzazion
 - `OIDC_SCOPES`: di solito `openid profile offline_access`.
 
 **Messaggi e riunioni.** Il server tiene i messaggi solo finché ogni computer non li ha presi. Con `AMQP_URL` (`amqp://…`, o `amqps://…` fuori dalla rete interna) sopravvivono a un riavvio. Per gli inviti serve un server di posta: `SMTP_URL` è del tipo `smtps://utente:password@posta.esempio.it`, con i caratteri speciali della password scritti come negli indirizzi web, `SMTP_FROM` è il mittente e `PUBLIC_URL` l'indirizzo di questo server, che finisce nel link.
+
+**Cronologia.** Sta nella cartella `DATA`, o su un archivio compatibile con S3 come [RustFS](https://rustfs.com), se c'è `S3_ENDPOINT`. Il bucket va creato prima. I messaggi delle chat cifrate ci finiscono cifrati. Chi scrive in una chat conservata lo vede scritto in alto. Il server può anche avvisare per posta chi non legge un messaggio, se ha `SMTP_URL` e la persona lo accende: l'avviso dice solo chi ha scritto.
 
 **In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
 

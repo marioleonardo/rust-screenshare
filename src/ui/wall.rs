@@ -57,8 +57,12 @@ pub fn mic(ui: &mut egui::Ui, l: &Lobby, s: &State, share: u32) {
     let on = s.mic == Some(share);
     let v = l.voice_status();
     let text = if on { "Microfono aperto" } else { "Microfono chiuso" };
-    let b = if on { danger(text) } else { egui::Button::new(text) };
-    let r = ui.add(b).on_hover_text(if on { "Premi per chiuderlo" } else { "Premi per parlare a chi è qui" });
+    let icon = if on { video::look::Icon::Mic } else { video::look::Icon::Muted };
+    let r = match s.call {
+        Some(_) => parts::big(ui, icon, text, false, on),
+        None => ui.add(if on { danger(text) } else { egui::Button::new(text) }),
+    };
+    let r = r.on_hover_text(if on { "Premi per chiuderlo" } else { "Premi per parlare a chi è qui" });
     if r.clicked() {
         l.mic(if on { None } else { Some(share) });
     }

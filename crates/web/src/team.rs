@@ -11,6 +11,7 @@ use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use video::chat::{Call, Meeting};
+use video::look::Icon;
 use video::team::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -41,6 +42,9 @@ struct Team {
     scroll: (f64, f64),
     calls: Vec<Call>,
     meetings: Vec<Meeting>,
+    /// La prossima riunione da proporre, e quelle rimandate.
+    next: Option<(String, u64)>,
+    later: HashSet<(String, u64)>,
     /// La chiamata in cui sono.
     call: Option<u32>,
     /// Entrato dal link di una riunione: riunione, PIN, nome.
@@ -133,6 +137,16 @@ pub fn setup() {
     on("mic", "click", || set_mic(!with(|t| t.mic)));
     on("cmic", "click", || set_mic(!with(|t| t.mic)));
     on("hangup", "click", hang_up);
+    on("soongo", "click", || {
+        if let Some((id, _)) = with(|t| t.next.clone()) {
+            begin(&id);
+        }
+    });
+    on("soonno", "click", || {
+        with(|t| t.later.extend(t.next.take()));
+        show("soon", false);
+    });
+    pulse();
     on("hand", "click", || {
         let Some(share) = with(|t| t.call) else { return };
         ask(Ask::Hand { share, on: !with(|t| t.hand()) });
@@ -306,21 +320,28 @@ fn calls() {
     let now = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
     show("callbar", now.is_some());
     if let Some(c) = &now {
-        text("ctopic", &format!("In chiamata: {}", c.title));
-        let others = c.people.iter().filter(|p| p.person != me);
-        let names = others.map(|p| {
+        text("ctopic", &c.title);
+        let mut others: Vec<_> = c.people.iter().filter(|p| p.person != me).collect();
+        others.sort_by_key(|p| (!p.hand, !p.mic));
+        let tags = with(|t| t.people.clone());
+        let faces = others.iter().map(|p| {
+            let tag = tags.iter().find(|x| x.id == p.person).map_or(p.name.as_str(), |x| &x.tag);
+            let e = el("span", "seat", "");
+            let _ = e.set_attribute("data-id", &p.person.to_string());
+            let _ = e.append_child(&crate::look::face(tag, &p.name, None));
             let hand = if p.hand { "✋ " } else { "" };
-            if p.mic {
-                format!("{hand}{}", p.name)
-            } else {
-                format!("{hand}{} (muto)", p.name)
-            }
+            let mute = if p.mic { "" } else { " (muto)" };
+            let _ = e.append_child(&el("span", "", &format!("{hand}{}{mute}", p.name)));
+            e
         });
-        let names: Vec<_> = names.collect();
+        let mut faces: Vec<_> = faces.collect();
+        if faces.is_empty() {
+            faces.push(el("span", "hint", "Per ora ci sei solo tu."));
+        }
+        fill(&get("cpeople"), faces);
         let up = with(|t| t.hand());
         pressed("hand", up);
-        text("hand", if up { "Abbassa la mano" } else { "Alza la mano" });
-        text("cpeople", &if names.is_empty() { "Per ora ci sei solo tu.".into() } else { names.join(", ") });
+        crate::look::named("hand", Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" });
     }
     let all = with(|t| t.calls.clone());
     let mut list: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
@@ -337,6 +358,30 @@ fn calls() {
         list.push((label, Box::new(go)));
     }
     buttons("calls", list);
+}
+
+/// Un bordo attorno a chi parla, e la prossima riunione. Gira finché la pagina è aperta.
+fn pulse() {
+    if with(|t| t.call.is_some()) {
+        let seats = document().query_selector_all("#cpeople .seat");
+        for e in seats.iter().flat_map(|s| (0..s.length()).filter_map(|i| s.item(i))) {
+            let e: web_sys::Element = e.unchecked_into();
+            let id = e.get_attribute("data-id").and_then(|i| i.parse().ok()).unwrap_or(0);
+            let _ = e.class_list().toggle_with_force("talks", voice::talking(id));
+        }
+    }
+    let secs = (js_sys::Date::now() / 1000.0) as u64;
+    let next = with(|t| {
+        let inside = t.calls.iter().find(|c| Some(c.id) == t.call).and_then(|c| c.meeting.clone());
+        let fresh = |m: &&Meeting| Some(&m.id) != inside.as_ref() && !t.later.contains(&(m.id.clone(), m.start));
+        t.meetings.iter().filter(fresh).find_map(|m| Some((m.soon(secs)?, m.id.clone(), m.start)))
+    });
+    show("soon", next.is_some());
+    if let Some((what, ..)) = &next {
+        text("soonwhat", what);
+    }
+    with(|t| t.next = next.map(|(_, id, start)| (id, start)));
+    later(300, pulse);
 }
 
 /// Entra nella riunione se è già cominciata, altrimenti la comincia.
@@ -445,6 +490,11 @@ async fn connect() {
     let hello = Ask::Hello { version: TEAM_VERSION, id_token, access_token, device, kind: Kind::Window };
     let s = Socket::raw("/team", json(&hello), event);
     with(|t| (t.socket, t.listen) = (Some(s), true));
+}
+
+/// C'è il collegamento col server.
+pub fn linked() -> bool {
+    with(|t| t.socket.as_ref().is_some_and(|s| s.ws.ready_state() == WebSocket::OPEN))
 }
 
 pub fn ask(a: Ask) {
@@ -683,7 +733,8 @@ fn set_mic(on: bool) {
     let label = |on: bool| {
         with(|t| t.mic = on);
         for id in ["mic", "cmic"] {
-            text(id, if on { "Microfono aperto" } else { "Microfono chiuso" });
+            let icon = if on { Icon::Mic } else { Icon::Muted };
+            crate::look::named(id, icon, if on { "Microfono aperto" } else { "Microfono chiuso" });
             pressed(id, on);
         }
     };
