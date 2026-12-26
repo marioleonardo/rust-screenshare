@@ -15,7 +15,7 @@ pub const FLAG: &str = "--agente";
 pub const WATCH: &str = "--guarda";
 /// Schermi già proposti: la finestra nuova non deve riaprirli.
 pub const SEEN: &str = "--visti";
-const NAME: &str = "Condivisione schermo";
+const NAME: &str = "Rustrovo";
 
 enum Event {
     News,
@@ -142,7 +142,7 @@ fn work(rx: Receiver<Event>, tx: Sender<Event>, show: impl Fn(&str, bool)) {
             let mut notes = l.take_notes();
             notes.extend(chat::remind(&s.meetings, &mut told));
             if !s.window && !quiet {
-                notes.into_iter().for_each(|(t, n)| chat::notify(t, n));
+                Prefs::load().hush(notes).into_iter().for_each(|(t, n)| chat::notify(t, n));
             }
             if ringing(&s, &mut rung) && !s.window && !quiet && !alive(&mut child) {
                 child = window(&[], &seen);

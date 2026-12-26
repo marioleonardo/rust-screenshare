@@ -71,7 +71,13 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
         };
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
-        let cfg = relay::Config { oidc: Some(oidc), ..Default::default() };
+        let cfg = relay::Config {
+            oidc: Some(oidc),
+            guests: true,
+            history: Rule::Choice,
+            encryption: Rule::Choice,
+            ..Default::default()
+        };
         tokio::spawn(relay::serve(l, cfg, std::future::pending()));
         let browser = |url: &str| {
             let url = format!("{url}&login_hint=anna");
@@ -173,7 +179,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
         .await
     });
     for (i, t) in ["Buongiorno 👋", "Guardi tu la prova di ieri?"].iter().enumerate() {
-        let body = Body::Text { text: t.to_string() };
+        let body = Body::text(*t);
         rt.block_on(say(&mut bruno, Ask::Say { id: format!("m{i}"), to: tag.clone(), body }));
     }
     click(&mut h, "Chat (2)");
@@ -187,13 +193,19 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     let react = Body::React { to: "m1".into(), emoji: "👍".into() };
     rt.block_on(say(&mut bruno, Ask::Say { id: "m3".into(), to: tag.clone(), body: react }));
     let got = rt.block_on(hear(&mut bruno, |t| match t {
-        Tell::Said { said: Said { body: Body::Text { text }, .. }, .. } => Some(text),
+        Tell::Said { said: Said { body: Body::Text { text, .. }, .. }, .. } => Some(text),
         _ => None,
     }));
     assert_eq!(got, "Sì, la guardo adesso 🚀");
     sees(&mut h, "👍 1");
     sees(&mut h, "inviato");
     shot(&mut h, "chat");
+    for (t, name) in [("Profilo", "profilo"), ("Aspetto", "aspetto"), ("Audio", "audio"), ("Privacy", "privacy")] {
+        click(&mut h, "Impostazioni");
+        click(&mut h, t);
+        shot(&mut h, name);
+    }
+    click(&mut h, "Chat");
     click(&mut h, "Chiama");
     sees(&mut h, "In chiamata: Anna Prova e Bruno Prova");
     let call = rt.block_on(hear(&mut bruno, |t| match t {

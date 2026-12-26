@@ -47,7 +47,7 @@ fn begin(m: &Meeting) -> ZonedDateTime {
     local(m.start * 1000)
 }
 
-fn long(d: Date) -> String {
+pub fn long(d: Date) -> String {
     let w = d.weekday().to_monday_zero_offset() as usize;
     format!("{} {} {} {}", DAYS[w], d.day(), MONTHS[d.month() as usize - 1], d.year())
 }
@@ -253,7 +253,9 @@ impl Agenda {
                 }
             }
         });
-        ui.checkbox(&mut f.link, "Link per chi non ha un account");
+        if s.office.rules.guests {
+            ui.checkbox(&mut f.link, "Link per chi non ha un account");
+        }
         if s.post.as_ref().is_some_and(|p| p.2) {
             let label = ui.weak("Invita anche per posta, un indirizzo per riga");
             ui.add(TextEdit::multiline(&mut f.emails).desired_rows(2).desired_width(f32::INFINITY))

@@ -21,6 +21,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 720.0]).with_min_inner_size([420.0, 480.0]),
         ..Default::default()
     };
+    // Le preferenze restano dov'erano prima del cambio di nome.
+    options.viewport = options.viewport.with_app_id("Condivisione schermo").with_title("Rustrovo");
     // Certi driver OpenGL di Intel fanno cadere l'app appena li si interroga: su Windows solo DirectX 12.
     if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
         if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
@@ -34,5 +36,5 @@ fn main() -> eframe::Result<()> {
         }
         Ok(Box::new(app) as Box<dyn eframe::App>)
     };
-    eframe::run_native("Condivisione schermo", options, Box::new(start))
+    eframe::run_native("Rustrovo", options, Box::new(start))
 }

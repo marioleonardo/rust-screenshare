@@ -40,6 +40,10 @@ pub struct Prefs {
     pub listen: bool,
     /// In due, video senza passare dal server.
     pub direct: bool,
+    pub sound: crate::voice::Tuning,
+    pub look: video::look::Look,
+    /// Il codice di recupero è stato messo al sicuro.
+    pub code_saved: bool,
 }
 
 impl Default for Prefs {
@@ -54,6 +58,9 @@ impl Default for Prefs {
             favorites: Vec::new(),
             listen: true,
             direct: true,
+            sound: Default::default(),
+            look: Default::default(),
+            code_saved: false,
         }
     }
 }
@@ -106,7 +113,14 @@ fn write(name: &str, data: &[u8]) -> Result<(), String> {
 mod secret {
     use super::*;
 
-    const FILE: &str = "accesso";
+    /// Il file di riserva: uno per l'accesso, uno per ogni codice di recupero.
+    fn file(name: &str) -> PathBuf {
+        let short = |c: &str| {
+            let h = ring::digest::digest(&ring::digest::SHA256, c.as_bytes());
+            h.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        folder().join(if name.starts_with("codice ") { format!("codice-{}", short(name)) } else { "accesso".into() })
+    }
 
     fn entry(server: &str) -> Option<keyring::Entry> {
         if std::env::var_os("PROJ_HOME").is_some() {
@@ -118,23 +132,47 @@ mod secret {
     pub fn get(server: &str) -> Option<String> {
         entry(server)
             .and_then(|e| e.get_password().ok())
-            .or_else(|| std::fs::read_to_string(folder().join(FILE)).ok())
+            .or_else(|| std::fs::read_to_string(file(server)).ok())
             .filter(|s| !s.is_empty())
     }
 
     pub fn set(server: &str, token: &str) -> Result<(), String> {
         if entry(server).is_some_and(|e| e.set_password(token).is_ok()) {
-            let _ = std::fs::remove_file(folder().join(FILE));
+            let _ = std::fs::remove_file(file(server));
             return Ok(());
         }
-        write(FILE, token.as_bytes())
+        write(&file(server).file_name().unwrap_or_default().to_string_lossy(), token.as_bytes())
     }
 
     pub fn clear(server: &str) {
         if let Some(e) = entry(server) {
             let _ = e.delete_credential();
         }
-        let _ = std::fs::remove_file(folder().join(FILE));
+        let _ = std::fs::remove_file(file(server));
+    }
+}
+
+impl Prefs {
+    /// Le notifiche come le vuole chi le legge.
+    pub fn hush(&self, notes: Vec<(String, String)>) -> Vec<(String, String)> {
+        let hide = |(t, n)| (t, if self.look.preview { n } else { "Nuovo messaggio".into() });
+        notes.into_iter().map(hide).collect()
+    }
+}
+
+/// Il codice di recupero di questa persona, se è già su questo computer.
+pub fn code(server: &str, tag: &str) -> Option<String> {
+    secret::get(&format!("codice {server} {tag}"))
+}
+
+pub fn set_code(server: &str, tag: &str, code: Option<&str>) -> Result<(), String> {
+    let name = format!("codice {server} {tag}");
+    match code {
+        Some(c) => secret::set(&name, c),
+        None => {
+            secret::clear(&name);
+            Ok(())
+        }
     }
 }
 
@@ -337,7 +375,7 @@ async fn callback(l: &TcpListener, state: &str) -> Result<String, String> {
             Some(Err(_)) => ("200 OK", "Accesso annullato. Puoi chiudere questa pagina."),
             None => ("404 Not Found", "Pagina non trovata."),
         };
-        let page = format!("<!doctype html><meta charset=utf-8><title>Condivisione schermo</title><p>{text}");
+        let page = format!("<!doctype html><meta charset=utf-8><title>Rustrovo</title><p>{text}");
         let head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
             page.len()

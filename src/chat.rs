@@ -1,77 +1,28 @@
 //! I messaggi restano qui, in file di testo dentro la cartella dell'app: una riga per ogni cosa successa.
 
-use serde::{Deserialize, Serialize};
+use seal::{Ring, Standing};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{create_dir_all, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use video::chat::*;
+use video::team::Ask;
+
+pub use seal::talk::{mentions, reactions, size, Content, Line, Message, Thread, Tick};
 
 const MONTH: u64 = 30 * 24 * 3600 * 1000;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd)]
-pub enum Tick {
-    /// Non ancora arrivato al server.
-    #[default]
-    Waiting,
-    Sent,
-    Arrived,
-    Read,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Content {
-    Text(String),
-    File { name: String, size: u64, path: Option<PathBuf> },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Message {
-    pub id: String,
-    pub from: Contact,
-    pub at: u64,
-    pub content: Content,
-    pub mine: bool,
-    pub tick: Tick,
-    pub error: Option<String>,
-    /// Emoji per persona.
-    pub reactions: BTreeMap<String, String>,
-}
-
-#[derive(Default)]
-pub struct Thread {
-    pub messages: Vec<Message>,
-    /// Ora dell'ultimo messaggio letto.
-    pub read: u64,
-    /// Lunghezza del file quando è stato letto: se cambia, ci ha scritto l'agente.
-    len: u64,
-}
-
-impl Thread {
-    pub fn unread(&self) -> usize {
-        self.messages.iter().rev().take_while(|m| m.at > self.read).filter(|m| !m.mine).count()
-    }
-
-    fn find(&mut self, id: &str) -> Option<&mut Message> {
-        self.messages.iter_mut().rev().find(|m| m.id == id)
-    }
-}
-
-/// Una riga del file.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "t", rename_all = "snake_case")]
-enum Line {
-    Said { said: Said },
-    Sent { id: String, at: u64 },
-    Path { id: String, path: PathBuf },
-    Read { at: u64 },
-}
 
 pub struct Book {
     dir: PathBuf,
     pub me: Contact,
+    server: String,
     threads: BTreeMap<String, Thread>,
+    /// Lunghezza dei file quando sono stati letti: se cambia, ci ha scritto l'agente.
+    lens: HashMap<String, u64>,
+    /// Chiavi, gruppi e regole, anche a linea caduta.
+    pub ring: Ring,
+    pub office: Office,
     /// L'agente scrive soltanto: non tiene in memoria le conversazioni.
     light: bool,
     recent: VecDeque<String>,
@@ -118,16 +69,165 @@ impl Book {
         let hash = ring::digest::digest(&ring::digest::SHA256, format!("{server}\n{}", me.tag).as_bytes());
         let name: String = hash.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
         let dir = crate::login::folder().join("chat").join(name);
-        let mut b = Book { dir, me, threads: BTreeMap::new(), light, recent: VecDeque::new() };
+        let mut b = Self::at(dir, server, me, light);
+        b.keys();
+        if let Some(c) = crate::login::code(server, &b.me.tag) {
+            b.ring.unlock(&c);
+        }
         if !light {
-            for f in std::fs::read_dir(&b.dir).into_iter().flatten().flatten() {
-                let name = f.file_name().to_string_lossy().into_owned();
-                if let Some(t) = name.strip_suffix(".jsonl") {
-                    b.load(if t == "team" { EVERYONE } else { t });
-                }
-            }
+            b.reload();
         }
         b
+    }
+
+    fn at(dir: PathBuf, server: &str, me: Contact, light: bool) -> Book {
+        Book {
+            dir,
+            ring: Ring::new(&me.tag),
+            me,
+            server: server.into(),
+            threads: BTreeMap::new(),
+            lens: HashMap::new(),
+            office: Office::default(),
+            light,
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// Legge chiavi e gruppi salvati.
+    fn keys(&mut self) {
+        let read = |n: &str| std::fs::read(self.dir.join(n)).ok();
+        let ring = read("chiavi.json").and_then(|b| serde_json::from_slice::<Ring>(&b).ok());
+        let office = read("ufficio.json").and_then(|b| serde_json::from_slice::<(Office, Vec<Card>)>(&b).ok());
+        if let Some(r) = ring {
+            let code = crate::login::code(&self.server, &self.me.tag);
+            self.ring = r;
+            code.map(|c| self.ring.unlock(&c));
+        }
+        if let Some((o, cards)) = office {
+            self.office = Office { cards, ..o };
+        }
+    }
+
+    fn reload(&mut self) {
+        for f in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if let Some(t) = name.strip_suffix(".jsonl") {
+                self.load(if t == "team" { EVERYONE } else { t });
+            }
+        }
+    }
+
+    fn keep(&self, name: &str, data: &[u8]) {
+        let part = self.dir.join(format!("{name}.{}", std::process::id()));
+        let save = || {
+            create_dir_all(&self.dir)?;
+            let mut o = File::options();
+            o.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            o.open(&part)?.write_all(data)?;
+            std::fs::rename(&part, self.dir.join(name))
+        };
+        if let Err(e) = save() {
+            log::error!("{name} non si salva: {e}");
+        }
+    }
+
+    pub fn save_ring(&self) {
+        self.keep("chiavi.json", &serde_json::to_vec(&self.ring).unwrap());
+    }
+
+    /// Quello che il server ha deciso, e le chiavi degli altri. Restituisce la mia da pubblicare.
+    pub fn learn(&mut self, office: Office) -> Option<Ask> {
+        if self.light {
+            // Le chiavi nuove le approva chi guarda la finestra.
+            self.keys();
+        }
+        self.office = office;
+        if self.ring.learn(&self.office) && !self.light {
+            self.save_ring();
+        }
+        if self.light {
+            return None;
+        }
+        self.keep("ufficio.json", &serde_json::to_vec(&(&self.office, &self.office.cards)).unwrap());
+        for (with, at) in self.office.read.clone() {
+            if self.threads.get(&with).is_some_and(|t| t.read < at) {
+                self.write(&with, Line::Read { at });
+            }
+        }
+        if self.office.rules.seal == Rule::Off {
+            return None;
+        }
+        match self.ring.standing(&self.office) {
+            // Pronta prima che serva: chi vuole scrivere cifrato non deve aspettare nessuno.
+            Standing::Missing => {
+                let code = seal::new_code();
+                crate::login::set_code(&self.server, &self.me.tag, Some(&code)).ok()?;
+                self.ring.unlock(&code);
+            }
+            Standing::Unpublished => {}
+            _ => return None,
+        }
+        Some(Ask::Key { key: self.ring.public()?, replace: false })
+    }
+
+    pub fn code(&self) -> Option<String> {
+        crate::login::code(&self.server, &self.me.tag)
+    }
+
+    /// Usa qui il codice fatto su un altro computer.
+    pub fn enter_code(&mut self, code: &str) -> Result<(), String> {
+        let k = seal::Keys::from_code(code).ok_or("il codice non è scritto bene: controllalo")?;
+        let mine = self.office.cards.iter().find(|c| c.tag == self.me.tag).map_or("", |c| &c.key);
+        if !mine.is_empty() && mine != k.public() {
+            return Err("questo codice non è l'ultimo che hai creato".into());
+        }
+        self.use_code(code)
+    }
+
+    fn use_code(&mut self, code: &str) -> Result<(), String> {
+        crate::login::set_code(&self.server, &self.me.tag, Some(code))?;
+        self.ring.unlock(code);
+        self.reload();
+        Ok(())
+    }
+
+    /// La chiave nuova di questa persona è davvero la sua: i messaggi in attesa si aprono.
+    pub fn trust(&mut self, tag: &str) {
+        self.ring.trust(tag);
+        self.save_ring();
+        self.reload();
+    }
+
+    /// Si torna in chiaro, se nessuno chiede il contrario.
+    pub fn relax(&mut self, with: &str) {
+        if self.ring.relax(&self.office, with) {
+            self.save_ring();
+        }
+    }
+
+    /// Un codice nuovo al posto di quello perso. I messaggi cifrati di prima non si leggono più.
+    pub fn new_code(&mut self) -> Result<Ask, String> {
+        self.use_code(&seal::new_code())?;
+        Ok(Ask::Key { key: self.ring.public().unwrap_or_default(), replace: true })
+    }
+
+    /// Come va mandato un messaggio: cifrato, se in questa conversazione si deve.
+    pub fn dress(&self, to: &str, id: &str, body: &Body) -> Result<Body, String> {
+        match self.ring.must(&self.office, to) {
+            true => self.ring.wrap(&self.office, to, id, body),
+            false => Ok(body.clone()),
+        }
+    }
+
+    pub fn sealed(&self, with: &str) -> bool {
+        self.ring.must(&self.office, with)
+    }
+
+    pub fn kept(&self, with: &str) -> bool {
+        self.office.kept.iter().any(|k| k == with)
     }
 
     fn path(&self, with: &str) -> PathBuf {
@@ -136,11 +236,12 @@ impl Book {
 
     fn load(&mut self, with: &str) {
         let Ok(f) = File::open(self.path(with)) else { return };
-        let mut t = Thread { len: f.metadata().map_or(0, |m| m.len()), ..Thread::default() };
+        self.lens.insert(with.into(), f.metadata().map_or(0, |m| m.len()));
+        let mut t = Thread::default();
         for l in BufReader::new(f).lines().map_while(Result::ok) {
             // Una riga lasciata a metà da uno spegnimento non deve nascondere le altre.
             if let Ok(l) = serde_json::from_str(&l) {
-                apply(&mut t, &self.me.tag, l);
+                t.apply(&self.me.tag, &self.ring, l);
             }
         }
         self.threads.insert(with.into(), t);
@@ -149,7 +250,7 @@ impl Book {
     /// Rilegge quello che nel frattempo ha scritto l'agente.
     pub fn refresh(&mut self, with: &str) {
         let len = std::fs::metadata(self.path(with)).map_or(0, |m| m.len());
-        if len != self.threads.get(with).map_or(0, |t| t.len) {
+        if len != self.lens.get(with).copied().unwrap_or(0) {
             self.load(with);
         }
     }
@@ -168,9 +269,10 @@ impl Book {
         };
         let len = save().map_err(|e| log::error!("i messaggi non si salvano: {e}")).ok();
         if !self.light {
-            let t = self.threads.entry(with.into()).or_default();
-            t.len = len.unwrap_or(t.len);
-            apply(t, &self.me.tag, l);
+            if let Some(n) = len {
+                self.lens.insert(with.into(), n);
+            }
+            self.threads.entry(with.into()).or_default().apply(&self.me.tag, &self.ring, l);
         }
     }
 
@@ -195,8 +297,7 @@ impl Book {
         if !self.light {
             self.refresh(&with);
         }
-        let old =
-            self.recent.contains(&said.id) || self.threads.get_mut(&with).is_some_and(|t| t.find(&said.id).is_some());
+        let old = self.recent.contains(&said.id) || self.threads.get(&with).is_some_and(|t| t.knows(&said.id));
         if old {
             return false;
         }
@@ -208,6 +309,18 @@ impl Book {
         true
     }
 
+    /// Una pagina della cronologia del server.
+    pub fn past(&mut self, with: &str, all: Vec<Said>) {
+        for s in all {
+            let (id, at, mine) = (s.id.clone(), s.at, s.from.tag == self.me.tag);
+            let new = s.with(&self.me.tag) == with && self.add(s);
+            if new && mine {
+                self.write(with, Line::Sent { id, at });
+            }
+        }
+    }
+
+    /// Falso se non è un messaggio di qui.
     pub fn sent(&mut self, id: &str, at: u64) {
         if let Some(w) = self.place(id) {
             self.write(&w, Line::Sent { id: id.into(), at });
@@ -219,28 +332,28 @@ impl Book {
         self.write(with, Line::Sent { id: id.into(), at });
     }
 
-    pub fn failed(&mut self, id: &str, e: String) {
-        if let Some(m) = self.threads.values_mut().find_map(|t| t.find(id)) {
-            m.error = Some(e);
+    /// Restituisce l'errore se non è di un messaggio: allora va detto altrove.
+    pub fn failed(&mut self, id: &str, e: String) -> Option<String> {
+        match self.threads.values_mut().find_map(|t| t.find_mut(id)) {
+            Some(m) => m.error = Some(e),
+            None => return Some(e),
         }
+        None
     }
 
     pub fn saved(&mut self, with: &str, id: &str, path: PathBuf) {
         self.write(with, Line::Path { id: id.into(), path });
     }
 
-    fn place(&mut self, id: &str) -> Option<String> {
-        self.threads.iter_mut().find_map(|(w, t)| t.find(id).is_some().then(|| w.clone()))
+    fn place(&self, id: &str) -> Option<String> {
+        self.threads.iter().find_map(|(w, t)| t.find(id).is_some().then(|| w.clone()))
     }
 
     /// Segna come letta una conversazione. Restituisce i messaggi di cui avvisare chi li ha scritti.
     pub fn read(&mut self, with: &str) -> Vec<String> {
-        let Some(t) = self.threads.get(with).filter(|t| t.unread() > 0) else { return Vec::new() };
-        let new = t.messages.iter().rev().take_while(|m| m.at > t.read).filter(|m| !m.mine);
-        let ids = new.map(|m| m.id.clone()).take(200).collect();
-        let at = t.messages.last().map_or(0, |m| m.at);
+        let Some((ids, at)) = self.threads.get(with).and_then(Thread::to_read) else { return Vec::new() };
         self.write(with, Line::Read { at });
-        if with == EVERYONE {
+        if with == EVERYONE || is_group(with) {
             Vec::new()
         } else {
             ids
@@ -252,7 +365,7 @@ impl Book {
         let old = now().saturating_sub(MONTH);
         let due = |w: &str, m: &Message| match m.tick {
             Tick::Waiting => true,
-            Tick::Sent => restarted && w != EVERYONE,
+            Tick::Sent => restarted && w != EVERYONE && !is_group(w),
             _ => false,
         };
         let all = self.threads.iter().flat_map(|(w, t)| t.messages.iter().map(move |m| (w, m)));
@@ -290,70 +403,13 @@ impl Book {
     }
 }
 
-fn apply(t: &mut Thread, me: &str, l: Line) {
-    let said = match l {
-        Line::Sent { id, at } => {
-            if let Some(m) = t.find(&id) {
-                (m.tick, m.error) = (if m.tick < Tick::Sent { Tick::Sent } else { m.tick }, None);
-                m.at = at;
-                t.messages.sort_by_key(|m| m.at);
-            }
-            return;
-        }
-        Line::Path { id, path: p } => {
-            if let Some(Message { content: Content::File { path, .. }, .. }) = t.find(&id) {
-                *path = Some(p);
-            }
-            return;
-        }
-        Line::Read { at } => return t.read = t.read.max(at),
-        Line::Said { said } => said,
-    };
-    let mine = said.from.tag == me;
-    let content = match said.body {
-        Body::Text { text } => Content::Text(text),
-        Body::File { name, size, .. } => Content::File { name, size, path: None },
-        Body::React { to, emoji } => {
-            if let Some(m) = t.find(&to) {
-                m.reactions.remove(&said.from.tag);
-                if !emoji.is_empty() {
-                    m.reactions.insert(said.from.tag, emoji);
-                }
-            }
-            return;
-        }
-        Body::Seen { ids, read } => {
-            let tick = if read { Tick::Read } else { Tick::Arrived };
-            for id in ids {
-                // Letto da un altro mio computer: non è più da leggere nemmeno qui.
-                let at = t.find(&id).map(|m| {
-                    if m.mine && !mine && m.tick < tick {
-                        m.tick = tick;
-                    }
-                    m.at
-                });
-                if mine && read {
-                    t.read = t.read.max(at.unwrap_or(0));
-                }
-            }
-            return;
-        }
-    };
-    if t.find(&said.id).is_some() {
-        return;
-    }
-    let m = Message {
-        id: said.id,
-        from: said.from,
-        at: said.at,
-        content,
-        mine,
-        tick: Tick::Waiting,
-        error: None,
-        reactions: BTreeMap::new(),
-    };
-    let at = t.messages.partition_point(|x| x.at <= m.at);
-    t.messages.insert(at, m);
+/// Il messaggio da rimandare. I file ripassano dal caricamento.
+pub fn again(m: &Message) -> Option<Body> {
+    Some(match m.content.clone() {
+        Content::Text(text) => Body::Text { text, reply: m.reply.clone(), mentions: m.mentions.clone() },
+        Content::Poll { question, options, many } => Body::Poll { question, options, many },
+        _ => return None,
+    })
 }
 
 /// Avvisa per tempo delle riunioni, una volta sola: cinque minuti prima e all'inizio.
@@ -391,7 +447,7 @@ pub fn notify(title: String, text: String) {
     }
     std::thread::spawn(move || {
         let short: String = text.chars().take(200).collect();
-        let n = notify_rust::Notification::new().appname("Condivisione schermo").summary(&title).body(&short).show();
+        let n = notify_rust::Notification::new().appname("Rustrovo").summary(&title).body(&short).show();
         if let Err(e) = n {
             log::warn!("notifica: {e}");
         }
@@ -405,10 +461,17 @@ fn http(server: &str, id: Option<&str>) -> Result<(reqwest::Client, String), Str
     Ok((c, format!("{base}/team/file{}", id.map(|i| format!("/{i}")).unwrap_or_default())))
 }
 
-pub async fn upload(server: &str, pass: &str, path: PathBuf) -> Result<String, String> {
+/// Con `key` il server riceve solo dati cifrati.
+pub async fn upload(server: &str, pass: &str, path: PathBuf, key: Option<String>) -> Result<String, String> {
     let (c, url) = http(server, None)?;
-    let data = tokio::task::spawn_blocking(move || std::fs::read(path)).await.map_err(|e| e.to_string())?;
-    let data = data.map_err(|e| format!("il file non si legge: {e}"))?;
+    let read = move || {
+        let data = std::fs::read(path).map_err(|e| format!("il file non si legge: {e}"))?;
+        match key {
+            Some(k) => seal::seal_file(&k, &data),
+            None => Ok(data),
+        }
+    };
+    let data = tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())??;
     let r = c.post(url).bearer_auth(pass).body(data).send().await.map_err(|e| e.without_url().to_string())?;
     let (ok, text) = (r.status().is_success(), r.text().await.unwrap_or_default());
     if ok {
@@ -419,7 +482,7 @@ pub async fn upload(server: &str, pass: &str, path: PathBuf) -> Result<String, S
 }
 
 /// None se sul server non c'è più.
-pub async fn download(server: &str, pass: &str, id: &str, to: &Path) -> Result<Option<()>, String> {
+pub async fn download(server: &str, pass: &str, id: &str, to: &Path, key: Option<&str>) -> Result<Option<()>, String> {
     if !plain(id) {
         return Ok(None);
     }
@@ -444,21 +507,51 @@ pub async fn download(server: &str, pass: &str, id: &str, to: &Path) -> Result<O
     }
     f.sync_all().map_err(io)?;
     drop(f);
+    if let Some(k) = key {
+        let (k, from, to) = (k.to_string(), part.clone(), to.to_path_buf());
+        let r = tokio::task::spawn_blocking(move || {
+            let r = decrypt(&k, &from, &to);
+            let _ = std::fs::remove_file(from);
+            r
+        });
+        return r.await.map_err(|e| e.to_string())?.map(Some);
+    }
     std::fs::rename(&part, to).map_err(io)?;
     Ok(Some(()))
 }
 
-/// Nomi di chi ha reagito, raggruppati per emoji.
-pub fn reactions(m: &Message, names: &HashMap<String, String>) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for (tag, e) in &m.reactions {
-        let name = names.get(tag).cloned().unwrap_or_else(|| "Qualcuno".into());
-        match out.iter_mut().find(|o| o.0 == *e) {
-            Some(o) => o.1.push(name),
-            None => out.push((e.clone(), vec![name])),
+/// Apre un file cifrato un pezzo alla volta. Se è rovinato non ne resta traccia.
+fn decrypt(key: &str, from: &Path, to: &Path) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let part = to.with_file_name(format!("{}.aperto", to.file_name().unwrap_or_default().to_string_lossy()));
+    let run = || {
+        let mut k = seal::FileKey::new(key)?;
+        let mut left = std::fs::metadata(from).map_err(io)?.len();
+        let mut input = File::open(from).map_err(io)?;
+        let mut o = File::options();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut out = o.open(&part).map_err(io)?;
+        loop {
+            let n = left.min((seal::CHUNK + seal::EXTRA) as u64);
+            let mut buf = vec![0; n as usize];
+            input.read_exact(&mut buf).map_err(io)?;
+            left -= n;
+            out.write_all(&k.open(&buf, left == 0)?).map_err(io)?;
+            if left == 0 {
+                break;
+            }
         }
+        out.sync_all().map_err(io)?;
+        drop(out);
+        std::fs::rename(&part, to).map_err(io)
+    };
+    let r = run();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    out
+    r
 }
 
 #[cfg(test)]
@@ -474,14 +567,13 @@ mod tests {
     }
 
     fn text(t: &str) -> Body {
-        Body::Text { text: t.into() }
+        Body::text(t)
     }
 
     #[test]
     fn conversazioni_salvate_e_rilette() {
         let dir = std::env::temp_dir().join(format!("proj-chat-{}", std::process::id()));
-        let new =
-            |light| Book { dir: dir.clone(), me: who("io"), threads: BTreeMap::new(), light, recent: VecDeque::new() };
+        let new = |light| Book::at(dir.clone(), "prova", who("io"), light);
         let mut b = new(false);
         let t = now();
         assert!(b.add(said("1", "anna", "io", t, text("ciao"))));

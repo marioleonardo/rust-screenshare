@@ -1,41 +1,84 @@
-//! La chat: a sinistra le persone, a destra i messaggi.
+//! La chat: a sinistra le conversazioni, a destra i messaggi.
 
+use super::parts::{self, Row};
 use super::*;
-use crate::chat::{self, Content, Message, Tick};
+use crate::chat::{self, Content, Message};
 use crate::team::{Phase, State};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use video::chat::{Body, EMOJI, EVERYONE, MAX_MESSAGE_CHARS};
+use std::time::{Duration, Instant};
+use video::chat::{is_group, Body, Group, Rule, Status, EMOJI, EVERYONE, MAX_MESSAGE_CHARS};
+use video::look::{Clock, Part, Shape};
+use video::team::Ask;
 
 /// Quanti messaggi si disegnano; gli altri a richiesta.
 const PAGE: usize = 150;
+const QUICK: [&str; 4] = ["👍", "❤", "😂", "🎉"];
 
 #[derive(Default)]
 pub struct Talk {
     with: Option<String>,
+    /// Quello che si cerca nell'elenco, e nella conversazione aperta.
+    query: String,
+    find: Option<String>,
     drafts: HashMap<String, String>,
     shown: usize,
     picking: Option<mpsc::Receiver<Vec<PathBuf>>>,
     error: Option<String>,
-    /// Ultima volta che si è chiesto di cancellare la conversazione.
-    forget: bool,
+    sure: Option<Sure>,
+    answer: Option<Answer>,
+    poll: Option<(String, Vec<String>, bool)>,
+    group: Option<Group>,
+    digits: bool,
+    /// Messaggio da portare sotto gli occhi.
+    jump: Option<String>,
+    typed: Option<Instant>,
+    /// Conversazioni di cui si è già chiesta la cronologia.
+    asked: HashSet<String>,
     /// Di lato, mentre si è in chiamata.
     pub side: bool,
+}
+
+/// Domande prima di una cosa che non si annulla.
+#[derive(Clone, PartialEq)]
+enum Sure {
+    Forget,
+    Purge,
+    Quit,
+    Delete(String),
+}
+
+/// Cosa si sta scrivendo: una risposta, o la correzione di un messaggio.
+#[derive(Clone)]
+enum Answer {
+    Reply(String, String),
+    Edit(String),
 }
 
 enum Act {
     React(String, String),
     Open(PathBuf),
     Folder(PathBuf),
+    Fetch(String),
     Retry(String),
+    Answer(Answer, Option<String>),
+    Delete(String),
+    Pin(String, bool),
+    Vote(String, Vec<u8>),
+    Forward(String, String),
+    Jump(String),
 }
 
-fn size(n: u64) -> String {
-    match n {
-        0..1_000 => format!("{n} byte"),
-        1_000..1_000_000 => format!("{} KB", n / 1000),
-        _ => format!("{:.1} MB", n as f64 / 1e6),
-    }
+struct Line {
+    tag: String,
+    name: String,
+    under: String,
+    unread: usize,
+    called: bool,
+    sealed: bool,
+    online: bool,
+    status: Status,
+    at: u64,
 }
 
 pub fn local(ms: u64) -> jiff::ZonedDateTime {
@@ -43,10 +86,17 @@ pub fn local(ms: u64) -> jiff::ZonedDateTime {
     jiff::ZonedDateTime::new(t, jiff::tz::TimeZone::system())
 }
 
-fn when(ms: u64) -> String {
-    let t = local(ms);
-    let f = if t.date() == jiff::ZonedDateTime::now().date() { "%H:%M" } else { "%d/%m %H:%M" };
-    t.strftime(f).to_string()
+fn hour(ms: u64, c: Clock) -> String {
+    local(ms).strftime(if c == Clock::Half { "%-I:%M %p" } else { "%H:%M" }).to_string()
+}
+
+fn day(d: jiff::civil::Date) -> String {
+    let today = jiff::ZonedDateTime::now().date();
+    match (today - d).get_days() {
+        0 => "Oggi".into(),
+        1 => "Ieri".into(),
+        _ => super::agenda::long(d),
+    }
 }
 
 fn reveal(p: &std::path::Path) -> Result<(), String> {
@@ -56,155 +106,499 @@ fn reveal(p: &std::path::Path) -> Result<(), String> {
 impl Talk {
     pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby, narrow: bool) {
         let s = l.state();
-        let list = self.people(l, &s);
-        if let Some(e) = self.error.clone() {
-            alert(ui, &e);
-            if ui.button("Ho capito").clicked() {
-                self.error = None;
-            }
-        }
-        if narrow {
+        for e in [self.error.clone(), s.notice.clone()].into_iter().flatten() {
             ui.horizontal(|ui| {
-                let now = list.iter().find(|p| Some(&p.0) == self.with.as_ref()).map_or("Scegli con chi", |p| &p.1);
-                egui::ComboBox::from_id_salt("con").selected_text(now).show_ui(ui, |ui| {
-                    for (tag, name, ..) in &list {
-                        ui.selectable_value(&mut self.with, Some(tag.clone()), name);
-                    }
-                });
+                if ui.button("Ho capito").clicked() {
+                    self.error = None;
+                    l.take(|s| &mut s.notice);
+                }
+                alert(ui, &e);
             });
+        }
+        if self.group.is_some() {
+            return self.edit_group(ui, l, &s);
+        }
+        let list = self.people(l, &s);
+        if narrow {
+            if self.with.is_none() {
+                self.list(ui, &list);
+                return;
+            }
         } else {
-            egui::Panel::left("persone").default_size(220.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for (tag, name, unread, online) in &list {
-                        let mut text =
-                            RichText::new(if *unread > 0 { format!("{name} ({unread})") } else { name.clone() });
-                        if *unread > 0 {
-                            text = text.strong();
-                        } else if !online {
-                            text = text.weak();
-                        }
-                        let on = self.with.as_ref() == Some(tag);
-                        let b = egui::Button::selectable(on, text).truncate();
-                        if ui.add_sized([ui.available_width(), 36.0], b).clicked() {
-                            (self.with, self.shown, self.forget) = (Some(tag.clone()), PAGE, false);
-                        }
-                    }
-                });
+            egui::Panel::left("persone").default_size(250.0).size_range(180.0..=420.0).show(ui, |ui| {
+                self.list(ui, &list);
             });
         }
         let Some(with) = self.with.clone() else {
-            ui.weak("Scegli una persona, o scrivi a tutto il team.");
+            ui.centered_and_justified(|ui| ui.weak("Scegli una persona, un gruppo, o scrivi a tutto il team."));
             return;
         };
-        let name = list.iter().find(|p| p.0 == with).map_or("Conversazione", |p| &p.1).to_string();
-        self.thread(ui, l, &s, &with, &name);
+        let name = list.iter().find(|p| p.tag == with).map_or("Conversazione", |p| &p.name).to_string();
+        egui::CentralPanel::default().show(ui, |ui| self.thread(ui, l, &s, &with, &name, narrow, &list));
     }
 
-    /// Persona, nome, messaggi da leggere, se è collegata. Prima chi ha scritto per ultimo.
-    fn people(&self, l: &Lobby, s: &State) -> Vec<(String, String, usize, bool)> {
-        let me = s.me.as_ref().map(|m| m.tag.clone()).unwrap_or_default();
-        let mut names: HashMap<String, String> = HashMap::new();
-        let mut last: HashMap<String, (u64, usize)> = HashMap::new();
-        l.book(|b| {
-            for (w, t) in b.threads() {
-                last.insert(w.clone(), (t.messages.last().map_or(0, |m| m.at), t.unread()));
-                if let Some(m) = t.messages.iter().rev().find(|m| m.from.tag == *w) {
-                    names.insert(w.clone(), m.from.name.clone());
+    fn list(&mut self, ui: &mut egui::Ui, all: &[Line]) {
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 90.0).max(60.0);
+            let hint = egui::TextEdit::singleline(&mut self.query).hint_text("Cerca").desired_width(w);
+            ui.add(hint).on_hover_text("Cerca persone e gruppi");
+            if ui.button("Nuovo").on_hover_text("Crea un gruppo o un canale").clicked() {
+                self.group = Some(Group::default());
+            }
+        });
+        let q = self.query.trim().to_lowercase();
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical().id_salt("elenco").auto_shrink(false).show(ui, |ui| {
+            for p in all.iter().filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q)) {
+                let person = p.tag != EVERYONE && !is_group(&p.tag);
+                let r = Row {
+                    tag: &p.tag,
+                    name: &p.name,
+                    under: &p.under,
+                    unread: p.unread,
+                    called: p.called,
+                    dot: person.then(|| parts::state_color(p.online, p.status)),
+                    sealed: p.sealed,
+                    on: self.with.as_ref() == Some(&p.tag),
+                };
+                if parts::row(ui, &r) {
+                    (self.with, self.shown) = (Some(p.tag.clone()), PAGE);
+                    (self.sure, self.answer, self.poll, self.find, self.digits) = (None, None, None, None, false);
                 }
             }
         });
-        names.extend(s.contacts.iter().map(|c| (c.tag.clone(), c.name.clone())));
-        names.remove(&me);
-        for w in last.keys().filter(|w| **w != me) {
-            names.entry(w.clone()).or_insert_with(|| "Persona non più nel team".into());
-        }
-        names.insert(EVERYONE.into(), "Tutto il team".into());
-        let online = |tag: &str| tag == EVERYONE || s.people.iter().any(|p| p.tag == tag);
-        let mut all: Vec<_> = names
-            .into_iter()
-            .map(|(tag, name)| {
-                let (at, unread) = last.get(&tag).copied().unwrap_or_default();
-                (at, online(&tag), tag, name, unread)
-            })
-            .collect();
-        all.sort_by(|a, b| (a.2 != EVERYONE, b.0, &a.3).cmp(&(b.2 != EVERYONE, a.0, &b.3)));
-        all.into_iter().map(|(_, on, tag, name, unread)| (tag, name, unread, on)).collect()
     }
 
-    fn thread(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, with: &str, name: &str) {
+    /// Prima tutto il team, poi chi ha scritto per ultimo.
+    fn people(&self, l: &Lobby, s: &State) -> Vec<Line> {
+        let me = s.me.as_ref().map(|m| m.tag.clone()).unwrap_or_default();
+        let mut all: HashMap<String, Line> = HashMap::new();
+        let line = |tag: &str, name: String| Line {
+            tag: tag.into(),
+            name,
+            under: String::new(),
+            unread: 0,
+            called: false,
+            sealed: false,
+            online: s.people.iter().any(|p| p.tag == tag),
+            status: s.card(tag).map_or(Status::Free, |c| c.status),
+            at: 0,
+        };
+        for c in s.contacts.iter().filter(|c| c.tag != me) {
+            all.insert(c.tag.clone(), line(&c.tag, c.name.clone()));
+        }
+        for g in &s.office.groups {
+            all.insert(g.id.clone(), line(&g.id, g.name.clone()));
+        }
+        all.insert(EVERYONE.into(), line(EVERYONE, "Tutto il team".into()));
+        l.book(|b| {
+            for (w, t) in b.threads().iter().filter(|(w, _)| **w != me) {
+                let gone = || {
+                    let known = t.messages.iter().rev().find(|m| m.from.tag == *w).map(|m| m.from.name.clone());
+                    let none = if is_group(w) { "Gruppo di prima" } else { "Persona non più nel team" };
+                    line(w, known.unwrap_or_else(|| none.into()))
+                };
+                let e = all.entry(w.clone()).or_insert_with(gone);
+                (e.unread, e.called) = (t.unread(), t.called(&me));
+                if let Some(m) = t.messages.last() {
+                    let who = if m.mine { "Tu: " } else { "" };
+                    (e.at, e.under) = (m.at, format!("{who}{}", m.preview()));
+                }
+            }
+            for (w, e) in &mut all {
+                e.sealed = b.sealed(w);
+            }
+        });
+        for (w, e) in &mut all {
+            let writing = s.typing.get(w).filter(|t| t.1.elapsed() < Duration::from_secs(5));
+            if let Some(t) = writing {
+                e.under = format!("{} sta scrivendo…", t.0.name);
+            } else if let Some(c) = s.card(w).filter(|c| e.under.is_empty() && !c.note.is_empty()) {
+                e.under.clone_from(&c.note);
+            }
+        }
+        let mut all: Vec<Line> = all.into_values().collect();
+        all.sort_by(|a, b| (a.tag != EVERYONE, b.at, &a.name).cmp(&(b.tag != EVERYONE, a.at, &b.name)));
+        all
+    }
+
+    fn thread(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, with: &str, name: &str, narrow: bool, list: &[Line]) {
         self.shown = self.shown.max(PAGE);
         let ctx = ui.ctx().clone();
-        let (messages, more) = l
+        let online = s.phase == Phase::Online;
+        let kept = s.office.kept.iter().any(|k| k == with);
+        if online && kept && self.asked.insert(with.into()) {
+            l.latest(with);
+        }
+        if let Some(j) = &self.jump {
+            // Può essere più indietro di quanto si vede.
+            let back = l.book(|b| {
+                let t = b.thread(with)?;
+                Some(t.messages.len() - t.messages.iter().position(|m| m.id == *j)?)
+            });
+            self.shown = self.shown.max(back.flatten().unwrap_or(0) + 10);
+        }
+        let find = self.find.as_ref().map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
+        let (messages, more, pins) = l
             .book(|b| {
                 let all = b.thread(with).map(|t| t.messages.as_slice()).unwrap_or_default();
+                let pins: Vec<Message> = all.iter().rev().filter(|m| m.pinned).take(20).cloned().collect();
+                if let Some(f) = &find {
+                    let found: Vec<Message> = all.iter().rev().filter(|m| m.has(f)).take(100).cloned().collect();
+                    return (found.into_iter().rev().collect(), false, pins);
+                }
                 let from = all.len().saturating_sub(self.shown);
-                (all[from..].to_vec(), from > 0)
+                (all[from..].to_vec(), from > 0, pins)
             })
             .unwrap_or_default();
         if ctx.input(|i| i.focused) {
             l.read(with);
         }
-        let online = s.phase == Phase::Online;
-        egui::Panel::top("con-chi").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(name);
-                if ui.add_enabled(online && s.call.is_none(), egui::Button::new("Chiama")).clicked() {
-                    let me = s.me.as_ref().map_or("", |m| &m.name);
-                    let (title, only) = match with {
-                        EVERYONE => ("Chiamata del team".to_string(), vec![]),
-                        w => (format!("{me} e {name}"), vec![w.to_string()]),
-                    };
-                    l.call(title, only, None);
-                }
-                if self.forget {
-                    ui.label("Cancellarla da questo computer?");
-                    if ui.add(danger("Sì, cancella")).clicked() {
-                        l.book(|b| b.forget(with));
-                        self.forget = false;
+        let sealed = l.book(|b| b.sealed(with)).unwrap_or(false);
+        let head = egui::Panel::top("con-chi").resizable(false);
+        head.show(ui, |ui| self.head(ui, l, s, with, name, narrow, sealed, kept));
+        if !pins.is_empty() && find.is_none() {
+            egui::Panel::top("fissati").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.weak(if pins.len() == 1 { "Fissato".into() } else { format!("Fissati: {}", pins.len()) });
+                    if pins.len() > 1 {
+                        ui.menu_button("Tutti", |ui| {
+                            for m in &pins {
+                                if ui.button(m.preview()).clicked() {
+                                    self.jump = Some(m.id.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
-                    if ui.button("No").clicked() {
-                        self.forget = false;
+                    if ui.add(egui::Button::new(pins[0].preview()).frame(false).truncate()).clicked() {
+                        self.jump = Some(pins[0].id.clone());
                     }
-                } else if !messages.is_empty() && ui.button("Cancella").clicked() {
-                    self.forget = true;
-                }
+                });
             });
-        });
-        egui::Panel::bottom("scrivi").show(ui, |ui| self.compose(ui, l, with));
+        }
+        egui::Panel::bottom("scrivi").show(ui, |ui| self.compose(ui, l, s, with, sealed));
 
         let mut names: HashMap<String, String> = s.contacts.iter().map(|c| (c.tag.clone(), c.name.clone())).collect();
-        if let Some(m) = &s.me {
-            names.insert(m.tag.clone(), "Tu".into());
-        }
+        let me = s.me.as_ref().map_or("", |m| &m.tag);
+        names.insert(me.into(), "Tu".into());
         let mut act = None;
         let area = egui::ScrollArea::vertical().id_salt(with).auto_shrink(false).stick_to_bottom(true);
         area.show(ui, |ui| {
-            if more && ui.button("Messaggi precedenti").clicked() {
+            let far = kept && find.is_none() && s.more.get(with) == Some(&true);
+            if (more || far) && ui.button("Messaggi precedenti").clicked() {
                 self.shown += PAGE;
+                if !more {
+                    l.older(with);
+                }
             }
             if messages.is_empty() {
-                ui.weak("Ancora nessun messaggio. Quello che scrivi resta solo sui vostri computer.");
+                ui.weak(match (find.is_some(), kept, sealed) {
+                    (true, ..) => "Nessun messaggio trovato.",
+                    (_, true, _) => "Ancora nessun messaggio. Quello che scrivete viene conservato anche sul server.",
+                    (_, _, true) => "Ancora nessun messaggio. Qui passa solo testo cifrato: lo leggete solo voi.",
+                    _ => "Ancora nessun messaggio. Quello che scrivi resta solo sui vostri computer.",
+                });
             }
+            let look = parts::look(ui.ctx());
+            let to: Vec<(&str, &str)> =
+                list.iter().filter(|p| p.tag != with).map(|p| (&*p.tag, &*p.name)).take(30).collect();
+            let mut last: Option<&Message> = None;
             for m in &messages {
-                bubble(ui, m, with, s.me.as_ref().map_or("", |m| &m.tag), &names, &mut act);
+                let date = local(m.at).date();
+                if last.is_none_or(|l| local(l.at).date() != date) {
+                    ui.vertical_centered(|ui| ui.weak(day(date)));
+                }
+                let same = last.is_some_and(|l| {
+                    l.from.tag == m.from.tag && m.at.saturating_sub(l.at) < 300_000 && local(l.at).date() == date
+                });
+                let quote = m.reply.as_ref().map(|r| {
+                    let of = l.book(|b| b.thread(with)?.find(r).map(|m| (m.from.name.clone(), m.preview()))).flatten();
+                    (r.clone(), of)
+                });
+                let b = Bubble { m, with, me, names: &names, look: &look, same, quote, to: &to, sealed };
+                let r = b.show(ui, &mut act);
+                if self.jump.as_ref() == Some(&m.id) {
+                    r.scroll_to_me(Some(egui::Align::Center));
+                    self.jump = None;
+                }
+                last = Some(m);
+            }
+            let writing = s.typing.get(with).filter(|t| t.1.elapsed() < Duration::from_secs(5));
+            if let Some(t) = writing.filter(|_| look.shows(Part::Typing)) {
+                ui.weak(format!("{} sta scrivendo…", t.0.name));
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
         });
-        let done = match act {
-            Some(Act::React(to, emoji)) => {
-                l.say(with, Body::React { to, emoji });
-                Ok(())
+        if let Some(a) = act {
+            if let Err(e) = self.run(l, with, a) {
+                self.error = Some(e);
             }
-            Some(Act::Open(p) | Act::Folder(p)) => reveal(&p),
-            Some(Act::Retry(id)) => {
-                l.retry(with, &id);
-                Ok(())
-            }
-            None => Ok(()),
-        };
-        self.error = done.err().or(self.error.take());
+        }
     }
 
-    fn compose(&mut self, ui: &mut egui::Ui, l: &Lobby, with: &str) {
+    fn run(&mut self, l: &Lobby, with: &str, a: Act) -> Result<(), String> {
+        match a {
+            Act::React(to, emoji) => l.say(with, Body::React { to, emoji }),
+            Act::Open(p) | Act::Folder(p) => reveal(&p),
+            Act::Fetch(id) => {
+                l.fetch(with, &id);
+                Ok(())
+            }
+            Act::Retry(id) => l.retry(with, &id),
+            Act::Answer(a, draft) => {
+                if let Some(d) = draft {
+                    self.drafts.insert(with.into(), d);
+                }
+                self.answer = Some(a);
+                Ok(())
+            }
+            Act::Delete(id) => {
+                self.sure = Some(Sure::Delete(id));
+                Ok(())
+            }
+            Act::Pin(to, on) => l.say(with, Body::Pin { to, on }),
+            Act::Vote(to, picks) => l.say(with, Body::Vote { to, picks }),
+            Act::Forward(to, text) => l.say(&to, Body::text(text)),
+            Act::Jump(id) => {
+                (self.jump, self.find) = (Some(id), None);
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn head(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: &Lobby,
+        s: &State,
+        with: &str,
+        name: &str,
+        narrow: bool,
+        sealed: bool,
+        kept: bool,
+    ) {
+        let online = s.phase == Phase::Online;
+        let me = s.me.as_ref().map_or("", |m| &*m.tag);
+        let group = s.office.groups.iter().find(|g| g.id == with);
+        let person = with != EVERYONE && !is_group(with);
+        ui.horizontal_wrapped(|ui| {
+            if narrow && ui.button("Indietro").clicked() {
+                self.with = None;
+            }
+            ui.strong(name);
+            if person {
+                let card = s.card(with).cloned().unwrap_or_default();
+                let here = s.people.iter().any(|p| p.tag == with);
+                let state = if here { card.status.label() } else { "Non collegato" };
+                ui.weak(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
+            } else if let Some(g) = group {
+                ui.weak(match g.members.len() {
+                    0 => "canale aperto al team".into(),
+                    n => format!("{n} persone"),
+                });
+            }
+            if sealed {
+                ui.weak("Cifrata").on_hover_text("La leggono solo i vostri computer, non il server.");
+            }
+            if kept {
+                let days = s.office.rules.days;
+                ui.weak("Sul server").on_hover_text(format!("I messaggi restano sul server per {days} giorni."));
+            }
+            if ui.add_enabled(online && s.call.is_none(), egui::Button::new("Chiama")).clicked() {
+                let my = s.me.as_ref().map_or("", |m| &m.name);
+                let (title, only) = match group {
+                    Some(g) => {
+                        (g.name.clone(), g.members.iter().filter(|m| *m != me).cloned().collect::<Vec<String>>())
+                    }
+                    None if with == EVERYONE => ("Chiamata del team".to_string(), vec![]),
+                    None => (format!("{my} e {name}"), vec![with.to_string()]),
+                };
+                l.call(title, only, None);
+            }
+            ui.menu_button("Altro", |ui| self.menu(ui, l, s, with, sealed, kept, group, person));
+        });
+        if let Some(f) = &mut self.find {
+            let mut close = false;
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 90.0).max(60.0);
+                let r = ui.add(egui::TextEdit::singleline(f).hint_text("Cerca nei messaggi").desired_width(w));
+                if !r.has_focus() && f.is_empty() {
+                    r.request_focus();
+                }
+                close = ui.button("Chiudi").clicked();
+            });
+            if close {
+                self.find = None;
+            }
+        }
+        let changed = l.book(|b| b.ring.changed(with)).unwrap_or(false);
+        if changed {
+            alert(ui, &format!("La chiave di {name} è cambiata: di solito è un codice di recupero nuovo. Chiama per confrontare le cifre prima di fidarti."));
+        }
+        if self.digits || changed {
+            match l.book(|b| b.ring.digits(with)).flatten() {
+                Some(d) => {
+                    ui.weak(format!("Leggetevi a voce queste cifre. Se {name} vede le stesse, nessuno è in mezzo."));
+                    ui.add(egui::Label::new(RichText::new(d).monospace().size(17.0)).wrap());
+                }
+                None => drop(ui.weak("Le cifre ci sono quando tutti e due avete la cifratura attiva.")),
+            }
+            ui.horizontal(|ui| {
+                if changed && ui.add(danger("Sono le stesse, mi fido")).clicked() {
+                    l.book(|b| b.trust(with));
+                }
+                if self.digits && ui.button("Chiudi").clicked() {
+                    self.digits = false;
+                }
+            });
+        }
+        let Some(q) = self.sure.clone() else { return };
+        let (text, yes) = match &q {
+            Sure::Forget => ("Cancellare la conversazione da questo computer?", "Sì, cancella"),
+            Sure::Purge => ("Cancellare dal server tutta la conversazione, per tutti?", "Sì, cancella per tutti"),
+            Sure::Quit => ("Uscire dal gruppo? Non riceverai più i messaggi.", "Sì, esci"),
+            Sure::Delete(_) => ("Eliminare il messaggio per tutti?", "Sì, elimina"),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(text);
+            let ok = ui.add(danger(yes)).clicked();
+            if ok || ui.button("No").clicked() {
+                self.sure = None;
+            }
+            if !ok {
+                return;
+            }
+            match q {
+                Sure::Forget => drop(l.book(|b| b.forget(with))),
+                Sure::Purge => l.ask(Ask::Purge { with: with.into() }),
+                Sure::Quit => {
+                    l.ask(Ask::Quit { group: with.into() });
+                    self.with = None;
+                }
+                Sure::Delete(to) => self.error = l.say(with, Body::Delete { to }).err(),
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        l: &Lobby,
+        s: &State,
+        with: &str,
+        sealed: bool,
+        kept: bool,
+        group: Option<&Group>,
+        person: bool,
+    ) {
+        let me = s.me.as_ref().map_or("", |m| &*m.tag);
+        let (rules, mine) = (&s.office.rules, &s.office.mine);
+        let flip = |all: &mut Vec<String>, on: bool| {
+            all.retain(|k| k != with);
+            if on {
+                all.push(with.into());
+            }
+        };
+        if ui.button("Cerca nei messaggi").clicked() {
+            self.find = Some(String::new());
+            ui.close();
+        }
+        let mut mute = mine.mute.iter().any(|k| k == with);
+        if ui.checkbox(&mut mute, "Silenziosa").on_hover_text("Avvisa solo se ti nominano.").changed() {
+            l.prefer(|w| flip(&mut w.mute, mute));
+        }
+        if rules.history == Rule::Choice {
+            let mut on = mine.keeps(with);
+            let c = ui.add_enabled(!mine.keep_all, egui::Checkbox::new(&mut on, "Conserva sul server"));
+            if c.on_disabled_hover_text("Lo hai scelto per tutte, nelle impostazioni.").changed() {
+                l.prefer(|w| flip(&mut w.keep, on));
+            }
+        }
+        let open = with == EVERYONE || group.is_some_and(|g| g.members.is_empty());
+        if rules.seal == Rule::Choice && !open {
+            let mut on = mine.seals(with);
+            let c = ui.add_enabled(!mine.seal_all, egui::Checkbox::new(&mut on, "Cifra questa conversazione"));
+            if c.on_disabled_hover_text("Lo hai scelto per tutte, nelle impostazioni.").changed() {
+                l.prefer(|w| flip(&mut w.seal, on));
+            }
+            let free = !mine.seals(with) && !s.office.sealed.iter().any(|k| k == with);
+            if sealed && free && ui.button("Torna a scrivere in chiaro").clicked() {
+                l.book(|b| b.relax(with));
+                ui.close();
+            }
+        }
+        if person && sealed && ui.button("Confronta le cifre").clicked() {
+            self.digits = true;
+            ui.close();
+        }
+        if let Some(g) = group {
+            if g.by == me && ui.button("Modifica gruppo").clicked() {
+                self.group = Some(g.clone());
+                ui.close();
+            }
+            if ui.button("Esci dal gruppo").clicked() {
+                self.sure = Some(Sure::Quit);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Cancella da qui").clicked() {
+            self.sure = Some(Sure::Forget);
+            ui.close();
+        }
+        if kept && ui.button("Cancella dal server").clicked() {
+            self.sure = Some(Sure::Purge);
+            ui.close();
+        }
+    }
+
+    fn edit_group(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State) {
+        let Some(g) = &mut self.group else { return };
+        let me = s.me.as_ref().map_or("", |m| &*m.tag);
+        let new = g.id.is_empty();
+        let (mut save, mut close) = (false, false);
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.heading(if new { "Nuovo gruppo" } else { "Modifica gruppo" });
+                let label = ui.weak("Nome");
+                ui.add(egui::TextEdit::singleline(&mut g.name).char_limit(60)).labelled_by(label.id);
+                ui.weak(if new || !g.members.is_empty() {
+                    "Chi ne fa parte. Senza scegliere nessuno diventa un canale aperto a tutto il team."
+                } else {
+                    "È un canale aperto a tutto il team."
+                });
+                if new || !g.members.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for c in s.contacts.iter().filter(|c| c.tag != me) {
+                            let on = g.members.contains(&c.tag);
+                            if ui.selectable_label(on, &c.name).clicked() {
+                                match on {
+                                    true => g.members.retain(|t| *t != c.tag),
+                                    false => g.members.push(c.tag.clone()),
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let b = primary(ui, if new { "Crea" } else { "Salva" });
+                    save = ui.add_enabled(!g.name.trim().is_empty() && s.phase == Phase::Online, b).clicked();
+                    close = ui.button("Lascia stare").clicked();
+                });
+            });
+        });
+        if save {
+            l.ask(Ask::Group { group: g.clone() });
+        }
+        if save || close {
+            self.group = None;
+        }
+    }
+
+    fn compose(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, with: &str, sealed: bool) {
         let ctx = ui.ctx().clone();
         let mut files: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -217,17 +611,60 @@ impl Talk {
                 self.error = Some(e);
             }
         }
-        let draft = self.drafts.entry(with.into()).or_default();
-        // Invio manda, Maiusc+Invio va a capo.
-        let id = egui::Id::unique(("messaggio", with));
-        let enter = ctx.memory(|m| m.has_focus(id))
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         ui.add_space(4.0);
+        if sealed && l.book(|b| b.ring.public().is_none()).unwrap_or(false) {
+            ui.weak("Questa conversazione è cifrata: per scrivere serve il tuo codice di recupero, in Impostazioni, Privacy.");
+        }
+        if self.poll.is_some() {
+            return self.new_poll(ui, l, with);
+        }
+        if let Some(a) = self.answer.clone() {
+            ui.horizontal(|ui| {
+                if ui.button("Annulla").clicked() {
+                    if matches!(a, Answer::Edit(_)) {
+                        self.drafts.remove(with);
+                    }
+                    self.answer = None;
+                }
+                let t = match &a {
+                    Answer::Reply(_, of) => format!("Rispondi a: {of}"),
+                    Answer::Edit(_) => "Stai correggendo un messaggio".into(),
+                };
+                ui.add(egui::Label::new(RichText::new(t).weak()).truncate());
+            });
+        }
+        let draft = self.drafts.entry(with.into()).or_default();
+        // Chi si può nominare con quello che si sta scrivendo.
+        let word = draft.rfind('@').map(|i| (i, draft[i + 1..].to_lowercase()));
+        if let Some((i, w)) = word.filter(|(_, w)| !w.contains(['\n', ' ']) && w.chars().count() < 30) {
+            let me = s.me.as_ref().map_or("", |m| &*m.tag);
+            let all = s.contacts.iter().filter(|c| c.tag != me).map(|c| c.name.as_str()).chain(["tutti"]);
+            let found: Vec<&str> = all.filter(|n| n.to_lowercase().starts_with(&w)).take(5).collect();
+            ui.horizontal_wrapped(|ui| {
+                for n in found {
+                    if ui.small_button(format!("@{n}")).clicked() {
+                        draft.truncate(i);
+                        *draft += &format!("@{n} ");
+                    }
+                }
+            });
+        }
+        let look = parts::look(&ctx);
+        let id = egui::Id::unique(("messaggio", with));
+        let keys = if look.enter { egui::Modifiers::NONE } else { egui::Modifiers::COMMAND };
+        let enter = ctx.memory(|m| m.has_focus(id)) && ctx.input_mut(|i| i.consume_key(keys, egui::Key::Enter));
         let edit = egui::TextEdit::multiline(draft).id(id).desired_rows(2).char_limit(MAX_MESSAGE_CHARS);
-        ui.add(edit.hint_text("Scrivi un messaggio").desired_width(f32::INFINITY));
+        let r = ui.add(edit.hint_text("Scrivi un messaggio, @ per nominare").desired_width(f32::INFINITY));
+        if r.changed() && !draft.is_empty() && self.typed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            self.typed = Some(Instant::now());
+            l.ask(Ask::Typing { to: with.into() });
+        }
         let mut send = enter;
         ui.horizontal(|ui| {
-            send |= ui.add_enabled(!draft.trim().is_empty(), primary(ui, "Invia")).clicked();
+            let edit = matches!(self.answer, Some(Answer::Edit(_)));
+            send |= ui
+                .add_enabled(!draft.trim().is_empty(), primary(ui, if edit { "Correggi" } else { "Invia" }))
+                .clicked();
             ui.menu_button("Emoji", |ui| {
                 if let Some(e) = emoji(ui) {
                     draft.push_str(e);
@@ -245,10 +682,57 @@ impl Talk {
                     ctx.request_repaint();
                 });
             }
+            if ui.button("Sondaggio").clicked() {
+                self.poll = Some((String::new(), vec![String::new(); 2], false));
+            }
         });
-        if send && !draft.trim().is_empty() {
-            let text = std::mem::take(draft).trim().to_string();
-            l.say(with, Body::Text { text });
+        if !send || draft.trim().is_empty() {
+            return;
+        }
+        let text = draft.trim().to_string();
+        let mentions = chat::mentions(&text, &s.contacts);
+        let body = match &self.answer {
+            Some(Answer::Edit(to)) => Body::Edit { to: to.clone(), text },
+            Some(Answer::Reply(to, _)) => Body::Text { text, reply: Some(to.clone()), mentions },
+            None => Body::Text { text, reply: None, mentions },
+        };
+        match l.say(with, body) {
+            // Se non parte, quello che si è scritto resta lì.
+            Err(e) => self.error = Some(e),
+            Ok(()) => {
+                draft.clear();
+                (self.answer, self.typed) = (None, None);
+            }
+        }
+    }
+
+    fn new_poll(&mut self, ui: &mut egui::Ui, l: &Lobby, with: &str) {
+        let Some((question, options, many)) = &mut self.poll else { return };
+        let label = ui.weak("Domanda");
+        ui.add(egui::TextEdit::singleline(question).char_limit(200).desired_width(f32::INFINITY)).labelled_by(label.id);
+        for (i, o) in options.iter_mut().enumerate() {
+            let hint = egui::TextEdit::singleline(o).char_limit(200).hint_text(format!("Risposta {}", i + 1));
+            ui.add(hint.desired_width(f32::INFINITY));
+        }
+        // Un campo vuoto in più, finché servono.
+        if options.len() < 10 && options.iter().all(|o| !o.trim().is_empty()) {
+            options.push(String::new());
+        }
+        ui.checkbox(many, "Si può scegliere più di una risposta");
+        let full: Vec<String> = options.iter().map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
+        let ready = !question.trim().is_empty() && full.len() > 1;
+        let (mut send, mut close) = (false, false);
+        ui.horizontal(|ui| {
+            send = ui.add_enabled(ready, primary(ui, "Manda sondaggio")).clicked();
+            close = ui.button("Lascia stare").clicked();
+        });
+        if send {
+            let body = Body::Poll { question: question.trim().into(), options: full, many: *many };
+            self.error = l.say(with, body).err();
+            close = self.error.is_none();
+        }
+        if close {
+            self.poll = None;
         }
     }
 }
@@ -270,37 +754,149 @@ fn emoji(ui: &mut egui::Ui) -> Option<&'static str> {
     found
 }
 
-fn bubble(
-    ui: &mut egui::Ui,
-    m: &Message,
-    with: &str,
-    me: &str,
-    names: &HashMap<String, String>,
-    act: &mut Option<Act>,
-) {
-    let fill = if m.mine { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color };
-    egui::Frame::new().fill(fill).corner_radius(8).inner_margin(8).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 4.0;
+struct Bubble<'a> {
+    m: &'a Message,
+    with: &'a str,
+    me: &'a str,
+    names: &'a HashMap<String, String>,
+    look: &'a video::look::Look,
+    /// Subito dopo un altro della stessa persona.
+    same: bool,
+    /// Il messaggio a cui risponde: chi e cosa, se si sa ancora.
+    quote: Option<(String, Option<(String, String)>)>,
+    /// A chi si può inoltrare.
+    to: &'a [(&'a str, &'a str)],
+    sealed: bool,
+}
+
+impl Bubble<'_> {
+    fn show(&self, ui: &mut egui::Ui, act: &mut Option<Act>) -> egui::Response {
+        let (m, c) = (self.m, parts::colors(ui));
+        let faces = self.look.shows(Part::Avatars) && !m.mine;
+        let bubbles = self.look.shape == Shape::Bubbles;
+        let gap = if faces { 44.0 } else { 0.0 };
+        let room = ui.available_width() - gap;
+        let width = if bubbles { self.width(ui, (room * 0.8).max(room.min(260.0))) } else { room };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if faces {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                if !self.same {
+                    parts::avatar(ui.painter(), r.center(), 32.0, &m.from.tag, &m.from.name, None, &c);
+                }
+            } else if bubbles && m.mine {
+                ui.add_space((room - width - 8.0).max(0.0));
+            }
+            let fill = match (bubbles, m.mine) {
+                (false, _) => Color32::TRANSPARENT,
+                (_, true) => parts::rgb(c.accent).gamma_multiply(0.2),
+                _ => parts::rgb(c.card),
+            };
+            let called = m.names_me(self.me);
+            let edge = egui::Stroke::new(if called { 1.5 } else { 0.0 }, parts::rgb(c.accent));
+            let pad = if bubbles { egui::Margin::symmetric(10, 7) } else { egui::Margin::symmetric(0, 2) };
+            egui::Frame::new().fill(fill).stroke(edge).corner_radius(10).inner_margin(pad).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((width - pad.sum().x).max(80.0));
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    self.inside(ui, act);
+                });
+            });
+        })
+        .response
+    }
+
+    /// Quanto serve al testo, senza occupare tutta la riga per un "ok".
+    fn width(&self, ui: &egui::Ui, max: f32) -> f32 {
+        let Content::Text(t) = &self.m.content else { return max.min(420.0) };
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let long = t.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+        (long * ui.fonts_mut(|f| f.glyph_width(&font, 'n')) + 34.0).clamp(max.min(300.0), max)
+    }
+
+    fn inside(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
+        let m = self.m;
         ui.horizontal_wrapped(|ui| {
-            ui.strong(if m.mine { "Tu" } else { &m.from.name });
-            ui.weak(when(m.at));
-            if m.mine {
-                let tick = match m.tick {
-                    Tick::Waiting => "in attesa",
-                    Tick::Sent => "inviato",
-                    Tick::Arrived if with != EVERYONE => "arrivato",
-                    Tick::Read if with != EVERYONE => "letto",
-                    _ => "inviato",
-                };
-                ui.weak(tick);
+            if !self.same {
+                ui.strong(if m.mine { "Tu" } else { &m.from.name });
+            }
+            let mut info = vec![hour(m.at, self.look.clock)];
+            if m.edited {
+                info.push("corretto".into());
+            }
+            if m.mine && self.look.shows(Part::Ticks) && m.content != Content::Gone {
+                // In tanti non si sa di ognuno.
+                let many = self.with == EVERYONE || is_group(self.with);
+                info.push(if many { m.tick.min_sent() } else { m.tick }.label().into());
+            }
+            if self.sealed && !m.sealed && m.content != Content::Gone {
+                info.push("in chiaro".into());
+            }
+            ui.weak(RichText::new(info.join(" · ")).small());
+            if !matches!(m.content, Content::Gone) {
+                ui.menu_button(RichText::new("•••").small(), |ui| self.menu(ui, act)).response.on_hover_text("Altro");
             }
         });
+        if let Some((id, of)) = &self.quote {
+            let t = of.as_ref().map_or("messaggio che qui non c'è".into(), |(w, t)| format!("{w}: {t}"));
+            let r = ui.add(egui::Button::new(RichText::new(format!("| {t}")).weak()).frame(false).truncate());
+            if r.clicked() && of.is_some() {
+                *act = Some(Act::Jump(id.clone()));
+            }
+        }
+        self.content(ui, act);
+        if let Some(e) = &m.error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Non inviato: {e}"));
+                if ui.button("Riprova").clicked() {
+                    *act = Some(Act::Retry(m.id.clone()));
+                }
+            });
+        }
+        if m.reactions.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (e, who) in chat::reactions(m, self.names) {
+                let mine = m.reactions.get(self.me) == Some(&e);
+                let r = ui.selectable_label(mine, format!("{e} {}", who.len())).on_hover_text(who.join(", "));
+                if r.clicked() {
+                    *act = Some(Act::React(m.id.clone(), if mine { String::new() } else { e }));
+                }
+            }
+        });
+    }
+
+    fn content(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
+        let m = self.m;
         match &m.content {
-            Content::Text(t) => drop(ui.add(egui::Label::new(t).selectable(true).wrap())),
-            Content::File { name, size: n, path } => {
+            Content::Text(t) => text(ui, t),
+            Content::Gone => drop(ui.weak("Messaggio eliminato")),
+            Content::Locked(why) => drop(ui.weak(format!("Messaggio cifrato: {why}"))),
+            Content::Poll { question, options, many } => {
+                ui.strong(question);
+                let mine = m.votes.get(self.me).cloned().unwrap_or_default();
+                let total = m.votes.values().filter(|v| !v.is_empty()).count();
+                for (i, o) in options.iter().enumerate() {
+                    let i = i as u8;
+                    let (on, n) = (mine.contains(&i), m.count(i));
+                    if ui.selectable_label(on, format!("{o} ({n})")).clicked() {
+                        let mut picks = if *many { mine.clone() } else { Vec::new() };
+                        picks.retain(|p| *p != i);
+                        if !on {
+                            picks.push(i);
+                        }
+                        *act = Some(Act::Vote(m.id.clone(), picks));
+                    }
+                    let part = if total > 0 { n as f32 / total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(part).desired_height(5.0));
+                }
+                let more = if *many { ", anche più di una risposta" } else { "" };
+                ui.weak(format!("{total} hanno risposto{more}"));
+            }
+            Content::File { name, size, path, .. } => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{name} ({})", size(*n)));
+                    ui.label(format!("{name} ({})", chat::size(*size)));
                     match path {
                         Some(p) if p.is_file() => {
                             // Un programma ricevuto non parte con un clic distratto.
@@ -312,32 +908,80 @@ fn bubble(
                             }
                         }
                         Some(_) => drop(ui.weak("non c'è più")),
-                        None => drop(ui.weak("in arrivo…")),
+                        None if ui.button("Scarica").clicked() => *act = Some(Act::Fetch(m.id.clone())),
+                        None => {}
                     }
                 });
             }
         }
-        if let Some(e) = &m.error {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Non inviato: {e}"));
-                if ui.button("Riprova").clicked() {
-                    *act = Some(Act::Retry(m.id.clone()));
+    }
+
+    fn menu(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
+        let m = self.m;
+        if self.look.shows(Part::Quick) {
+            ui.horizontal(|ui| {
+                for e in QUICK {
+                    if ui.add(egui::Button::new(RichText::new(e).size(18.0)).frame(false)).clicked() {
+                        *act = Some(Act::React(m.id.clone(), e.into()));
+                        ui.close();
+                    }
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            for (e, who) in chat::reactions(m, names) {
-                let mine = m.reactions.get(me) == Some(&e);
-                let r = ui.selectable_label(mine, format!("{e} {}", who.len())).on_hover_text(who.join(", "));
-                if r.clicked() {
-                    *act = Some(Act::React(m.id.clone(), if mine { String::new() } else { e }));
-                }
+        ui.menu_button("Reagisci", |ui| {
+            if let Some(e) = emoji(ui) {
+                *act = Some(Act::React(m.id.clone(), e.into()));
             }
-            ui.menu_button(RichText::new("Reagisci").small(), |ui| {
-                if let Some(e) = emoji(ui) {
-                    *act = Some(Act::React(m.id.clone(), e.into()));
-                }
-            });
         });
+        let mut pick = |ui: &mut egui::Ui, name: &str, a: Act| {
+            if ui.button(name).clicked() {
+                *act = Some(a);
+                ui.close();
+            }
+        };
+        pick(ui, "Rispondi", Act::Answer(Answer::Reply(m.id.clone(), m.preview()), None));
+        let to = !m.pinned;
+        pick(ui, if to { "Fissa in alto" } else { "Togli dai fissati" }, Act::Pin(m.id.clone(), to));
+        if let Content::Text(t) = &m.content {
+            if ui.button("Copia").clicked() {
+                ui.ctx().copy_text(t.clone());
+                ui.close();
+            }
+            ui.menu_button("Inoltra a", |ui| {
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (tag, name) in self.to {
+                        pick(ui, name, Act::Forward(tag.to_string(), t.clone()));
+                    }
+                });
+            });
+            if m.mine {
+                pick(ui, "Correggi", Act::Answer(Answer::Edit(m.id.clone()), Some(t.clone())));
+            }
+        }
+        if m.mine {
+            pick(ui, "Elimina per tutti", Act::Delete(m.id.clone()));
+        }
+    }
+}
+
+/// Testo con i link che si aprono.
+fn text(ui: &mut egui::Ui, t: &str) {
+    if !t.contains("://") {
+        ui.add(egui::Label::new(t).selectable(true).wrap());
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for w in t.split_inclusive(char::is_whitespace) {
+            let u = w.trim();
+            // Solo pagine web: altri indirizzi potrebbero avviare programmi.
+            match u.starts_with("https://") || u.starts_with("http://") {
+                true => {
+                    ui.hyperlink(u);
+                    ui.label(" ");
+                }
+                false => drop(ui.label(w)),
+            }
+        }
     });
 }

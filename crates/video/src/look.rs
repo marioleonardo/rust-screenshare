@@ -1,0 +1,314 @@
+//! L'aspetto, uguale nell'app e nel browser: colori, icone, cosa mostrare.
+
+use serde::{Deserialize, Serialize};
+
+macro_rules! choices {
+    ($(#[$m:meta])* $name:ident { $($v:ident = $label:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { #[default] $($v),+ }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$v),+];
+
+            pub fn label(self) -> &'static str {
+                match self { $($name::$v => $label),+ }
+            }
+        }
+    };
+}
+
+choices!(Theme { System = "Come il sistema", Light = "Chiaro", Dark = "Scuro" });
+choices!(Accent { Blue = "Blu", Violet = "Viola", Green = "Verde", Orange = "Arancio", Pink = "Rosa", Gray = "Grigio" });
+choices!(Density { Normal = "Normale", Airy = "Ariosa", Compact = "Compatta" });
+choices!(Shape { Bubbles = "Fumetti", Lines = "Righe" });
+choices!(Clock { Day = "24 ore", Half = "12 ore" });
+choices!(
+    /// Pezzi dell'interfaccia che si possono togliere.
+    Part {
+        Calendar = "Calendario",
+        Cast = "Trasmetti",
+        Watch = "Guarda",
+        Avatars = "Iniziali colorate",
+        Previews = "Anteprima dell'ultimo messaggio",
+        Quick = "Reazioni rapide",
+        Ticks = "Inviato, arrivato, letto",
+        Typing = "Chi sta scrivendo",
+        Labels = "Nomi sotto le icone",
+    }
+);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub theme: Theme,
+    pub accent: Accent,
+    pub density: Density,
+    pub shape: Shape,
+    pub clock: Clock,
+    /// Grandezza di tutto, in percentuale.
+    pub zoom: u32,
+    pub hidden: Vec<Part>,
+    /// Invio manda il messaggio; altrimenti va a capo e manda Ctrl+Invio.
+    pub enter: bool,
+    /// Il testo dei messaggi nelle notifiche.
+    pub preview: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look {
+            theme: Theme::default(),
+            accent: Accent::default(),
+            density: Density::default(),
+            shape: Shape::default(),
+            clock: Clock::default(),
+            zoom: 100,
+            hidden: Vec::new(),
+            enter: true,
+            preview: true,
+        }
+    }
+}
+
+impl Look {
+    pub const ZOOM: std::ops::RangeInclusive<u32> = 80..=160;
+
+    pub fn shows(&self, p: Part) -> bool {
+        !self.hidden.contains(&p)
+    }
+
+    pub fn set(&mut self, p: Part, on: bool) {
+        self.hidden.retain(|h| *h != p);
+        if !on {
+            self.hidden.push(p);
+        }
+    }
+}
+
+pub type Rgb = [u8; 3];
+
+/// I colori di un tema.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Colors {
+    pub back: Rgb,
+    pub card: Rgb,
+    /// La barra delle sezioni e l'elenco delle conversazioni.
+    pub side: Rgb,
+    pub line: Rgb,
+    pub text: Rgb,
+    pub soft: Rgb,
+    pub accent: Rgb,
+    /// Testo sopra il colore principale.
+    pub on: Rgb,
+    pub danger: Rgb,
+}
+
+impl Accent {
+    pub fn colors(self, dark: bool) -> Colors {
+        let (light, bright) = match self {
+            Accent::Blue => ([0x1f, 0x5f, 0xd0], [0x7f, 0xb0, 0xff]),
+            Accent::Violet => ([0x5b, 0x3f, 0xc4], [0xb3, 0xa1, 0xff]),
+            Accent::Green => ([0x15, 0x6f, 0x42], [0x6b, 0xd1, 0x9a]),
+            Accent::Orange => ([0xa3, 0x4a, 0x08], [0xff, 0xb0, 0x70]),
+            Accent::Pink => ([0xad, 0x25, 0x64], [0xff, 0x94, 0xbf]),
+            Accent::Gray => ([0x47, 0x51, 0x5f], [0xb6, 0xc1, 0xce]),
+        };
+        if dark {
+            Colors {
+                back: [0x14, 0x16, 0x1a],
+                card: [0x1e, 0x21, 0x27],
+                side: [0x0f, 0x11, 0x14],
+                line: [0x39, 0x3f, 0x4a],
+                text: [0xe8, 0xea, 0xed],
+                soft: [0xa3, 0xaa, 0xb5],
+                accent: bright,
+                on: [0x10, 0x16, 0x22],
+                danger: [0xb3, 0x26, 0x1e],
+            }
+        } else {
+            Colors {
+                back: [0xf5, 0xf6, 0xf8],
+                card: [0xff, 0xff, 0xff],
+                side: [0xe9, 0xeb, 0xf0],
+                line: [0xc9, 0xce, 0xd6],
+                text: [0x1b, 0x1f, 0x26],
+                soft: [0x56, 0x5e, 0x6a],
+                accent: light,
+                on: [0xff, 0xff, 0xff],
+                danger: [0xb3, 0x26, 0x1e],
+            }
+        }
+    }
+}
+
+/// Il colore delle iniziali di una persona: sempre lo stesso, leggibile sotto il bianco.
+pub fn tint(tag: &str) -> Rgb {
+    const ALL: [Rgb; 8] = [
+        [0x1f, 0x5f, 0xb0],
+        [0x5b, 0x3f, 0xb4],
+        [0x15, 0x6f, 0x42],
+        [0x9a, 0x46, 0x08],
+        [0xa3, 0x25, 0x5e],
+        [0x0f, 0x6a, 0x78],
+        [0x7a, 0x3a, 0x92],
+        [0x5a, 0x5f, 0x1c],
+    ];
+    let n = tag.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
+    ALL[n as usize % ALL.len()]
+}
+
+/// "Anna Prova" → "AP".
+pub fn initials(name: &str) -> String {
+    let mut w = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
+    let first = w.next().unwrap_or('?');
+    first.to_uppercase().chain(w.next_back().into_iter().flat_map(char::to_uppercase)).collect()
+}
+
+/// Le sezioni dell'app, nell'ordine in cui si vedono.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Team,
+    Chat,
+    Calendar,
+    Cast,
+    Watch,
+    Settings,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] = [Tab::Team, Tab::Chat, Tab::Calendar, Tab::Cast, Tab::Watch, Tab::Settings];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Team => "Team",
+            Tab::Chat => "Chat",
+            Tab::Calendar => "Calendario",
+            Tab::Cast => "Trasmetti",
+            Tab::Watch => "Guarda",
+            Tab::Settings => "Impostazioni",
+        }
+    }
+
+    pub fn shown(self, l: &Look) -> bool {
+        match self {
+            Tab::Calendar => l.shows(Part::Calendar),
+            Tab::Cast => l.shows(Part::Cast),
+            Tab::Watch => l.shows(Part::Watch),
+            _ => true,
+        }
+    }
+
+    /// Il disegno, in un quadrato di 24.
+    pub fn icon(self) -> &'static [Stroke] {
+        use Stroke::*;
+        match self {
+            Tab::Team => &[
+                Ring(9.0, 8.0, 3.5),
+                Line(&[(2.5, 20.0), (3.2, 16.6), (5.8, 14.6), (9.0, 14.0), (12.2, 14.6), (14.8, 16.6), (15.5, 20.0)]),
+                Line(&[(15.5, 4.8), (17.8, 6.0), (18.4, 8.2), (17.6, 10.4), (15.5, 11.4)]),
+                Line(&[(17.6, 14.6), (20.2, 16.6), (21.5, 20.0)]),
+            ],
+            Tab::Chat => &[
+                Line(&[
+                    (3.0, 4.0),
+                    (21.0, 4.0),
+                    (21.0, 17.0),
+                    (11.0, 17.0),
+                    (6.5, 21.0),
+                    (6.5, 17.0),
+                    (3.0, 17.0),
+                    (3.0, 4.0),
+                ]),
+                Line(&[(7.0, 8.8), (17.0, 8.8)]),
+                Line(&[(7.0, 12.4), (13.5, 12.4)]),
+            ],
+            Tab::Calendar => &[
+                Line(&[(3.5, 5.0), (20.5, 5.0), (20.5, 20.5), (3.5, 20.5), (3.5, 5.0)]),
+                Line(&[(3.5, 10.0), (20.5, 10.0)]),
+                Line(&[(8.0, 2.5), (8.0, 6.5)]),
+                Line(&[(16.0, 2.5), (16.0, 6.5)]),
+            ],
+            Tab::Cast => &[
+                Line(&[(2.5, 4.0), (21.5, 4.0), (21.5, 17.0), (2.5, 17.0), (2.5, 4.0)]),
+                Line(&[(8.0, 20.5), (16.0, 20.5)]),
+                Line(&[(12.0, 14.0), (12.0, 7.5)]),
+                Line(&[(9.0, 10.2), (12.0, 7.2), (15.0, 10.2)]),
+            ],
+            Tab::Watch => &[
+                Line(&[(2.5, 4.0), (21.5, 4.0), (21.5, 17.0), (2.5, 17.0), (2.5, 4.0)]),
+                Line(&[(8.0, 20.5), (16.0, 20.5)]),
+                Line(&[(10.0, 7.4), (10.0, 13.6), (15.0, 10.5), (10.0, 7.4)]),
+            ],
+            Tab::Settings => &[
+                Line(&[(3.0, 6.5), (12.5, 6.5)]),
+                Ring(15.0, 6.5, 2.5),
+                Line(&[(17.5, 6.5), (21.0, 6.5)]),
+                Line(&[(3.0, 17.5), (6.5, 17.5)]),
+                Ring(9.0, 17.5, 2.5),
+                Line(&[(11.5, 17.5), (21.0, 17.5)]),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stroke {
+    Line(&'static [(f32, f32)]),
+    /// Centro e raggio.
+    Ring(f32, f32, f32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Contrasto secondo le WCAG.
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let l = |c: Rgb| {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]) + 0.05
+        };
+        l(a).max(l(b)) / l(a).min(l(b))
+    }
+
+    #[test]
+    fn tutto_si_legge() {
+        for a in Accent::ALL {
+            for dark in [false, true] {
+                let c = a.colors(dark);
+                for back in [c.back, c.card, c.side] {
+                    for text in [c.text, c.soft, c.accent] {
+                        assert!(contrast(text, back) >= 4.5, "{a:?} {dark} {text:?} su {back:?}");
+                    }
+                }
+                assert!(contrast(c.on, c.accent) >= 4.5 && contrast([255; 3], c.danger) >= 4.5, "{a:?} {dark}");
+            }
+        }
+        for t in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            assert!(contrast([255; 3], tint(t)) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn preferenze_e_iniziali() {
+        let mut l = Look::default();
+        l.set(Part::Cast, false);
+        assert!(!Tab::Cast.shown(&l) && Tab::Settings.shown(&l));
+        let back: Look = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+        assert_eq!(serde_json::from_str::<Look>(r#"{"zoom":120}"#).unwrap().zoom, 120);
+        assert_eq!(
+            (initials("anna Prova").as_str(), initials("Bruno").as_str(), initials("").as_str()),
+            ("AP", "B", "?")
+        );
+    }
+}

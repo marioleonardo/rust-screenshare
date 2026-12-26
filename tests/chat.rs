@@ -91,6 +91,7 @@ async fn server() -> Server {
         smtp: Some(smtp),
         data: Some(dir.join("server")),
         max_file: 1 << 20,
+        guests: true,
         // Con AMQP_PROVA le code stanno su un RabbitMQ vero.
         amqp: std::env::var("AMQP_PROVA").ok().map(relay::Secret),
         ..Default::default()
@@ -169,7 +170,7 @@ async fn letter(ws: &mut Socket) -> (u64, Said) {
 }
 
 fn text(t: &str) -> Body {
-    Body::Text { text: t.into() }
+    Body::text(t)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -188,11 +189,11 @@ async fn messaggi_e_file_restano_sui_computer() {
     // Chi è scollegato trova tutto quando torna.
     drop(bruno);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    anna.say(&b, text("ciao 👋"));
+    anna.say(&b, text("ciao 👋")).unwrap();
     let file = std::env::temp_dir().join(format!("proj-allegato-{}.txt", std::process::id()));
     std::fs::write(&file, "contenuto").unwrap();
     anna.send_file(&b, file.clone()).unwrap();
-    anna.say(EVERYONE, text("a tutti"));
+    anna.say(EVERYONE, text("a tutti")).unwrap();
     let ticks = || {
         let all =
             anna.book(|k| k.threads().values().flat_map(|t| t.messages.iter().map(|m| m.tick)).collect::<Vec<_>>());
@@ -208,7 +209,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     let (n, id) = got
         .iter()
         .find_map(|g| match &g.1.body {
-            Body::File { file, name, size: 9 } if name.ends_with(".txt") => Some((g.0, file.clone())),
+            Body::File { file, name, size: 9, .. } if name.ends_with(".txt") => Some((g.0, file.clone())),
             _ => None,
         })
         .unwrap();
@@ -260,7 +261,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     // Bruno manda un file: si scarica da solo e il server lo dimentica.
     let r = web.post(format!("{}/team/file", s.addr)).bearer_auth(&pass).body("foto").send().await.unwrap();
     let id = r.text().await.unwrap();
-    let body = Body::File { name: "../../foto.png".into(), size: 4, file: id };
+    let body = Body::File { name: "../../foto.png".into(), size: 4, file: id, key: None };
     say(&mut bruno, Ask::Say { id: b_id("4"), to: me.tag.clone(), body }).await;
     let path = || match find(&b_id("4"))?.content {
         Content::File { path, .. } => path,

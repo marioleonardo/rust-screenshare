@@ -543,7 +543,7 @@ impl Inner {
         let short = |v: &[String]| v.len() <= 1000 && v.iter().all(|k| k.len() <= 64);
         let h = self.home(&org, &me);
         match a {
-            Ask::Prefer { mut wishes } if short(&wishes.keep) && short(&wishes.seal) => {
+            Ask::Prefer { mut wishes } if [&wishes.keep, &wishes.seal, &wishes.mute].into_iter().all(|v| short(v)) => {
                 wishes.mail = wishes.mail.filter(|_| mail && email.is_some()).map(|m| m.clamp(1, 24 * 60));
                 h.email = email.filter(|_| wishes.mail.is_some());
                 h.wishes = wishes;

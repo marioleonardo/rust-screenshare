@@ -2,7 +2,7 @@
 
 use super::wall::{question, Wall};
 use super::*;
-use crate::login::{self, Auto};
+use crate::login;
 use crate::source::Target;
 use crate::team::{self, Granted, Phase, Request, Wants};
 use std::collections::{BTreeMap, HashSet};
@@ -24,7 +24,7 @@ pub struct Squad {
     signing: Option<mpsc::Receiver<Result<(), String>>>,
     /// Provider chiesto al server.
     asking: Option<mpsc::Receiver<Result<(String, String), String>>>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     seen: HashSet<String>,
     /// Richiesta di trasmettere mandata, in attesa del permesso.
     asked: Option<(Target, Instant)>,
@@ -37,7 +37,7 @@ pub struct Squad {
     asked_at: Instant,
     alone: bool,
     alerted: usize,
-    autostart: Option<bool>,
+    pub(super) autostart: Option<bool>,
     talk: super::talk::Talk,
     agenda: super::agenda::Agenda,
     /// La chat è sullo schermo.
@@ -162,9 +162,18 @@ impl Squad {
         let p = &self.prefs;
         self.lobby = (p.signed_in && !p.server.is_empty())
             .then(|| Lobby::start(p.server.clone(), p.device.clone(), Kind::Window, waker(ctx)));
+        if let Some(l) = &self.lobby {
+            l.tune(p.sound.clone());
+        }
     }
 
-    fn save(&mut self) {
+    pub(super) fn sign_out(&mut self) {
+        login::sign_out(&self.prefs.server);
+        (self.lobby, self.wall, self.prefs.signed_in) = (None, Wall::default(), false);
+        self.save();
+    }
+
+    pub(super) fn save(&mut self) {
         if let Err(e) = self.prefs.save() {
             self.error = Some(e);
         }
@@ -218,7 +227,7 @@ impl Squad {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
         }
         if !focused || bell {
-            notes.into_iter().for_each(|(t, n)| crate::chat::notify(t, n));
+            self.prefs.hush(notes).into_iter().for_each(|(t, n)| crate::chat::notify(t, n));
         }
         if !s.meetings.is_empty() {
             // Per avvisare delle riunioni anche se non succede altro.
@@ -335,14 +344,21 @@ impl Squad {
                     if side && ui.selectable_label(self.talk.side, format!("Chat ({unread})")).clicked() {
                         self.talk.side = !self.talk.side;
                     }
+                    let up = c.people.iter().any(|p| Some(p.person) == me && p.hand);
+                    if ui.selectable_label(up, if up { "Abbassa la mano" } else { "Alza la mano" }).clicked() {
+                        l.ask(Ask::Hand { share: c.id, on: !up });
+                    }
                     if ui.add(danger("Esci dalla chiamata")).clicked() {
                         l.hang_up();
                     }
                     let mut all: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).collect();
-                    all.sort_by_key(|p| !p.mic);
+                    all.sort_by_key(|p| (!p.hand, !p.mic));
                     for p in &all {
                         let talking = super::wall::talking(&s, c.id, p.person);
                         let t = RichText::new(if p.mic { p.name.clone() } else { format!("{} (muto)", p.name) });
+                        if p.hand {
+                            ui.colored_label(accent(ui), "✋").on_hover_text(format!("{} vuole parlare", p.name));
+                        }
                         ui.label(if talking { t.color(accent(ui)).strong() } else { t });
                     }
                     if all.is_empty() {
@@ -365,7 +381,7 @@ impl Squad {
 
     pub fn chat(&mut self, ui: &mut egui::Ui) {
         match &self.lobby {
-            Some(l) => self.talk.show(ui, l, ui.available_width() < 560.0),
+            Some(l) => self.talk.show(ui, l, ui.available_width() < 600.0),
             None => drop(ui.label("Per scrivere ai colleghi entra prima nel team.")),
         }
     }
@@ -574,11 +590,6 @@ impl Squad {
             if let Some(m) = &s.me {
                 ui.weak(&m.name);
             }
-            if ui.button("Esci dal team").clicked() {
-                login::sign_out(&self.prefs.server);
-                (self.lobby, self.wall, self.prefs.signed_in) = (None, Wall::default(), false);
-                self.save();
-            }
         });
 
         let live: Vec<_> = s.shares.iter().filter(|x| Some(x.by.id) != me).collect();
@@ -620,7 +631,13 @@ impl Squad {
         let mut changed = false;
         for p in s.people.iter().filter(|p| Some(p.id) != me) {
             ui.horizontal(|ui| {
+                let card = s.card(&p.tag).cloned().unwrap_or_default();
+                let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                let dot = parts::state_color(true, card.status);
+                parts::avatar(ui.painter(), r.center(), 32.0, &p.tag, &p.name, Some(dot), &parts::colors(ui));
                 ui.label(&p.name);
+                let state = card.status.label();
+                ui.weak(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
                 let mut fav = self.prefs.favorites.contains(&p.tag);
                 if ui.checkbox(&mut fav, "preferito").changed() {
                     self.prefs.favorites.retain(|f| *f != p.tag);
@@ -635,37 +652,6 @@ impl Squad {
             ui.weak("Per ora ci sei solo tu.");
         }
 
-        ui.separator();
-        ui.strong("Quando qualcuno trasmette");
-        ui.horizontal_wrapped(|ui| {
-            for (a, name) in
-                [(Auto::Everyone, "Apri subito"), (Auto::Favorites, "Solo i preferiti"), (Auto::Never, "Non aprire")]
-            {
-                changed |= ui.selectable_value(&mut self.prefs.auto, a, name).changed();
-            }
-        });
-        changed |= ui.checkbox(&mut self.prefs.listen, "Fammi sentire subito la voce").changed();
-        ui.weak("Il tuo microfono resta chiuso finché non lo apri tu.");
-        let direct = ui.checkbox(&mut self.prefs.direct, "In due, collegati direttamente senza passare dal server");
-        if direct.on_hover_text("L'altro computer vede il tuo indirizzo di rete.").changed() {
-            changed = true;
-            crate::direct::ON.store(self.prefs.direct, std::sync::atomic::Ordering::Relaxed);
-        }
-        let mut on = *self
-            .autostart
-            .get_or_insert_with(|| crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false)));
-        if ui.checkbox(&mut on, "Resta in attesa anche a finestra chiusa, e all'avvio del computer").changed() {
-            let done = crate::agent::autostart().map(|a| if on { a.enable() } else { a.disable() });
-            match done {
-                Some(Ok(())) => {
-                    self.autostart = Some(on);
-                    if on {
-                        crate::agent::spawn();
-                    }
-                }
-                _ => self.error = Some("Non riesco a cambiare l'avvio automatico.".into()),
-            }
-        }
         if changed {
             self.save();
         }

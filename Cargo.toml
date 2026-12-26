@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 video = { path = "crates/video" }
 relay = { path = "crates/relay" }
+seal = { path = "crates/seal" }
 eframe = { version = "0.38", features = ["persistence"] }
 # Le emoji a colori del sistema, per la chat.
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }

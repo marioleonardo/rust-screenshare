@@ -3,7 +3,7 @@
 
 use crate::{Mystery, Ring};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use video::chat::{Body, Contact, Said, EVERYONE};
 
@@ -18,6 +18,15 @@ pub enum Tick {
 }
 
 impl Tick {
+    /// Dove i destinatari sono tanti si sa solo se è partito.
+    pub fn min_sent(self) -> Tick {
+        if self == Tick::Waiting {
+            self
+        } else {
+            Tick::Sent
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tick::Waiting => "in attesa",
@@ -129,6 +138,8 @@ pub struct Thread {
     pub messages: Vec<Message>,
     /// Ora dell'ultimo messaggio letto.
     pub read: u64,
+    /// Reazioni, modifiche e simili già applicate.
+    known: HashSet<String>,
     /// Riguardano messaggi non ancora visti.
     orphans: Vec<(Said, Body)>,
 }
@@ -153,6 +164,11 @@ impl Thread {
 
     pub fn find_mut(&mut self, id: &str) -> Option<&mut Message> {
         self.messages.iter_mut().rev().find(|m| m.id == id)
+    }
+
+    /// È già passato di qui.
+    pub fn knows(&self, id: &str) -> bool {
+        self.known.contains(id) || self.find(id).is_some()
     }
 
     /// Da leggere: numeri di cui avvisare chi li ha scritti, e fin dove si è letto.
@@ -191,6 +207,7 @@ impl Thread {
             Err(Mystery::Broken(e)) => (Body::text(""), Some(e)),
         };
         if let Some(to) = body.target() {
+            self.known.insert(said.id.clone());
             return match self.messages.iter().rposition(|m| m.id == to) {
                 Some(i) => touch(&mut self.messages[i], &said, &body),
                 None if self.orphans.len() < 5000 => self.orphans.push((said, body)),

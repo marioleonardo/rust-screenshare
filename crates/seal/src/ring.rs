@@ -3,7 +3,8 @@
 
 use crate::{compare, open, seal, Keys, Result, Seen};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use video::chat::{is_group, Body, Office, Said, EVERYONE};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -18,6 +19,9 @@ pub struct Ring {
     sealed: BTreeSet<String>,
     #[serde(skip)]
     keys: Option<Keys>,
+    /// Messaggi già aperti: rileggere una conversazione lunga non deve rifare tutti i conti.
+    #[serde(skip)]
+    opened: RefCell<HashMap<String, Body>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,11 +57,13 @@ impl Ring {
 
     /// Il codice è scritto bene e adesso si usa.
     pub fn unlock(&mut self, code: &str) -> bool {
+        self.opened.take();
         self.keys = Keys::from_code(code);
         self.keys.is_some()
     }
 
     pub fn lock(&mut self) {
+        self.opened.take();
         self.keys = None;
     }
 
@@ -179,6 +185,10 @@ impl Ring {
         let keys = self.keys.as_ref().ok_or(Mystery::NoKey)?;
         let from = &said.from.tag;
         let context = context(from, &said.to, &said.id);
+        let mark = format!("{context}\n{}\n{}", s.sign, s.key);
+        if let Some(b) = self.opened.borrow().get(&mark) {
+            return Ok(b.clone());
+        }
         let own = if *from == self.me { self.public() } else { None };
         // Anche con le chiavi di prima: servono per rileggere il passato.
         let known = self.known.get(from).into_iter().flatten().rev().cloned();
@@ -193,7 +203,15 @@ impl Ring {
                         && body.file() == s.file.as_deref()
                         && body.letter() == s.letter;
                     let odd = matches!(body, Body::Sealed(_) | Body::Seen { .. });
-                    return if same && !odd { Ok(body) } else { Err(Mystery::Broken("messaggio non valido".into())) };
+                    if !same || odd {
+                        return Err(Mystery::Broken("messaggio non valido".into()));
+                    }
+                    let mut all = self.opened.borrow_mut();
+                    if all.len() > 50_000 {
+                        all.clear();
+                    }
+                    all.insert(mark, body.clone());
+                    return Ok(body);
                 }
                 Err(e) => last = e,
             }

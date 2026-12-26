@@ -5,6 +5,7 @@ pub mod chat;
 mod ffmpeg;
 #[cfg(feature = "native")]
 mod h264;
+pub mod look;
 mod mjpeg;
 mod params;
 pub mod proto;

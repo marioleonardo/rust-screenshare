@@ -181,6 +181,8 @@ pub struct Wishes {
     /// Cifra tutte le conversazioni, o solo queste.
     pub seal_all: bool,
     pub seal: Vec<String>,
+    /// Conversazioni senza notifiche, salvo quando si è nominati.
+    pub mute: Vec<String>,
     /// Dopo quanti minuti avvisare per posta di un messaggio non letto.
     pub mail: Option<u32>,
 }

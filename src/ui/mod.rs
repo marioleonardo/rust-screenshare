@@ -3,7 +3,9 @@
 mod agenda;
 mod cast;
 mod home;
+mod parts;
 mod record;
+mod setup;
 mod shapes;
 mod shortcuts;
 mod talk;
@@ -21,6 +23,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use shortcuts::Shortcuts;
 use std::sync::{mpsc, Arc, OnceLock};
+use video::look::Tab;
 use video::{Frame, Params, Preset};
 
 pub use shortcuts::Action;
@@ -60,16 +63,6 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Team,
-    Chat,
-    Agenda,
-    Cast,
-    Watch,
-    Shortcuts,
-}
-
 enum Page {
     Home,
     Cast(Box<cast::View>),
@@ -94,6 +87,7 @@ pub struct App {
     watch_pin: String,
     editing: Option<Action>,
     squad: team::Squad,
+    setup: setup::Setup,
     /// Porta del relay in rete locale.
     pub port: u16,
 }
@@ -105,7 +99,6 @@ impl App {
     }
 
     pub fn with(ctx: &egui::Context, settings: Settings) -> Self {
-        theme(ctx);
         let ffmpeg = Arc::new(OnceLock::new());
         let (found, c) = (ffmpeg.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -113,6 +106,7 @@ impl App {
             c.request_repaint();
         });
         let prefs = Prefs::load();
+        parts::theme(ctx, &prefs.look);
         let mut app = App {
             settings,
             page: Page::Home,
@@ -128,6 +122,7 @@ impl App {
             watch_pin: String::new(),
             editing: None,
             squad: team::Squad::new(ctx, prefs),
+            setup: Default::default(),
             port: caster::PORT,
         };
         app.rescan(ctx);
@@ -282,6 +277,11 @@ impl eframe::App for App {
         self.squad.requests(ui, &ctx);
         let home = matches!(self.page, Page::Home) && !self.squad.watching();
         self.squad.call_bar(ui, !home);
+        if home {
+            if let Some(t) = parts::rail(ui, self.tab, self.squad.unread()) {
+                (self.tab, self.editing) = (t, None);
+            }
+        }
         self.squad.chatting = home && self.tab == Tab::Chat;
         if matches!(self.page, Page::Cast(_)) {
             // Mentre si trasmette, gli schermi degli altri stanno in una finestra a parte.
@@ -370,7 +370,7 @@ fn accent(ui: &egui::Ui) -> Color32 {
 }
 
 fn primary(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
-    let on = if ui.visuals().dark_mode { Color32::from_rgb(0x0d, 0x1b, 0x33) } else { Color32::WHITE };
+    let on = parts::rgb(parts::colors(ui).on);
     egui::Button::new(RichText::new(text).color(on).strong()).fill(accent(ui))
 }
 
@@ -386,46 +386,5 @@ fn alert(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new().fill(RED).corner_radius(8).inner_margin(10).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(text).color(Color32::WHITE));
-    });
-}
-
-fn theme(ctx: &egui::Context) {
-    ctx.set_visuals_of(egui::Theme::Dark, {
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = Color32::from_rgb(0x14, 0x16, 0x1a);
-        v.extreme_bg_color = Color32::from_rgb(0x1e, 0x21, 0x27);
-        v.text_edit_bg_color = Some(v.panel_fill);
-        v.hyperlink_color = Color32::from_rgb(0x7f, 0xb0, 0xff);
-        v.override_text_color = Some(Color32::from_rgb(0xe8, 0xea, 0xed));
-        v.weak_text_color = Some(Color32::from_rgb(0xa3, 0xaa, 0xb5));
-        v
-    });
-    ctx.set_visuals_of(egui::Theme::Light, {
-        let mut v = egui::Visuals::light();
-        v.panel_fill = Color32::from_rgb(0xf5, 0xf6, 0xf8);
-        v.extreme_bg_color = Color32::WHITE;
-        v.text_edit_bg_color = Some(v.panel_fill);
-        v.hyperlink_color = Color32::from_rgb(0x1f, 0x5f, 0xd0);
-        v.override_text_color = Some(Color32::from_rgb(0x1b, 0x1f, 0x26));
-        v.weak_text_color = Some(Color32::from_rgb(0x56, 0x5e, 0x6a));
-        v
-    });
-    ctx.all_styles_mut(|s| {
-        use egui::{FontFamily::Proportional, FontId, TextStyle::*};
-        s.text_styles.insert(Heading, FontId::new(24.0, Proportional));
-        s.text_styles.insert(Body, FontId::new(15.0, Proportional));
-        s.text_styles.insert(Button, FontId::new(15.0, Proportional));
-        s.text_styles.insert(Small, FontId::new(13.0, Proportional));
-        s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-        s.spacing.button_padding = egui::vec2(14.0, 8.0);
-        s.spacing.interact_size.y = 36.0;
-        s.spacing.combo_width = 260.0;
-        s.spacing.slider_width = 200.0;
-        let v = &mut s.visuals;
-        v.selection.bg_fill = v.hyperlink_color.gamma_multiply(0.35);
-        v.selection.stroke.color = v.override_text_color.unwrap_or(v.selection.stroke.color);
-        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-            w.corner_radius = 8.into();
-        }
     });
 }
