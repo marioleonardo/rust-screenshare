@@ -11,14 +11,19 @@ mod post;
 mod room;
 mod session;
 mod team;
+pub mod tls;
 mod web;
 
 pub use tokio_tungstenite;
 
-use axum::extract::{connect_info::ConnectInfo, ws::WebSocketUpgrade, Query, State};
+use axum::extract::{
+    connect_info::{ConnectInfo, Connected},
+    ws::WebSocketUpgrade,
+    Query, State,
+};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::serve::ListenerExt;
+use axum::serve::{IncomingStream, Listener};
 use axum::{body::Body, extract::DefaultBodyLimit, extract::Path, routing::get, routing::post, Router};
 use room::Rooms;
 use std::future::Future;
@@ -26,7 +31,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 /// Contiene una password: non si stampa.
 #[derive(Clone)]
@@ -77,6 +82,8 @@ pub struct Config {
     pub smtp: Option<Smtp>,
     /// Peso massimo di un file nella chat.
     pub max_file: u64,
+    /// Senza, HTTP in chiaro.
+    pub tls: Option<tls::Files>,
 }
 
 impl Default for Config {
@@ -97,6 +104,7 @@ impl Default for Config {
             amqp: None,
             smtp: None,
             max_file: 100 << 20,
+            tls: None,
         }
     }
 }
@@ -192,7 +200,7 @@ async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Pat
 
 async fn join_team(
     ws: WebSocketUpgrade,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(Peer(addr)): ConnectInfo<Peer>,
     headers: HeaderMap,
     State(app): State<Arc<App>>,
 ) -> Response {
@@ -214,7 +222,7 @@ struct As {
 async fn upgrade(
     ws: WebSocketUpgrade,
     Query(q): Query<As>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(Peer(addr)): ConnectInfo<Peer>,
     headers: HeaderMap,
     State(app): State<Arc<App>>,
 ) -> Response {
@@ -243,18 +251,51 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
     )
 }
 
-/// Serve finché `stop` non termina; al ritorno la porta è di nuovo libera.
-pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output = ()>) -> std::io::Result<()> {
-    let at = listener.local_addr()?;
-    let listener = listener.tap_io(|tcp| {
+/// L'indirizzo di chi si collega, con o senza TLS.
+#[derive(Clone, Copy)]
+struct Peer(SocketAddr);
+
+impl Connected<IncomingStream<'_, Tuned>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, Tuned>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+impl Connected<IncomingStream<'_, tls::Tls<Tuned>>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, tls::Tls<Tuned>>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+/// Connessioni regolate per il video: subito in viaggio, e poca coda.
+struct Tuned(TcpListener);
+
+impl Listener for Tuned {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+        // Quello di axum: sugli errori aspetta e riprova.
+        let (tcp, addr) = Listener::accept(&mut self.0).await;
         let _ = tcp.set_nodelay(true);
         // Un buffer enorme nasconderebbe il ritardo degli spettatori lenti.
-        let s = socket2::SockRef::from(&*tcp);
+        let s = socket2::SockRef::from(&tcp);
         let _ = s.set_send_buffer_size(512 * 1024);
         // Nel kernel resta poco da spedire: chi è lento salta fotogrammi invece di vederli tardi.
         #[cfg(target_os = "linux")]
         let _ = s.set_tcp_notsent_lowat(32 * 1024);
-    });
+        (tcp, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// Serve finché `stop` non termina; al ritorno la porta è di nuovo libera.
+pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output = ()>) -> std::io::Result<()> {
+    let at = listener.local_addr()?;
+    let listener = Tuned(listener);
     let mut cfg = cfg;
     let mut udp = Vec::new();
     if cfg.direct && cfg.stun.is_empty() {
@@ -266,9 +307,16 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
             }
         }
     }
-    let service = router(cfg).into_make_service_with_connect_info::<SocketAddr>();
+    let files = cfg.tls.take();
+    let service = router(cfg).into_make_service_with_connect_info::<Peer>();
+    let serve = async {
+        match files {
+            Some(files) => axum::serve(tls::Tls::new(listener, files)?, service).await,
+            None => axum::serve(listener, service).await,
+        }
+    };
     tokio::select! {
-        r = async { axum::serve(listener, service).await } => r,
+        r = serve => r,
         _ = where_am_i(udp) => Ok(()),
         _ = stop => Ok(()),
     }
