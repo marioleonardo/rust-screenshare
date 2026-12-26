@@ -10,7 +10,4 @@
 | Organizzazioni con amministratore, collegate a Zitadel | fatto | fatto |
 | Riassunto della riunione sul proprio computer | fatto | solo app |
 
-Prima di usarla sul serio:
-
-- far controllare a qualcuno di esterno la cifratura e la gestione delle organizzazioni
-- provare voce, webcam e notifiche su Windows e macOS veri
+Quello che resta da fare e le idee sono in [BACKLOG.md](BACKLOG.md).
