@@ -17,6 +17,8 @@ pub mod speech;
 pub mod team;
 pub mod ui;
 pub mod voice;
+#[cfg(windows)]
+mod wgc;
 
 /// Avvisa l'interfaccia che c'è qualcosa di nuovo da mostrare.
 pub type Notify = std::sync::Arc<dyn Fn() + Send + Sync>;

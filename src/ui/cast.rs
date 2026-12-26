@@ -221,6 +221,7 @@ impl View {
                 ("Immagine", format!("{}×{}", s.preview.width, s.preview.height)),
                 ("Fotogrammi", format!("{:.0} al secondo", s.rates.fps)),
                 ("Banda", format!("{:.2} Mbps", s.rates.mbps)),
+                ("Cattura", format!("{}, {:.1} ms", s.capture.0, s.capture.1)),
                 ("Compressione", format!("{:.1} ms", s.encode_ms)),
                 ("Saltati", s.skipped.to_string()),
             ] {

@@ -50,8 +50,37 @@ pub fn list() -> Vec<Choice> {
     out
 }
 
+/// Come si catturano schermi e finestre su Windows, dal più rapido al più lento.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Method {
+    Duplication,
+    Graphics,
+    Gdi,
+}
+
+#[cfg(windows)]
+impl Method {
+    pub const ALL: [Method; 3] = [Method::Duplication, Method::Graphics, Method::Gdi];
+}
+
+#[cfg(windows)]
+enum Shown {
+    Monitor(Monitor),
+    Window(Window),
+}
+
 enum Kind {
-    Stream { recorder: VideoRecorder, frames: FrameReceiver, monitor: Monitor },
+    #[cfg(windows)]
+    Graphics(Box<crate::wgc::Wgc>, Option<Frame>, Shown),
+    /// Windows ha interrotto la cattura (blocco schermo, richiesta di amministratore...): da quando, e ultimo tentativo.
+    #[cfg(windows)]
+    Lost(Instant, Instant),
+    Stream {
+        recorder: VideoRecorder,
+        frames: FrameReceiver,
+        monitor: Monitor,
+    },
     Shot(Monitor),
     Window(Window),
     Camera(Camera, u64),
@@ -68,6 +97,10 @@ fn refused(e: xcap::XCapError) -> String {
 }
 
 pub struct Source {
+    #[cfg(windows)]
+    target: Target,
+    #[cfg(windows)]
+    fps: u32,
     kind: Kind,
     clean: Frame,
     pointer: Option<(i32, i32)>,
@@ -80,30 +113,106 @@ pub struct Source {
 #[cfg(target_os = "linux")]
 const RECHECK: Duration = Duration::from_secs(2);
 
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use crate::wgc::Wgc;
+
+    /// Un metodo vale solo se dà davvero un'immagine entro questo tempo.
+    const FIRST: Duration = Duration::from_secs(1);
+
+    fn graphics(made: windows::core::Result<Wgc>, shown: Shown) -> Result<Kind, String> {
+        let mut wgc = made.map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        while start.elapsed() < FIRST {
+            if let Some(f) = wgc.next().map_err(|e| e.to_string())? {
+                return Ok(Kind::Graphics(Box::new(wgc), Some(f), shown));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("nessuna immagine".into())
+    }
+
+    fn monitor(m: Monitor, id: u32, fps: u32, method: Method) -> Result<Kind, String> {
+        match method {
+            Method::Duplication => {
+                let options = xcap::VideoRecorderOptions::default().fps(fps);
+                let (recorder, frames) = m.video_recorder_with_options(options).map_err(|e| e.to_string())?;
+                recorder.start().map_err(|e| e.to_string())?;
+                Ok(Kind::Stream { recorder, frames, monitor: m })
+            }
+            Method::Graphics => graphics(Wgc::monitor(id), Shown::Monitor(m)),
+            Method::Gdi => m.capture_image().map(|_| Kind::Shot(m)).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn open(target: Target, fps: u32, methods: &[Method]) -> Result<Kind, String> {
+        let mut errors = vec![];
+        for &method in methods {
+            let kind = match target {
+                Target::Monitor(id) => monitor(find_monitor(id)?, id, fps, method),
+                Target::Window(id) => match method {
+                    Method::Duplication => continue,
+                    Method::Graphics => graphics(Wgc::window(id), Shown::Window(find_window(id)?)),
+                    Method::Gdi => Ok(Kind::Window(find_window(id)?)),
+                },
+                _ => return Err("sorgente non valida".into()),
+            };
+            match kind {
+                Ok(k) => return Ok(k),
+                Err(e) => {
+                    log::warn!("cattura {method:?} non riuscita: {e}");
+                    errors.push(format!("{method:?}: {}", e.trim()));
+                }
+            }
+        }
+        Err(format!("cattura non riuscita ({})", errors.join("; ")))
+    }
+
+    /// Quanto insistere dopo un'interruzione.
+    pub fn patience(target: Target) -> Duration {
+        match target {
+            Target::Window(id) if find_window(id).is_err() => Duration::ZERO,
+            Target::Monitor(id) if find_monitor(id).is_err() => Duration::from_secs(10),
+            _ => Duration::from_secs(600),
+        }
+    }
+}
+
+fn find_monitor(id: u32) -> Result<Monitor, String> {
+    let all = Monitor::all().map_err(|e| format!("cattura non disponibile: {e}"))?;
+    all.into_iter().find(|m| m.id().is_ok_and(|i| i == id)).ok_or("monitor non trovato".into())
+}
+
+fn find_window(id: u32) -> Result<Window, String> {
+    let all = Window::all().map_err(|e| format!("cattura non disponibile: {e}"))?;
+    all.into_iter().find(|w| w.id().is_ok_and(|i| i == id)).ok_or("finestra chiusa".into())
+}
+
 impl Source {
-    pub fn open(target: Target, _fps: u32) -> Result<Source, String> {
+    pub fn open(target: Target, fps: u32) -> Result<Source, String> {
+        #[cfg(windows)]
+        if matches!(target, Target::Monitor(_) | Target::Window(_)) {
+            return Self::open_with(target, fps, &Method::ALL);
+        }
         let kind = match target {
             Target::Monitor(id) => {
-                let all = Monitor::all().map_err(|e| format!("cattura non disponibile: {e}"))?;
-                let m = all.into_iter().find(|m| m.id().is_ok_and(|i| i == id)).ok_or("monitor non trovato")?;
+                let m = find_monitor(id)?;
                 if polled() {
                     Kind::Shot(m)
                 } else {
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(target_os = "macos")]
                     let open = m.video_recorder_with_options(
-                        xcap::VideoRecorderOptions::default().fps(_fps).excludes_own_windows(false),
+                        xcap::VideoRecorderOptions::default().fps(fps).excludes_own_windows(false),
                     );
-                    #[cfg(not(any(windows, target_os = "macos")))]
+                    #[cfg(not(target_os = "macos"))]
                     let open = m.video_recorder();
                     let (recorder, frames) = open.map_err(refused)?;
                     recorder.start().map_err(refused)?;
                     Kind::Stream { recorder, frames, monitor: m }
                 }
             }
-            Target::Window(id) => {
-                let all = Window::all().map_err(|e| format!("cattura non disponibile: {e}"))?;
-                Kind::Window(all.into_iter().find(|w| w.id().is_ok_and(|i| i == id)).ok_or("finestra chiusa")?)
-            }
+            Target::Window(id) => Kind::Window(find_window(id)?),
             Target::Camera(i) => {
                 let all = camera::list();
                 let (id, _) = all.get(i as usize).ok_or("webcam scollegata")?;
@@ -111,12 +220,106 @@ impl Source {
             }
             Target::Test(scene) => Kind::Test(scene, 0),
         };
-        Ok(Source { kind, clean: Frame::default(), pointer: None, failures: 0, place: None })
+        Ok(Self::new(target, fps, kind))
+    }
+
+    #[cfg(windows)]
+    pub fn open_with(target: Target, fps: u32, methods: &[Method]) -> Result<Source, String> {
+        Ok(Self::new(target, fps, win::open(target, fps, methods)?))
+    }
+
+    fn new(_target: Target, _fps: u32, kind: Kind) -> Source {
+        Source {
+            #[cfg(windows)]
+            target: _target,
+            #[cfg(windows)]
+            fps: _fps,
+            kind,
+            clean: Frame::default(),
+            pointer: None,
+            failures: 0,
+            place: None,
+        }
+    }
+
+    /// Il metodo in uso, per chi trasmette.
+    pub fn describe(&self) -> &'static str {
+        match &self.kind {
+            #[cfg(windows)]
+            Kind::Graphics(..) => "Windows Graphics Capture",
+            #[cfg(windows)]
+            Kind::Lost(..) => "in attesa di Windows",
+            Kind::Stream { .. } if cfg!(windows) => "Desktop Duplication",
+            Kind::Stream { .. } => "continua",
+            Kind::Shot(_) | Kind::Window(_) if cfg!(windows) => "GDI (lenta)",
+            Kind::Shot(_) | Kind::Window(_) => "a scatti",
+            Kind::Camera(..) => "webcam",
+            Kind::Test(..) => "prova",
+        }
+    }
+
+    /// Su Windows un'interruzione non chiude la trasmissione: si riprova finché ha senso.
+    fn lost(&mut self, e: String) -> Result<Option<Frame>, String> {
+        #[cfg(windows)]
+        if matches!(self.target, Target::Monitor(_) | Target::Window(_)) {
+            log::warn!("cattura interrotta: {e}");
+            if win::patience(self.target).is_zero() {
+                return Err("finestra chiusa".into());
+            }
+            self.failures = 0;
+            self.kind = Kind::Lost(Instant::now(), Instant::now());
+            return Ok(None);
+        }
+        Err(e)
+    }
+
+    #[cfg(windows)]
+    fn retry(&mut self) -> Result<Option<Frame>, String> {
+        const EVERY: Duration = Duration::from_millis(500);
+        if let Kind::Lost(since, tried) = &mut self.kind {
+            if tried.elapsed() < EVERY {
+                return Ok(None);
+            }
+            let since = *since;
+            match win::open(self.target, self.fps, &Method::ALL) {
+                Ok(k) => self.kind = k,
+                Err(e) if since.elapsed() >= win::patience(self.target) => return Err(e),
+                Err(_) => self.kind = Kind::Lost(since, Instant::now()),
+            }
+        }
+        Ok(None)
     }
 
     /// L'immagine attuale, o None se non è cambiato nulla. Non aspetta mai oltre `wait`.
     pub fn grab(&mut self, wait: Duration) -> Result<Option<Frame>, String> {
         let fresh = match &mut self.kind {
+            #[cfg(windows)]
+            Kind::Lost(..) => return self.retry(),
+            #[cfg(windows)]
+            Kind::Graphics(wgc, first, shown) => {
+                let start = Instant::now();
+                loop {
+                    match wgc.next() {
+                        Ok(Some(f)) => {
+                            *first = None;
+                            break Some(f);
+                        }
+                        Ok(None) if first.is_some() => break first.take(),
+                        Ok(None) if start.elapsed() >= wait => {
+                            // Una finestra chiusa smette solo di mandare immagini.
+                            if matches!(shown, Shown::Window(w) if w.pid().unwrap_or(0) == 0) {
+                                return Err("finestra chiusa".into());
+                            }
+                            break None;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                        Err(e) => {
+                            let e = format!("cattura non riuscita: {e}");
+                            return self.lost(e);
+                        }
+                    }
+                }
+            }
             Kind::Stream { frames, .. } => match frames.recv_timeout(wait) {
                 Ok(mut f) => {
                     while let Ok(newer) = frames.try_recv() {
@@ -125,7 +328,7 @@ impl Source {
                     Some(Frame { width: f.width, height: f.height, rgba: f.raw })
                 }
                 Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Err("la cattura si è interrotta".into()),
+                Err(RecvTimeoutError::Disconnected) => return self.lost("la cattura si è interrotta".into()),
             },
             Kind::Camera(c, seen) => {
                 if let Some(e) = c.error() {
@@ -168,7 +371,7 @@ impl Source {
                     Err(e) => {
                         self.failures += 1;
                         if self.failures > 100 {
-                            return Err(format!("cattura non riuscita: {e}"));
+                            return self.lost(format!("cattura non riuscita: {e}"));
                         }
                         None
                     }
@@ -203,6 +406,10 @@ impl Source {
     /// Posizione del puntatore nell'immagine, dove la cattura non lo disegna da sé.
     fn pointer_position(&self) -> Option<(i32, i32)> {
         let (x, y) = match &self.kind {
+            #[cfg(windows)]
+            Kind::Graphics(_, _, Shown::Monitor(m)) => (m.x().ok()?, m.y().ok()?),
+            #[cfg(windows)]
+            Kind::Graphics(_, _, Shown::Window(w)) => (w.x().ok()?, w.y().ok()?),
             Kind::Stream { monitor, .. } if cfg!(windows) => (monitor.x().ok()?, monitor.y().ok()?),
             Kind::Shot(m) => match self.place {
                 Some(((x, y, ..), _)) => (x, y),
