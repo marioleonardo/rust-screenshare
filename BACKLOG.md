@@ -49,6 +49,19 @@ Proposte, dalla più utile. Una pagina non può sostituire l'app in attesa: tras
 
 Restano solo nell'app: farsi comandare, trasmettere con un clic dall'icona, trascrizione e riassunto.
 
+Ancora aperto: se si usa più dal telefono (prima le notifiche) o dal computer (prima la finestrella), e se nelle notifiche basta "Nuovo messaggio", senza nome né testo.
+
+## Chiamata diretta dappertutto
+
+Oggi va diretto solo il video dello schermo, in due e tra due app. Voce, webcam e browser passano sempre dal server.
+
+- **Tutto diretto in due**: schermo, voce, webcam e file.
+- **Anche dal browser**, con WebRTC: app con browser e browser con browser.
+- **In pochi**, per esempio fino a 4, da provare: ognuno manda a tutti, quindi pesa su chi trasmette. In tanti resta il server.
+- Se il diretto non riesce o cade si passa dal server da soli, senza interrompere la chiamata.
+- Si vede sempre se si è diretti o dal server. Chi non vuole mostrare il proprio indirizzo agli altri può spegnerlo.
+- Prima si misura: ritardo, CPU e quante volte riesce su rete locale, Tailscale, casa e telefono.
+
 ## Idee
 
 **Interfaccia dell'app rifatta con GPUI**, la libreria che usa [Rusty Teams](https://github.com/danieldaeschle/rusty-teams), e confronto con quella di oggi in egui. Per ora non si fa.
