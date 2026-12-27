@@ -30,7 +30,7 @@ Da decidere insieme prima di iniziare.
 - Si trasmette con un clic dal menu dell'icona, con l'ultimo schermo usato. L'icona diventa rossa. Mai senza un clic.
 - In attesa consuma quanto oggi, qualunque sia il numero di room: circa 20 MB e CPU quasi a zero.
 
-Ancora aperto: se i team possono stare in organizzazioni diverse, chi può creare room fisse, se nelle temporanee entra chi non ha un account.
+Se i team sono di aziende diverse serve la [federazione](#federazione-tra-aziende). Ancora aperto: chi può creare room fisse, se nelle temporanee entra chi non ha un account.
 
 **Chiave del server** salvata nel portachiavi del sistema, con un tasto per dimenticarla. Serve solo a chi non usa Zitadel.
 
@@ -61,6 +61,29 @@ Oggi va diretto solo il video dello schermo, in due e tra due app. Voce, webcam 
 - Se il diretto non riesce o cade si passa dal server da soli, senza interrompere la chiamata.
 - Si vede sempre se si è diretti o dal server. Chi non vuole mostrare il proprio indirizzo agli altri può spegnerlo.
 - Prima si misura: ritardo, CPU e quante volte riesce su rete locale, Tailscale, casa e telefono.
+
+## Federazione tra aziende
+
+Aziende diverse, ognuna col suo server e il suo Zitadel, che si parlano come in Teams. Si parte solo dopo dispositivi e room, e con una revisione di sicurezza.
+
+**Come funziona**
+
+- Ognuno accede solo a casa propria. I server si parlano tra loro con chiavi firmate: accessi e token non escono mai.
+- Spenta di base. Un'azienda ne invita un'altra e tutte e due devono dire sì; ognuna può interrompere quando vuole, con effetto subito.
+- Chi amministra sceglie chi può parlare con l'esterno e cosa si può fare: chat, chiamate, schermo, file, controllo remoto.
+- Una persona esterna si cerca solo con l'indirizzo completo, come `nome@azienda.it`. Le rubriche non si vedono.
+- Il primo messaggio di uno sconosciuto si accetta o si blocca. Chi è esterno ha sempre un'etichetta col nome dell'azienda.
+
+**A passi**
+
+1. Due organizzazioni sullo stesso server.
+2. Chat e presenza tra due server.
+3. Chiamate e schermo: il video passa una volta sola tra i due server.
+4. Room condivise: stanno sul server di chi le crea, e l'altra azienda aggiunge le sue persone.
+
+**Da decidere**: dove restano cronologia e file di una chat tra due aziende, e se tra aziende la cifratura completa è obbligatoria. Il controllo remoto da esterni resta spento finché non lo accende chi amministra.
+
+Per i dati personali che passano da un'azienda all'altra serve il parere di chi segue la parte legale.
 
 ## Idee
 
