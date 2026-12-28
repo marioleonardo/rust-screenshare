@@ -30,7 +30,17 @@ Da decidere insieme prima di iniziare.
 - Si trasmette con un clic dal menu dell'icona, con l'ultimo schermo usato. L'icona diventa rossa. Mai senza un clic.
 - In attesa consuma quanto oggi, qualunque sia il numero di room: circa 20 MB e CPU quasi a zero.
 
-Se i team sono di aziende diverse serve la [federazione](#federazione-tra-aziende). Ancora aperto: chi può creare room fisse, se nelle temporanee entra chi non ha un account.
+**Più server insieme**
+
+I team hanno ognuno il proprio server, quindi questo viene prima delle room e della federazione.
+
+- L'app resta collegata a più server, con un accesso per ognuno. Oggi ne tiene uno solo.
+- Chat, chiamate e trasmissioni di tutti in un posto solo, con il nome del server accanto.
+- Una sola icona e una sola finestra. Se un server non risponde, gli altri vanno avanti.
+- I dati di un server non passano mai a un altro. Si misura quanto consuma con tre server in attesa.
+- Serve un account su ogni server. Chi non ce l'ha aspetta la [federazione](#federazione-tra-aziende).
+
+Ancora aperto: chi può creare room fisse, se nelle temporanee entra chi non ha un account.
 
 **Chiave del server** salvata nel portachiavi del sistema, con un tasto per dimenticarla. Serve solo a chi non usa Zitadel.
 
@@ -76,10 +86,9 @@ Aziende diverse, ognuna col suo server e il suo Zitadel, che si parlano come in 
 
 **A passi**
 
-1. Due organizzazioni sullo stesso server.
-2. Chat e presenza tra due server.
-3. Chiamate e schermo: il video passa una volta sola tra i due server.
-4. Room condivise: stanno sul server di chi le crea, e l'altra azienda aggiunge le sue persone.
+1. Chat e presenza tra due server.
+2. Chiamate e schermo: il video passa una volta sola tra i due server.
+3. Room condivise: stanno sul server di chi le crea, e l'altra azienda aggiunge le sue persone.
 
 **Da decidere**: dove restano cronologia e file di una chat tra due aziende, e se tra aziende la cifratura completa è obbligatoria. Il controllo remoto da esterni resta spento finché non lo accende chi amministra.
 
