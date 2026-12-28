@@ -10,4 +10,4 @@
 | Organizzazioni con amministratore, collegate a Zitadel | fatto | fatto |
 | Riassunto della riunione sul proprio computer | fatto | solo app |
 
-Quello che resta da fare e le idee sono in [BACKLOG.md](BACKLOG.md).
+Quello che si fa adesso è nel [piano](BACKLOG.md), il resto tra le [idee](IDEE.md).
