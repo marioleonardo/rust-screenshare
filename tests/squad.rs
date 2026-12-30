@@ -287,8 +287,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     h.sees("Bruno Prova sta registrando");
     h.shot("registrazione");
     rt.block_on(say(&mut bruno, Ask::Recording { share: call, on: false }));
-    let stop = h.all().into_iter().find(|t| t.starts_with("Ferma registrazione")).unwrap();
-    h.click(&stop);
+    h.click_like("Ferma registrazione");
     h.sees("Salvato: chiamata-");
     rt.block_on(hear(&mut bruno, who(false)));
     h.click("Ok");
