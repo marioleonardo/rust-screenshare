@@ -123,6 +123,15 @@ L'app usa [GPUI](https://www.gpui.rs), la libreria grafica di Zed. Guardando uno
 | Testo che scorre | 126% | 77% | 191 MB | 220 MB |
 | Video in un riquadro | 129% | 75% | 190 MB | 221 MB |
 
+Un prototipo con un video a 30 fps, sulle macchine di GitHub senza scheda video dedicata:
+
+| | Fotogrammi al secondo, prima e ora | CPU | Memoria |
+|---|---|---|---|
+| Windows | 2,5 → 30 | 160% → 60% | 115 → 127 MB |
+| Mac | 29 → 27 | 28% → 16% | 139 → 148 MB |
+
+Su Mac quattro video insieme occupano circa il doppio della memoria di prima (133 → 300 MB).
+
 Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guarda, sulla stessa macchina: 70 ms di mediana, 96 ms al 90%. A 20 fotogrammi al secondo, 50 ms sono il passo della cattura.
 
 ## Rispetto agli altri
