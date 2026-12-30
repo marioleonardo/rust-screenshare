@@ -115,6 +115,14 @@ App vera su Linux, schermo 1600×1000, 4 core senza scheda video:
 | Trasmette, schermo fermo, finestra ridotta a icona | 1,5% |
 | Guarda uno schermo fermo | 0,3% |
 
+L'app usa [GPUI](https://www.gpui.rs), la libreria grafica di Zed. Guardando uno schermo 1280×720 a 30 fps, sulla stessa macchina:
+
+| | CPU prima (egui) | CPU ora | Memoria prima | Memoria ora |
+|---|---|---|---|---|
+| Si scrive | 46% | 28% | 187 MB | 217 MB |
+| Testo che scorre | 126% | 77% | 191 MB | 220 MB |
+| Video in un riquadro | 129% | 75% | 190 MB | 221 MB |
+
 Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guarda, sulla stessa macchina: 70 ms di mediana, 96 ms al 90%. A 20 fotogrammi al secondo, 50 ms sono il passo della cattura.
 
 ## Rispetto agli altri
