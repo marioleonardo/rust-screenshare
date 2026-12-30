@@ -1,23 +1,24 @@
 //! Quello che si vede in una chiamata: webcam, lavagna, stanze separate.
 
+use super::kit::{big, button, colors, danger, does, hue, person, primary, row, strong, u, weak, Shape as Look};
+use super::picture::{disc, stroke as draw, words, Area, Words};
 use super::*;
 use crate::team::State;
-use egui::{pos2, vec2, Rect, Sense, Shape, Stroke as Line};
+use gpui_kit::component::{Disableable, Sizable};
 use std::collections::HashMap;
-use std::time::Duration;
 use video::board::{Op, Stroke, COLORS, LETTERS, TALL, WIDE};
 use video::chat::Call;
-use video::look::Icon;
 use video::team::{camera_fits, Ask};
 
 #[derive(Default)]
 pub struct Stage {
-    pub cameras: Vec<(String, String)>,
     faces: HashMap<(u32, u32), Picture>,
     error: Option<String>,
     open: bool,
     color: u8,
     text: bool,
+    /// Dove sta il foglio, dall'ultimo disegno.
+    paper: std::rc::Rc<std::cell::Cell<Area>>,
     /// Il tratto che si sta facendo.
     drawing: Option<Stroke>,
     /// Appena fatto: resta finché non torna dal server.
@@ -31,34 +32,37 @@ pub struct Stage {
     places: HashMap<u32, usize>,
 }
 
-impl Stage {
-    pub fn camera(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, chosen: &Option<String>) {
+impl App {
+    pub(super) fn camera_button(&mut self, cx: &mut Cx) -> Vec<AnyElement> {
+        let Some(l) = self.squad.lobby.clone() else { return Vec::new() };
+        let s = l.state();
         let on = s.cam.is_some() && s.cam == s.call;
-        let name = if on { "Spegni webcam" } else { "Webcam" };
-        if parts::big(ui, Icon::Camera, name, on, false).clicked() {
-            self.error = None;
-            let known = |id: &&String| self.cameras.iter().any(|c| c.0 == **id);
-            match chosen.as_ref().filter(known).or(self.cameras.first().map(|c| &c.0)) {
-                _ if on => l.camera(None),
-                Some(id) => l.camera(Some(id)),
-                None => self.error = Some("Non trovo nessuna webcam collegata.".into()),
-            }
-        }
         if let Some(e) = l.mirror().and_then(|c| c.error()) {
             l.camera(None);
-            self.error = Some(e);
+            self.stage.error = Some(e);
         }
-        if let Some(e) = &self.error {
-            ui.label(e);
-        }
+        let name = if on { "Spegni webcam" } else { "Webcam" };
+        let b = big(if on { "video" } else { "video-off" }, name, on, false, cx, move |a, _, _| {
+            a.stage.error = None;
+            let known = |id: &&String| a.cameras.iter().any(|c| c.0 == **id);
+            let id = a.squad.prefs.camera.as_ref().filter(known).or(a.cameras.first().map(|c| &c.0));
+            match (&a.squad.lobby, id) {
+                (Some(l), _) if on => l.camera(None),
+                (Some(l), Some(id)) => l.camera(Some(id)),
+                _ => a.stage.error = Some("Non trovo nessuna webcam collegata.".into()),
+            }
+        });
+        let error = self.stage.error.clone().map(|e| say(e).into_any_element());
+        std::iter::once(b.into_any_element()).chain(error).collect()
     }
 
-    pub fn tools(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, c: &Call) {
-        if parts::big(ui, Icon::Board, "Lavagna", self.open, false).clicked() {
-            self.open = !self.open;
-        }
+    pub(super) fn stage_tools(&mut self, c: &Call, w: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
+        let Some(s) = self.with(|l| l.state()) else { return Vec::new() };
+        let open = self.stage.open;
+        let board = big("presentation", "Lavagna", open, false, cx, move |a, _, _| a.stage.open = !open);
+        let mut all = vec![board.into_any_element()];
         let main = c.of.unwrap_or(c.id);
-        let rooms: Vec<&Call> = s.calls.iter().filter(|x| x.of == Some(main)).collect();
+        let rooms: Vec<Call> = s.calls.iter().filter(|x| x.of == Some(main)).cloned().collect();
         let me = s.me.as_ref().map(|m| m.id);
         let gone = !s.calls.iter().filter(|x| x.id == main || x.of == Some(main)).any(|x| {
             // Chi ha cominciato è ancora qui?
@@ -66,305 +70,336 @@ impl Stage {
         });
         let leads = Some(c.by.id) == me || gone;
         if rooms.is_empty() && !leads {
-            return;
+            return all;
         }
-        let b = parts::big(ui, Icon::Rooms, "Stanze", c.of.is_some(), false);
-        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(320.0);
+        let b = big("door-open", "Stanze", c.of.is_some(), false, cx, |a, w, _| a.toggle("stanze", w));
+        let c = c.clone();
+        let pop = self.pop("stanze", b, 340.0, w, cx, move |a, w, cx| {
             if rooms.is_empty() {
-                return self.split(ui, l, c, me);
+                return a.split(&c, me, w, cx);
             }
-            ui.strong("Stanze aperte");
+            let mut list = kit::column().gap_2().child(strong("Stanze aperte"));
             let main = s.calls.iter().find(|x| x.id == main).filter(|_| c.of.is_some());
-            for r in main.into_iter().chain(rooms) {
-                ui.horizontal_wrapped(|ui| {
-                    if r.id == c.id {
-                        ui.weak("Sei qui");
-                    } else if ui.button("Entra").clicked() {
-                        l.enter(r.id);
-                    }
-                    let who: Vec<&str> = r.people.iter().map(|p| p.name.as_str()).collect();
-                    let who = if who.is_empty() { "nessuno".into() } else { who.join(", ") };
-                    ui.label(format!("{}: {who}", r.title));
-                });
+            for r in main.into_iter().chain(&rooms) {
+                let id = r.id;
+                let who: Vec<&str> = r.people.iter().map(|p| p.name.as_str()).collect();
+                let who = if who.is_empty() { "nessuno".into() } else { who.join(", ") };
+                let line = row().id(("stanza", id as usize));
+                let line = match id == c.id {
+                    true => line.child(weak("Sei qui", cx)),
+                    false => line.child(button("Entra").small().on_click(does(cx, move |a, _, _| {
+                        a.with(|l| l.enter(id));
+                        a.open = None;
+                    }))),
+                };
+                list = list.child(line.child(say(format!("{}: {who}", r.title))));
             }
-            if leads && ui.add(primary(ui, "Riporta tutti nella riunione")).clicked() {
-                l.ask(Ask::Reunite { share: c.of.unwrap_or(c.id) });
-                ui.close();
-            }
+            let share = c.of.unwrap_or(c.id);
+            list.when(leads, |d| {
+                d.child(primary("Riporta tutti nella riunione").on_click(does(cx, move |a, _, _| {
+                    a.with(|l| l.ask(Ask::Reunite { share }));
+                    a.open = None;
+                })))
+            })
         });
+        all.push(pop.into_any_element());
+        all
     }
 
-    fn split(&mut self, ui: &mut egui::Ui, l: &Lobby, c: &Call, me: Option<u32>) {
-        ui.strong("Dividi in stanze");
-        ui.weak("Ognuno va nella sua, poi li riporti tutti qui.");
-        let others: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).collect();
-        self.rooms = self.rooms.clamp(2, 20);
-        ui.horizontal(|ui| {
-            let label = ui.label("Quante");
-            ui.add(egui::DragValue::new(&mut self.rooms).range(2..=20)).labelled_by(label.id);
-        });
+    fn split(&mut self, c: &Call, me: Option<u32>, w: &mut Window, cx: &mut Cx) -> Div {
+        let others: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).cloned().collect();
+        let rooms = self.stage.rooms.clamp(2, 20);
+        self.stage.rooms = rooms;
+        let n = self.number("quante-stanze", "Quante", rooms as u32, 2..=20, w, cx, |a, v| a.stage.rooms = v as usize);
+        let mut form = kit::column().gap_2().child(strong("Dividi in stanze"));
+        form = form.child(weak("Ognuno va nella sua, poi li riporti tutti qui.", cx));
+        form = form.child(row().child(say("Quante")).child(n));
         for (i, p) in others.iter().enumerate() {
-            let place = self.places.entry(p.person).or_insert(i % self.rooms);
-            *place = (*place).min(self.rooms - 1);
-            ui.horizontal(|ui| {
-                let label = ui.label(&p.name);
-                egui::ComboBox::from_id_salt(("stanza", p.person))
-                    .width(110.0)
-                    .selected_text(format!("Stanza {}", *place + 1))
-                    .show_ui(ui, |ui| {
-                        (0..self.rooms).for_each(|r| _ = ui.selectable_value(place, r, format!("Stanza {}", r + 1)))
-                    })
-                    .response
-                    .labelled_by(label.id);
-            });
+            let place = self.stage.places.entry(p.person).or_insert(i % rooms);
+            *place = (*place).min(rooms - 1);
+            let (now, who) = (*place, p.person);
+            let one = |r: usize| {
+                kit::tick(format!("Stanza {}", r + 1), r == now, move |a, _, _| {
+                    a.stage.places.insert(who, r);
+                })
+            };
+            let pick = kit::choose("Stanza", format!("Stanza {}", now + 1), (0..rooms).map(one).collect(), cx);
+            let line = div().id(("posto", who as usize)).flex().items_center().justify_between();
+            form = form.child(line.child(say(p.name.clone())).child(pick));
         }
         if others.is_empty() {
-            ui.weak("Per ora ci sei solo tu.");
+            form = form.child(weak("Per ora ci sei solo tu.", cx));
         }
-        if ui.add_enabled(!others.is_empty(), primary(ui, "Apri le stanze")).clicked() {
-            let people = |r| others.iter().map(|p| p.person).filter(|p| self.places.get(p) == Some(&r)).collect();
-            l.ask(Ask::Rooms { share: c.id, rooms: (0..self.rooms).map(people).collect() });
-            self.places.clear();
-            ui.close();
-        }
+        let (share, all) = (c.id, others.iter().map(|p| p.person).collect::<Vec<_>>());
+        form.child(primary("Apri le stanze").disabled(others.is_empty()).on_click(does(cx, move |a, _, _| {
+            let people = |r| all.iter().copied().filter(|p| a.stage.places.get(p) == Some(&r)).collect();
+            let rooms = (0..rooms).map(people).collect();
+            a.with(|l| l.ask(Ask::Rooms { share, rooms }));
+            a.stage.places.clear();
+            a.open = None;
+        })))
     }
 
     /// Chi ha la webcam accesa, me compreso. Senza webcam non si vede niente.
-    pub fn faces(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, c: &Call, side: bool) {
+    pub(super) fn faces(&mut self, s: &State, c: &Call, side: bool, w: &mut Window, cx: &mut Cx) -> Option<Div> {
         let me = s.me.as_ref().map(|m| m.id);
         let mut all: Vec<(u32, &str)> = c.people.iter().filter(|p| p.cam).map(|p| (p.person, &*p.name)).collect();
-        self.faces.retain(|k, _| k.0 == c.id && all.iter().any(|p| p.0 == k.1));
+        self.stage.faces.retain(|k, f| {
+            let keep = k.0 == c.id && all.iter().any(|p| p.0 == k.1);
+            if !keep {
+                f.clear(w, cx);
+            }
+            keep
+        });
         if all.is_empty() {
-            return;
+            return None;
         }
         // Prima gli altri.
         all.sort_by_key(|p| Some(p.0) == me);
-        let high = ui.ctx().content_rect().height();
-        let id = if side || self.open { "volti-piccoli" } else { "volti" };
-        let size = if side || self.open { 130.0 } else { (high * 0.42).max(150.0) };
-        let back = egui::Frame::new().fill(Color32::BLACK).inner_margin(3);
-        egui::Panel::top(id).resizable(true).default_size(size).min_size(90.0).max_size(high * 0.7).frame(back).show(
-            ui,
-            |ui| {
-                let area = ui.available_rect_before_wrap();
-                for ((person, name), cell) in all.iter().zip(cells(area, all.len())) {
-                    self.face(ui, l, s, c.id, *person, name, cell, Some(*person) == me);
-                }
-                ui.allocate_rect(area, Sense::hover());
-            },
-        );
+        let size = w.viewport_size();
+        let high = if side || self.stage.open { px(140.0) } else { (size.height * 0.42).max(px(150.0)) };
+        let mut area = div().relative().flex_none().w_full().h(high).bg(black());
+        let places = cells(size.width.as_f32(), high.as_f32(), all.len());
+        for ((person, name), [x, y, wide, tall]) in all.into_iter().zip(places) {
+            let cell = div().absolute().left(px(x)).top(px(y)).w(px(wide)).h(px(tall)).p(px(3.0));
+            area = area.child(cell.child(self.face(s, c.id, person, name, tall, Some(person) == me, w, cx)));
+        }
+        Some(area)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn face(&mut self, ui: &egui::Ui, l: &Lobby, s: &State, share: u32, person: u32, name: &str, r: Rect, mine: bool) {
-        let p = ui.painter().with_clip_rect(r);
-        p.rect_filled(r, 8, Color32::from_gray(28));
-        let pic = self.faces.entry((share, person)).or_default();
+    fn face(
+        &mut self,
+        s: &State,
+        share: u32,
+        who: u32,
+        name: &str,
+        tall: f32,
+        mine: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> impl IntoElement {
+        let mirror = if mine { self.with(|l| l.mirror()).flatten() } else { None };
+        let shot = if mine { None } else { self.with(|l| l.shot(share, who)).flatten() };
+        let pic = self.stage.faces.entry((share, who)).or_default();
+        pic.mirror = mine;
         let fresh = if mine {
-            let (f, n) = l.mirror().map(|c| c.last()).unwrap_or_default();
-            f.inspect(|f| pic.update(ui.ctx(), f, n)).is_some()
+            let (f, n) = mirror.map(|c| c.last()).unwrap_or_default();
+            f.inspect(|f| pic.update(f, n, w, cx)).is_some()
         } else {
-            let shot = l.shot(share, person);
             if let Some(s) = shot.as_ref().filter(|s| pic.version != s.seq as u64 + 1 && camera_fits(&s.jpeg)) {
                 if let Ok(f) = video::jpeg(&s.jpeg) {
-                    pic.update(ui.ctx(), &f, s.seq as u64 + 1);
+                    pic.update(&f, s.seq as u64 + 1, w, cx);
                 }
             }
             shot.is_some()
         };
-        match pic.texture.as_ref().filter(|_| fresh) {
-            Some(t) => {
-                // Riempie il riquadro, tagliando i bordi.
-                let size = t.resolution_vec2();
-                let zoom = (r.width() / size.x).max(r.height() / size.y);
-                let part = r.size() / (size * zoom);
-                let mut uv = Rect::from_center_size(pos2(0.5, 0.5), part);
-                if mine {
-                    // Come allo specchio.
-                    (uv.min.x, uv.max.x) = (uv.max.x, uv.min.x);
-                }
-                p.add(egui::epaint::RectShape::filled(r, 8, Color32::WHITE).with_texture(t.id(), uv));
-            }
-            None => {
-                let tag = s.people.iter().find(|x| x.id == person).map_or(name, |x| &x.tag);
-                let size = (r.height() * 0.4).min(72.0);
-                parts::avatar(&p, r.center(), size, tag, name, None, &parts::colors(ui));
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
-            }
+        let talks = super::wall::talking(s, share, who);
+        let shown = fresh && !pic.is_empty();
+        let inside = if shown {
+            pic.filled().into_any_element()
+        } else {
+            let tag = s.people.iter().find(|x| x.id == who).map_or(name, |x| &x.tag);
+            person(tag, name, (tall * 0.4).min(72.0), None, cx).into_any_element()
+        };
+        if !shown {
+            self.later(500);
         }
-        if super::wall::talking(s, share, person) {
-            let edge = Line::new(3.0, accent(ui));
-            p.rect_stroke(r, 8, edge, egui::StrokeKind::Inside);
-        }
-        let name = if mine { "Tu" } else { name };
-        let text = p.layout_no_wrap(name.into(), egui::FontId::proportional(13.0), Color32::WHITE);
-        let at = r.left_bottom() + vec2(10.0, -10.0 - text.size().y);
-        p.rect_filled(Rect::from_min_size(at, text.size()).expand2(vec2(5.0, 2.0)), 5, Color32::from_black_alpha(170));
-        p.galley(at, text, Color32::WHITE);
         // La webcam accesa si dice anche a chi non vede lo schermo.
         let label = if mine { "La tua webcam è accesa".into() } else { format!("Webcam di {name}") };
-        let r = ui.interact(r, ui.scope_id().with(("volto", person)), Sense::hover());
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
+        let name = SharedString::from(if mine { "Tu".to_string() } else { name.to_string() });
+        let tag = div().absolute().left(px(8.0)).bottom(px(8.0)).px_2().py(px(1.0)).rounded_md().text_color(white());
+        let tag = tag.bg(black().opacity(0.65)).text_size(u(12.5)).child(name);
+        let edge = if talks { colors(cx).ok } else { transparent_black() };
+        let d = div().id(("volto", who as usize)).role(Role::Image).aria_label(label).test_support().relative();
+        let d = d.size_full().rounded_xl().overflow_hidden().bg(rgb(0x26262e)).border_2().border_color(edge);
+        d.flex().items_center().justify_center().child(inside).child(tag)
     }
 
-    pub fn drawing(&self, s: &State) -> bool {
-        self.open && s.in_call().is_some()
+    /// La lavagna è aperta.
+    pub(super) fn drawing(&self) -> bool {
+        self.stage.open && self.with(|l| l.state().in_call().is_some()).unwrap_or(false)
     }
 
-    pub fn board(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State) {
-        let Some(share) = s.call else { return };
+    pub(super) fn board(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let page = div().size_full().flex().flex_col();
+        let Some((share, s)) = self.with(|l| l.state()).and_then(|s| Some((s.call?, s))) else { return page };
         let me = s.me.as_ref().map(|m| m.id);
         let board = if s.board.0 == share { s.board.1.clone() } else { Default::default() };
-        let send = |op| l.ask(Ask::Board { share, op });
-        ui.horizontal_wrapped(|ui| {
-            for (i, (name, [r, g, b])) in COLORS.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                let on = self.color as usize == i;
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, *name));
-                ui.painter().circle_filled(rect.center(), 9.0, Color32::from_rgb(*r, *g, *b));
-                let edge = if on { Line::new(2.5, accent(ui)) } else { Line::new(1.0, Color32::from_gray(150)) };
-                ui.painter().circle_stroke(rect.center(), if on { 12.5 } else { 9.5 }, edge);
-                if resp.on_hover_text(*name).clicked() {
-                    self.color = i as u8;
-                }
+        let c = colors(cx);
+        let mut bar = row().flex_none().px_3().py_2();
+        for (i, (name, ink)) in COLORS.iter().enumerate() {
+            let on = self.stage.color as usize == i;
+            let d = div().id(*name).role(Role::Button).aria_label(*name).aria_selected(on).test_support();
+            let d = d.size(u(24.0)).rounded_full().bg(hue(*ink)).cursor_pointer().border_2();
+            let d = d.border_color(if on { c.accent } else { c.line });
+            bar = bar.child(d.on_click(does(cx, move |a, _, _| a.stage.color = i as u8)));
+        }
+        let text = self.stage.text;
+        bar = bar.child(kit::pill("Scritta", text, cx, move |a, _, _| (a.stage.text, a.stage.typing) = (!text, None)));
+        let send = move |a: &App, op: Op| {
+            a.with(|l| l.ask(Ask::Board { share, op }));
+        };
+        let mine = board.strokes.iter().any(|s| Some(s.by) == me);
+        let undo = button("Annulla l'ultimo").small().disabled(!mine);
+        bar = bar.child(undo.on_click(does(cx, move |a, _, _| send(a, Op::Undo { n: 0 }))));
+        let some = !board.strokes.is_empty();
+        if self.stage.wipe && some {
+            bar = bar
+                .child(danger("Sì, cancella per tutti").small().on_click(does(cx, move |a, _, _| {
+                    send(a, Op::Clear);
+                    a.stage.wipe = false;
+                })))
+                .child(button("No").small().on_click(does(cx, |a, _, _| a.stage.wipe = false)));
+        } else {
+            let wipe = button("Cancella tutto").small().disabled(!some);
+            bar = bar.child(wipe.on_click(does(cx, |a, _, _| a.stage.wipe = true)));
+        }
+        let picture = board.clone();
+        bar = bar.child(button("Salva").small().disabled(!some).on_click(does(cx, move |a, _, _| {
+            a.stage.saved = Some(crate::recording::folder().and_then(|d| {
+                let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S");
+                let file = d.join(format!("lavagna-{now}.svg"));
+                std::fs::write(&file, picture.svg()).map_err(|e| e.to_string())?;
+                Ok(file)
+            }));
+        })));
+        bar = bar.child(button("Chiudi lavagna").small().on_click(does(cx, |a, _, _| a.stage.open = false)));
+        let mut page = page.child(bar);
+        match self.stage.saved.clone() {
+            Some(Ok(f)) => {
+                let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let open = button("Apri").small().on_click(does(cx, move |_, _, _| drop(open::that_detached(&f))));
+                let ok = button("Ok").small().on_click(does(cx, |a, _, _| a.stage.saved = None));
+                page = page.child(row().px_3().pb_2().child(say(format!("Salvata: {name}"))).child(open).child(ok));
             }
-            if ui.selectable_label(self.text, "Scritta").on_hover_text("Poi premi dove vuoi scrivere").clicked() {
-                (self.text, self.typing) = (!self.text, None);
-            }
-            let mine = board.strokes.iter().any(|s| Some(s.by) == me);
-            if ui.add_enabled(mine, egui::Button::new("Annulla l'ultimo")).clicked() {
-                send(Op::Undo { n: 0 });
-            }
-            let some = !board.strokes.is_empty();
-            if self.wipe && some {
-                if ui.add(danger("Sì, cancella per tutti")).clicked() {
-                    send(Op::Clear);
-                    self.wipe = false;
-                }
-                if ui.button("No").clicked() {
-                    self.wipe = false;
-                }
-            } else if ui.add_enabled(some, egui::Button::new("Cancella tutto")).clicked() {
-                self.wipe = true;
-            }
-            if ui.add_enabled(some, egui::Button::new("Salva")).clicked() {
-                self.saved = Some(crate::recording::folder().and_then(|d| {
-                    let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S");
-                    let file = d.join(format!("lavagna-{now}.svg"));
-                    std::fs::write(&file, board.svg()).map_err(|e| e.to_string())?;
-                    Ok(file)
-                }));
-            }
-            if ui.button("Chiudi lavagna").clicked() {
-                self.open = false;
-            }
-        });
-        let mut done = false;
-        match &self.saved {
-            Some(Ok(f)) => drop(ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Salvata: {}", f.file_name().unwrap_or_default().to_string_lossy()));
-                if ui.button("Apri").clicked() {
-                    let _ = open::that_detached(f);
-                }
-                done = ui.button("Ok").clicked();
-            })),
-            Some(Err(e)) => drop(ui.label(format!("Non riesco a salvarla: {e}"))),
+            Some(Err(e)) => page = page.child(say(format!("Non riesco a salvarla: {e}")).px_3()),
             None => {}
         }
-        if done {
-            self.saved = None;
+        let back = |l: &Stroke| board.strokes.iter().any(|s| s.points == l.points && s.text == l.text);
+        if self.stage.last.as_ref().is_some_and(back) {
+            self.stage.last = None;
         }
-        let area = ui.available_rect_before_wrap();
-        let zoom = (area.width() / WIDE as f32).min(area.height() / TALL as f32);
-        let paper = Rect::from_center_size(area.center(), vec2(WIDE as f32, TALL as f32) * zoom);
-        let r = ui.allocate_rect(paper, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Crosshair);
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Foglio della lavagna"));
-        let p = ui.painter().with_clip_rect(paper);
-        p.rect_filled(paper, 6, Color32::WHITE);
-        if self.last.as_ref().is_some_and(|l| board.strokes.iter().any(|s| s.points == l.points && s.text == l.text)) {
-            self.last = None;
-        }
-        for s in board.strokes.iter().chain(&self.last).chain(&self.drawing) {
-            ink(&p, paper, zoom, s);
-        }
-        let at = r.interact_pointer_pos().map(|q| {
-            let v = (q - paper.min) / zoom;
-            [v.x.clamp(0.0, WIDE as f32) as u16, v.y.clamp(0.0, TALL as f32) as u16]
+        let new: Vec<Stroke> = self.stage.last.iter().chain(&self.stage.drawing).cloned().collect();
+        let place = self.stage.paper.clone();
+        let fit = move |b: Area, _: &mut Window, _: &mut Gpui| {
+            let zoom = (b.size.width.as_f32() / WIDE as f32).min(b.size.height.as_f32() / TALL as f32);
+            let r = Bounds::centered_at(b.center(), size(px(WIDE as f32 * zoom), px(TALL as f32 * zoom)));
+            place.set(r);
+            (r, zoom)
+        };
+        let paper = canvas(fit, move |_, (r, zoom), w, cx| {
+            w.paint_quad(gpui_kit::fill(r, white()).corner_radii(px(6.0)));
+            w.with_content_mask(Some(ContentMask { bounds: r }), |w| {
+                board.strokes.iter().chain(&new).for_each(|s| ink(w, cx, r, zoom, s));
+            });
         });
-        if self.text {
-            if let (true, Some(at)) = (r.clicked(), at) {
-                self.typing = Some((at, String::new()));
+        let sheet = div().id("foglio").role(Role::Image).aria_label("Foglio della lavagna").test_support();
+        let sheet = sheet.relative().flex_1().min_h_0().m_2().cursor(CursorStyle::Crosshair).child(paper.size_full());
+        let sheet = sheet.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|a, e: &MouseDownEvent, _, cx| {
+                let Some(at) = a.on_paper(e.position, true) else { return };
+                if a.stage.text {
+                    a.stage.typing = Some((at, String::new()));
+                } else {
+                    let mut s = Stroke { color: a.stage.color, ..Stroke::default() };
+                    s.extend(at);
+                    a.stage.drawing = Some(s);
+                }
+                cx.notify();
+            }),
+        );
+        let sheet = sheet.on_mouse_move(cx.listener(|a, e: &MouseMoveEvent, _, cx| {
+            let at = a.on_paper(e.position, false);
+            if let Some((s, at)) = a.stage.drawing.as_mut().zip(at) {
+                s.extend(at);
+                cx.notify();
             }
-            return self.write(ui, paper, zoom, send);
-        }
-        if let Some(at) = at.filter(|_| r.is_pointer_button_down_on() || r.dragged()) {
-            let new = || Stroke { color: self.color, ..Stroke::default() };
-            self.drawing.get_or_insert_with(new).extend(at);
-        } else if let Some(s) = self.drawing.take() {
-            send(Op::Add { stroke: s.clone() });
-            self.last = Some(s);
-        }
+        }));
+        let done = move |a: &mut App, _: &MouseUpEvent, _: &mut Window, cx: &mut Cx| {
+            if let Some(s) = a.stage.drawing.take() {
+                send(a, Op::Add { stroke: s.clone() });
+                a.stage.last = Some(s);
+                cx.notify();
+            }
+        };
+        let sheet = sheet.on_mouse_up(MouseButton::Left, cx.listener(done));
+        let sheet = sheet.on_mouse_up_out(MouseButton::Left, cx.listener(done));
+        let field = self.stage.typing.clone().map(|(at, text)| {
+            let enter = kit::run(move |a, _, _| {
+                let Some((at, text)) = a.stage.typing.take() else { return };
+                let (color, text) = (a.stage.color, text.trim().to_string());
+                if !text.is_empty() {
+                    let stroke = Stroke { color, points: vec![at], text, ..Stroke::default() };
+                    send(a, Op::Add { stroke: stroke.clone() });
+                    a.stage.last = Some(stroke);
+                }
+            });
+            let shape = Look {
+                hint: "Scrivi e premi Invio".into(),
+                most: 200,
+                enter: Some(enter),
+                focus: true,
+                ..Look::default()
+            };
+            let key = format!("scritta-{}-{}", at[0], at[1]);
+            let f = self.field(&key, "Scritta sulla lavagna", &text, shape, w, cx, |a, t| {
+                if let Some(x) = &mut a.stage.typing {
+                    x.1 = t;
+                }
+            });
+            let (r, zoom) = (self.stage.paper.get(), self.stage.paper.get().size.width.as_f32() / WIDE as f32);
+            let from = r.origin + point(px(at[0] as f32 * zoom), px(at[1] as f32 * zoom));
+            deferred(
+                anchored()
+                    .position(from)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(div().w(u(260.0)).occlude().child(f)),
+            )
+        });
+        page.child(sheet).children(field)
     }
 
-    fn write(&mut self, ui: &mut egui::Ui, paper: Rect, zoom: f32, send: impl Fn(Op)) {
-        let Some((at, text)) = &mut self.typing else { return };
-        let from = paper.min + vec2(at[0] as f32, at[1] as f32) * zoom;
-        let size = vec2((paper.right() - from.x).max(160.0), LETTERS as f32 * zoom + 14.0);
-        let edit = egui::TextEdit::singleline(text).char_limit(200).hint_text("Scrivi e premi Invio");
-        let r = ui.put(Rect::from_min_size(from, size), edit);
-        if text.is_empty() && !r.has_focus() && !r.lost_focus() {
-            r.request_focus();
-        }
-        if !r.lost_focus() {
-            return;
-        }
-        let stroke = Stroke { color: self.color, points: vec![*at], text: text.trim().into(), ..Stroke::default() };
-        if !stroke.text.is_empty() {
-            send(Op::Add { stroke: stroke.clone() });
-            self.last = Some(stroke);
-        }
-        self.typing = None;
+    /// Un punto del foglio. `inside`: fuori non vale.
+    fn on_paper(&self, p: Point<Pixels>, inside: bool) -> Option<[u16; 2]> {
+        let r = self.stage.paper.get();
+        let [x, y] = picture::relative(r, p);
+        (!inside || r.contains(&p)).then_some([(x * WIDE as f32) as u16, (y * TALL as f32) as u16])
     }
 }
 
-fn ink(p: &egui::Painter, paper: Rect, zoom: f32, s: &Stroke) {
-    let [r, g, b] = COLORS[s.color as usize % COLORS.len()].1;
-    let color = Color32::from_rgba_unmultiplied(r, g, b, s.alpha());
-    let at = |q: &[u16; 2]| paper.min + vec2(q[0] as f32, q[1] as f32) * zoom;
+fn ink(w: &mut Window, cx: &mut Gpui, paper: Area, zoom: f32, s: &Stroke) {
+    let c = hue(COLORS[s.color as usize % COLORS.len()].1);
+    let at = |q: &[u16; 2]| paper.origin + point(px(q[0] as f32 * zoom), px(q[1] as f32 * zoom));
     let Some(first) = s.points.first() else { return };
     if !s.text.is_empty() {
-        let font = egui::FontId::proportional(LETTERS as f32 * zoom);
-        p.text(at(first), egui::Align2::LEFT_TOP, &s.text, font, Color32::from_rgb(r, g, b));
-        return;
+        let t = Words { text: &s.text, size: LETTERS as f32 * zoom, color: c, back: None, middle: false };
+        return words(w, cx, at(first), t);
     }
-    let width = s.width() as f32 * zoom;
+    let (c, width) = (c.opacity(s.alpha() as f32 / 255.0), s.width() as f32 * zoom);
     if s.points.len() == 1 {
-        p.circle_filled(at(first), width / 2.0, color);
-        return;
+        return disc(w, at(first), width / 2.0, c);
     }
-    p.add(Shape::line(s.points.iter().map(at).collect(), Line::new(width.max(1.0), color)));
+    draw(w, &s.points.iter().map(at).collect::<Vec<_>>(), width.max(1.0), c);
 }
 
-/// Riquadri 16:10 il più grandi possibile.
-fn cells(area: Rect, n: usize) -> Vec<Rect> {
+/// Riquadri 16:10 il più grandi possibile: posizione e misure.
+fn cells(wide: f32, high: f32, n: usize) -> Vec<[f32; 4]> {
     let fit = |cols: usize| {
         let rows = n.div_ceil(cols);
-        let w = (area.width() / cols as f32).min(area.height() / rows as f32 * 1.6);
-        (w, cols, rows)
+        ((wide / cols as f32).min(high / rows as f32 * 1.6), cols, rows)
     };
     let Some((w, cols, rows)) = (1..=n).map(fit).max_by(|a, b| a.0.total_cmp(&b.0)) else { return Vec::new() };
-    let size = vec2(w, w / 1.6);
-    (0..n)
-        .map(|i| {
-            let (row, col) = (i / cols, i % cols);
-            // L'ultima fila, se è corta, sta al centro.
-            let len = if row + 1 == rows { n - row * cols } else { cols };
-            let left = area.center().x - len as f32 * w / 2.0;
-            let top = area.center().y - rows as f32 * size.y / 2.0;
-            Rect::from_min_size(pos2(left + col as f32 * w, top + row as f32 * size.y), size).shrink(3.0)
-        })
-        .collect()
+    let h = w / 1.6;
+    let place = |i: usize| {
+        let (row, col) = (i / cols, i % cols);
+        // L'ultima fila, se è corta, sta al centro.
+        let len = if row + 1 == rows { n - row * cols } else { cols };
+        let (left, top) = ((wide - len as f32 * w) / 2.0, (high - rows as f32 * h) / 2.0);
+        [left + col as f32 * w, top + row as f32 * h, w, h]
+    };
+    (0..n).map(place).collect()
 }
 
 #[cfg(test)]
@@ -373,12 +408,14 @@ mod tests {
 
     #[test]
     fn i_volti_ci_stanno_tutti() {
-        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(900.0, 300.0));
         for n in 0..=16 {
-            let all = cells(area, n);
+            let all = cells(900.0, 300.0, n);
             assert_eq!(all.len(), n);
-            assert!(all.iter().all(|r| area.expand(0.1).contains_rect(*r) && r.width() > 40.0), "{n}");
-            assert!(all.iter().enumerate().all(|(i, a)| all[..i].iter().all(|b| !a.shrink(0.1).intersects(*b))));
+            for (i, [x, y, w, h]) in all.iter().copied().enumerate() {
+                assert!(x > -0.1 && y > -0.1 && x + w < 900.1 && y + h < 300.1 && w > 46.0, "{n}");
+                let apart = |b: &[f32; 4]| x + w < b[0] + 0.1 || b[0] + b[2] < x + 0.1 || y + h < b[1] + 0.1;
+                assert!(all[i + 1..].iter().all(apart), "{n}");
+            }
         }
     }
 

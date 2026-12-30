@@ -1,0 +1,4 @@
+{
+    "app": "(params:(codec:tiles,fps:24,bitrate_kbps:4000,quality:85,keyframe_secs:10,max_height:0,compact:true,threads:0,ffmpeg_encoder:\"\"),remote:false,team:true,server:\"https://schermo.example.com\",room:\"sala-7\",watch_address:\"\",watch_room:\"schermo\",sound:true,camera:Some(\"cam\"),shortcuts:(((modifiers:(alt:false,ctrl:false,shift:true,mac_cmd:false,command:true),logical_key:S),(modifiers:(alt:false,ctrl:false,shift:false,mac_cmd:false,command:false),logical_key:F6),(modifiers:(alt:false,ctrl:false,shift:true,mac_cmd:false,command:true),logical_key:B),(modifiers:(alt:false,ctrl:false,shift:true,mac_cmd:false,command:true),logical_key:X))))",
+    "window": "()",
+}

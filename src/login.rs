@@ -99,7 +99,7 @@ impl Prefs {
 }
 
 /// Scrittura completa o niente, leggibile solo dal proprietario.
-fn write(name: &str, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write(name: &str, data: &[u8]) -> Result<(), String> {
     let dir = folder();
     let e = |e: std::io::Error| format!("impossibile salvare le preferenze: {e}");
     std::fs::create_dir_all(&dir).map_err(e)?;

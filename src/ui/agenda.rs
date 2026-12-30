@@ -1,9 +1,12 @@
 //! Il calendario delle riunioni.
 
+use super::kit::{
+    alert, button, colors, danger, does, hint, named, panel, pill, primary, row, strong, tool, u, weak, Shape,
+};
 use super::talk::local;
 use super::*;
 use crate::team::{Phase, State};
-use egui::{DragValue, TextEdit};
+use gpui_kit::component::{Disableable, Sizable};
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
 use video::chat::{Every, Meeting};
@@ -35,6 +38,7 @@ pub struct Agenda {
     cancel: Option<String>,
 }
 
+#[derive(Clone)]
 struct Form {
     m: Meeting,
     hour: i8,
@@ -69,233 +73,224 @@ impl Default for Agenda {
     }
 }
 
-impl Agenda {
-    pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby) {
-        if let Some((text, ok)) = l.take(|s| &mut s.planned) {
-            if ok {
-                self.form = None;
-            }
-            self.note = Some((text, ok));
+impl App {
+    fn form(&mut self, f: impl FnOnce(&mut Form)) {
+        if let Some(x) = &mut self.agenda.form {
+            f(x)
         }
-        match &self.note {
-            Some((t, true)) => drop(ui.label(t)),
-            Some((t, false)) => alert(ui, t),
-            None => {}
+    }
+
+    /// Com'è andata con l'ultima riunione salvata.
+    pub(super) fn agenda_news(&mut self, _: &State) {
+        let Some((text, ok)) = self.with(|l| l.take(|s| &mut s.planned)).flatten() else { return };
+        if ok {
+            self.agenda.form = None;
         }
-        let s = l.state();
+        self.agenda.note = Some((text, ok));
+    }
+
+    pub(super) fn calendar(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let mut page = kit::column().gap_4();
+        let Some(s) = self.with(|l| l.state()) else {
+            return page.child(say("Per vedere le riunioni entra prima nel team."));
+        };
+        page = match self.agenda.note.clone() {
+            Some((t, true)) => page.child(say(t)),
+            Some((t, false)) => page.child(alert(t, cx)),
+            None => page,
+        };
         if s.phase != Phase::Online {
-            ui.label("Il calendario torna appena c'è il collegamento.");
-            return;
+            return page.child(say("Il calendario torna appena c'è il collegamento."));
         }
-        if self.form.is_some() {
-            return self.edit(ui, l, &s);
+        if self.agenda.form.is_some() {
+            return page.child(self.meeting_form(&s, w, cx));
         }
-        self.grid(ui, &s.meetings);
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(long(self.day));
-            if ui.add(primary(ui, "Nuova riunione")).clicked() {
-                let next = (ZonedDateTime::now().hour() + 1) % 24;
-                let m = Meeting { minutes: 30, ..Meeting::default() };
-                self.form = Some(Form { m, hour: next, minute: 0, emails: String::new(), link: false });
-                self.note = None;
-            }
-        });
-        let today: Vec<&Meeting> = s.meetings.iter().filter(|m| begin(m).date() == self.day).collect();
+        let new = primary("Nuova riunione").on_click(does(cx, |a, _, _| {
+            let next = (ZonedDateTime::now().hour() + 1) % 24;
+            let m = Meeting { minutes: 30, ..Meeting::default() };
+            a.agenda.form = Some(Form { m, hour: next, minute: 0, emails: String::new(), link: false });
+            a.agenda.note = None;
+        }));
+        page = page.child(self.month(&s.meetings, cx));
+        page = page.child(row().justify_between().child(strong(long(self.agenda.day))).child(new));
+        let day = self.agenda.day;
+        let today: Vec<&Meeting> = s.meetings.iter().filter(|m| begin(m).date() == day).collect();
         if today.is_empty() {
-            ui.weak("Nessuna riunione in questo giorno.");
+            page = page.child(weak("Nessuna riunione in questo giorno.", cx));
         }
         for m in today {
-            self.meeting(ui, l, &s, m);
+            page = page.child(self.meeting(&s, m, cx));
         }
+        page
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, all: &[Meeting]) {
-        ui.horizontal(|ui| {
-            let step = |d: Date, n: i64| d.first_of_month().checked_add(n.months()).unwrap_or(d);
-            if ui.button("<").on_hover_text("Mese prima").clicked() {
-                self.month = step(self.month, -1);
+    fn month(&mut self, all: &[Meeting], cx: &mut Cx) -> Div {
+        let c = colors(cx);
+        let step = |n: i64| {
+            move |a: &mut App, _: &mut Window, _: &mut Cx| {
+                let d = a.agenda.month;
+                a.agenda.month = d.first_of_month().checked_add(n.months()).unwrap_or(d);
             }
-            if ui.button(">").on_hover_text("Mese dopo").clicked() {
-                self.month = step(self.month, 1);
-            }
-            ui.strong(format!("{} {}", MONTHS[self.month.month() as usize - 1], self.month.year()));
-            if ui.button("Oggi").clicked() {
-                self.day = ZonedDateTime::now().date();
-                self.month = self.day;
-            }
-        });
+        };
+        let (month, picked) = (self.agenda.month, self.agenda.day);
+        let top = row()
+            .child(tool("chevron-left", "Mese prima", false, cx).on_click(does(cx, step(-1))))
+            .child(tool("chevron-right", "Mese dopo", false, cx).on_click(does(cx, step(1))))
+            .child(strong(format!("{} {}", MONTHS[month.month() as usize - 1], month.year())).flex_1())
+            .child(button("Oggi").small().on_click(does(cx, |a, _, _| {
+                a.agenda.day = ZonedDateTime::now().date();
+                a.agenda.month = a.agenda.day;
+            })));
         let busy: Vec<Date> = all.iter().map(|m| begin(m).date()).collect();
         let today = ZonedDateTime::now().date();
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        let width = ((ui.available_width() - 24.0) / 7.0).floor();
-        ui.horizontal(|ui| {
-            DAYS.iter().for_each(|d| drop(ui.add_sized([width, 18.0], egui::Label::new(RichText::new(*d).weak()))));
-        });
-        for w in weeks(self.month) {
-            ui.horizontal(|ui| {
-                for d in w {
-                    let n = busy.iter().filter(|b| **b == d).count();
-                    let mut t = RichText::new(if n > 0 { format!("{} •{n}", d.day()) } else { d.day().to_string() });
-                    if d.month() != self.month.month() {
-                        t = t.weak();
-                    }
-                    if d == today {
-                        t = t.strong().underline();
-                    }
-                    let r = ui.add_sized([width, 36.0], egui::Button::selectable(d == self.day, t));
-                    if r.on_hover_text(long(d)).clicked() {
-                        self.day = d;
-                    }
-                }
-            });
+        let names = div().flex().children(DAYS.map(|d| weak(d, cx).flex_1().text_center()));
+        let mut grid = div().flex().flex_col().gap_1().child(top).child(names);
+        for week in weeks(month) {
+            grid = grid.child(div().flex().gap_1().children(week.map(|d| {
+                let n = busy.iter().filter(|b| **b == d).count();
+                let (on, now) = (d == picked, d == today);
+                let label = if n > 0 { format!("{} •{n}", d.day()) } else { d.day().to_string() };
+                let ink = if d.month() == month.month() { c.text } else { c.soft.opacity(0.7) };
+                let b = div().id(SharedString::from(d.to_string())).role(Role::Button).aria_label(long(d));
+                let b = b.aria_selected(on).test_support().flex_1().h(u(42.0)).rounded_lg().cursor_pointer();
+                let b = b.flex().flex_col().items_center().justify_center().text_color(ink).bg(c.card);
+                let b = b.hover(move |s| s.bg(c.accent.opacity(0.12))).focusable().tab_stop(true);
+                let b = b.focus_visible(move |s| s.border_2().border_color(c.accent));
+                let b = b.when(on, |b| b.bg(c.accent.opacity(0.2))).when(now, |b| b.border_1().border_color(c.accent));
+                b.child(say(label)).on_click(does(cx, move |a, _, _| a.agenda.day = d))
+            })));
         }
-        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+        grid
     }
 
-    fn meeting(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State, m: &Meeting) {
+    fn meeting(&mut self, s: &State, m: &Meeting, cx: &mut Cx) -> Div {
         let mine = s.me.as_ref().is_some_and(|me| me.tag == m.by.tag);
         let end = local(m.end() * 1000);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{} - {}", begin(m).strftime("%H:%M"), end.strftime("%H:%M")));
-            ui.label(&m.title);
-            ui.weak(if mine { "la tua".into() } else { format!("di {}", m.by.name) });
-            if m.every != Every::Never {
-                ui.weak(m.every.label());
-            }
-        });
-        if !m.note.is_empty() {
-            ui.weak(&m.note);
+        let head = row()
+            .child(strong(format!("{} - {}", begin(m).strftime("%H:%M"), end.strftime("%H:%M"))))
+            .child(say(m.title.clone()))
+            .child(weak(if mine { "la tua".into() } else { format!("di {}", m.by.name) }, cx));
+        let head = head.when(m.every != Every::Never, |d| d.child(weak(m.every.label(), cx)));
+        let server = self.with(|l| crate::login::base(&l.server).unwrap_or_default()).unwrap_or_default();
+        let call = s.calls.iter().find(|c| c.meeting.as_ref() == Some(&m.id));
+        let mut foot = row().id(SharedString::from(format!("riunione-{}", m.id)));
+        if call.is_some_and(|c| Some(c.id) == s.call) {
+            foot = foot.child(weak("Sei dentro", cx));
+        } else {
+            let text = call.map_or("Inizia".into(), |c| format!("Entra ({} dentro)", c.people.len()));
+            let id = m.id.clone();
+            foot = foot.child(primary(text).small().on_click(does(cx, move |a, _, _| {
+                a.with(|l| l.call(String::new(), vec![], Some(id.clone())));
+            })));
         }
-        let server = crate::login::base(&l.server).unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            let call = s.calls.iter().find(|c| c.meeting.as_ref() == Some(&m.id));
-            let inside = call.is_some_and(|c| Some(c.id) == s.call);
-            let text = match call {
-                Some(c) => format!("Entra ({} dentro)", c.people.len()),
-                None => "Inizia".into(),
-            };
-            if inside {
-                ui.weak("Sei dentro");
-            } else if ui.add(primary(ui, &text)).clicked() {
-                l.call(String::new(), vec![], Some(m.id.clone()));
-            }
-            if let Some(u) = m.url(&server) {
-                if ui.button("Copia link").on_hover_text("Chi lo apre entra dal browser, senza account.").clicked() {
-                    ui.ctx().copy_text(u);
-                }
-            }
-            if ui.button("Nel mio calendario").clicked() {
-                let file = std::env::temp_dir().join(format!("riunione-{}.ics", &m.id[..m.id.len().min(8)]));
-                let done = std::fs::write(&file, m.ics(&server, None, false))
-                    .and_then(|_| open::that_detached(&file))
-                    .map_err(|e| (format!("Il calendario non si apre: {e}"), false));
-                self.note = done.err();
-            }
-            if !mine {
-                return;
-            }
-            if ui.button("Cambia").clicked() {
-                let t = begin(m);
-                self.form = Some(Form {
+        if let Some(u) = m.url(&server) {
+            let copy = button("Copia link").small().tooltip("Chi lo apre entra dal browser, senza account.");
+            foot =
+                foot.child(copy.on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone()))));
+        }
+        let (one, base) = (m.clone(), server.clone());
+        foot = foot.child(button("Nel mio calendario").small().on_click(does(cx, move |a, _, _| {
+            let file = std::env::temp_dir().join(format!("riunione-{}.ics", &one.id[..one.id.len().min(8)]));
+            let done = std::fs::write(&file, one.ics(&base, None, false)).and_then(|_| open::that_detached(&file));
+            a.agenda.note = done.err().map(|e| (format!("Il calendario non si apre: {e}"), false));
+        })));
+        if mine {
+            let one = m.clone();
+            foot = foot.child(button("Cambia").small().on_click(does(cx, move |a, _, _| {
+                let t = begin(&one);
+                a.agenda.form = Some(Form {
                     hour: t.hour(),
                     minute: t.minute(),
-                    emails: m.emails.join("\n"),
-                    link: m.link.is_some(),
-                    m: m.clone(),
+                    emails: one.emails.join("\n"),
+                    link: one.link.is_some(),
+                    m: one.clone(),
                 });
-                self.note = None;
+                a.agenda.note = None;
+            })));
+            let id = m.id.clone();
+            if self.agenda.cancel.as_ref() == Some(&m.id) {
+                let yes = danger("Sì, annulla").small().on_click(does(cx, move |a, _, _| {
+                    a.with(|l| l.ask(Ask::Cancel { meeting: id.clone() }));
+                    a.agenda.cancel = None;
+                }));
+                let no = button("No").small().on_click(does(cx, |a, _, _| a.agenda.cancel = None));
+                foot = foot.child(yes).child(no);
+            } else {
+                let stop = button("Annulla riunione").small();
+                foot = foot.child(stop.on_click(does(cx, move |a, _, _| a.agenda.cancel = Some(id.clone()))));
             }
-            if self.cancel.as_ref() == Some(&m.id) {
-                if ui.add(danger("Sì, annulla")).clicked() {
-                    l.ask(Ask::Cancel { meeting: m.id.clone() });
-                    self.cancel = None;
-                }
-                if ui.button("No").clicked() {
-                    self.cancel = None;
-                }
-            } else if ui.button("Annulla riunione").clicked() {
-                self.cancel = Some(m.id.clone());
-            }
-        });
-        ui.separator();
+        }
+        let note = (!m.note.is_empty()).then(|| weak(m.note.clone(), cx));
+        panel(cx).child(head).children(note).child(foot)
     }
 
-    fn edit(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State) {
-        let Some(f) = &mut self.form else { return };
-        let label = ui.weak("Titolo");
-        ui.add(TextEdit::singleline(&mut f.m.title).char_limit(120).desired_width(f32::INFINITY)).labelled_by(label.id);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("<").on_hover_text("Giorno prima").clicked() {
-                self.day = self.day.yesterday().unwrap_or(self.day);
+    fn meeting_form(&mut self, s: &State, w: &mut Window, cx: &mut Cx) -> Div {
+        let Some(f) = self.agenda.form.clone() else { return div() };
+        let shape = Shape { most: 120, focus: f.m.id.is_empty(), ..Shape::default() };
+        let title = self.entry("riunione", "Titolo", &f.m.title, shape, w, cx, |a, t| a.form(|f| f.m.title = t));
+        let step = |n: i64| {
+            move |a: &mut App, _: &mut Window, _: &mut Cx| {
+                a.agenda.day = a.agenda.day.checked_add(n.days()).unwrap_or(a.agenda.day);
             }
-            ui.label(long(self.day));
-            if ui.button(">").on_hover_text("Giorno dopo").clicked() {
-                self.day = self.day.tomorrow().unwrap_or(self.day);
-            }
-            let at = ui.label("alle");
-            ui.add(DragValue::new(&mut f.hour).range(0..=23)).labelled_by(at.id);
-            let sep = ui.label(":").on_hover_text("Minuti");
-            ui.add(DragValue::new(&mut f.minute).range(0..=59).custom_formatter(|n, _| format!("{n:02}")))
-                .labelled_by(sep.id);
-            let long = ui.label("per");
-            ui.add(DragValue::new(&mut f.m.minutes).range(5..=1440).suffix(" min")).labelled_by(long.id);
-        });
-        let label = ui.weak("Si ripete");
-        egui::ComboBox::from_id_salt("ripete")
-            .selected_text(f.m.every.label())
-            .show_ui(ui, |ui| {
-                Every::ALL.iter().for_each(|e| drop(ui.selectable_value(&mut f.m.every, *e, e.label())));
-            })
-            .response
-            .labelled_by(label.id);
-        ui.weak("Chi del team");
-        ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(f.m.invited.is_empty(), "Tutti").clicked() {
-                f.m.invited.clear();
-            }
-            for c in s.contacts.iter().filter(|c| s.me.as_ref().is_none_or(|m| m.tag != c.tag)) {
-                let on = f.m.invited.contains(&c.tag);
-                if ui.selectable_label(on, &c.name).clicked() {
-                    match on {
-                        true => f.m.invited.retain(|t| *t != c.tag),
-                        false => f.m.invited.push(c.tag.clone()),
-                    }
-                }
-            }
-        });
+        };
+        let hour = self.number("alle", "Ora", f.hour as u32, 0..=23, w, cx, |a, v| a.form(|f| f.hour = v as i8));
+        let minute = self.number("e", "Minuti", f.minute as u32, 0..=59, w, cx, |a, v| a.form(|f| f.minute = v as i8));
+        let long_ = self.number("per", "Durata", f.m.minutes, 5..=1440, w, cx, |a, v| a.form(|f| f.m.minutes = v));
+        let when = row()
+            .child(tool("chevron-left", "Giorno prima", false, cx).on_click(does(cx, step(-1))))
+            .child(say(long(self.agenda.day)))
+            .child(tool("chevron-right", "Giorno dopo", false, cx).on_click(does(cx, step(1))))
+            .child(say("alle"))
+            .child(hour)
+            .child(say(":"))
+            .child(minute)
+            .child(say("per"))
+            .child(long_)
+            .child(say("minuti"));
+        let every =
+            Every::ALL.iter().map(|e| kit::tick(e.label(), f.m.every == *e, move |a, _, _| a.form(|f| f.m.every = *e)));
+        let every = kit::choose("Si ripete", f.m.every.label(), every.collect(), cx);
+        let mut who = row().child(pill("Tutti", f.m.invited.is_empty(), cx, |a, _, _| a.form(|f| f.m.invited.clear())));
+        for c in s.contacts.iter().filter(|c| s.me.as_ref().is_none_or(|m| m.tag != c.tag)) {
+            let (on, tag) = (f.m.invited.contains(&c.tag), c.tag.clone());
+            who = who.child(pill(c.name.clone(), on, cx, move |a, _, _| {
+                a.form(|f| match on {
+                    true => f.m.invited.retain(|t| *t != tag),
+                    false => f.m.invited.push(tag.clone()),
+                })
+            }));
+        }
+        let mut form = kit::column().gap_4().child(title).child(when);
+        form = form.child(named("Si ripete", every, cx)).child(named("Chi del team", who, cx));
         if s.office.rules.guests {
-            ui.checkbox(&mut f.link, "Link per chi non ha un account");
+            let name = "Link per chi non ha un account";
+            form = form.child(kit::check(name, f.link, cx, |a, on, _, _| a.form(|f| f.link = on)));
         }
         if s.post.as_ref().is_some_and(|p| p.2) {
-            let label = ui.weak("Invita anche per posta, un indirizzo per riga");
-            ui.add(TextEdit::multiline(&mut f.emails).desired_rows(2).desired_width(f32::INFINITY))
-                .labelled_by(label.id);
+            let name = "Invita anche per posta, un indirizzo per riga";
+            let mail = self.area("posta", name, &f.emails, (2, 6), hint(""), w, cx, |a, t| a.form(|f| f.emails = t));
+            form = form.child(named(name, mail, cx).w_full());
         }
-        let label = ui.weak("Note");
-        ui.add(TextEdit::multiline(&mut f.m.note).desired_rows(2).desired_width(f32::INFINITY)).labelled_by(label.id);
-        let (mut save, mut close) = (false, false);
-        ui.horizontal(|ui| {
-            let b = primary(ui, if f.m.id.is_empty() { "Crea riunione" } else { "Salva" });
-            save = ui.add_enabled(!f.m.title.trim().is_empty(), b).clicked();
-            close = ui.button("Lascia stare").clicked();
-        });
-        if save {
-            let with = ZonedDateTime::now().with().date(self.day).hour(f.hour).minute(f.minute);
-            if let Ok(t) = with.second(0).subsec_nanosecond(0).build() {
-                let mut m = f.m.clone();
-                m.zone = t.time_zone().iana_name().unwrap_or_default().into();
-                m.start = t.timestamp().as_second().max(0) as u64;
-                m.emails = f.emails.split([',', ';', '\n', ' ']).map(str::trim).map(String::from).collect();
-                m.emails.retain(|e| !e.is_empty());
-                m.link = f.link.then(String::new);
-                self.month = self.day;
-                l.ask(Ask::Plan { meeting: m });
-            }
-        }
-        if close {
-            (self.form, self.note) = (None, None);
-        }
+        let note = self.area("note", "Note", &f.m.note, (2, 6), hint(""), w, cx, |a, t| a.form(|f| f.m.note = t));
+        form = form.child(named("Note", note, cx).w_full());
+        let save = primary(if f.m.id.is_empty() { "Crea riunione" } else { "Salva" });
+        let save = save.disabled(f.m.title.trim().is_empty()).on_click(does(cx, |a, _, _| a.plan()));
+        let close = button("Lascia stare").on_click(does(cx, |a, _, _| (a.agenda.form, a.agenda.note) = (None, None)));
+        form.child(row().child(save).child(close))
+    }
+
+    fn plan(&mut self) {
+        let Some(f) = &self.agenda.form else { return };
+        let with = ZonedDateTime::now().with().date(self.agenda.day).hour(f.hour).minute(f.minute);
+        let Ok(t) = with.second(0).subsec_nanosecond(0).build() else { return };
+        let mut m = f.m.clone();
+        m.zone = t.time_zone().iana_name().unwrap_or_default().into();
+        m.start = t.timestamp().as_second().max(0) as u64;
+        m.emails = f.emails.split([',', ';', '\n', ' ']).map(str::trim).map(String::from).collect();
+        m.emails.retain(|e| !e.is_empty());
+        m.link = f.link.then(String::new);
+        self.agenda.month = self.agenda.day;
+        self.with(|l| l.ask(Ask::Plan { meeting: m }));
     }
 }
 

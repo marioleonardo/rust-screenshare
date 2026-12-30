@@ -1,9 +1,10 @@
 //! Messaggi che partono più tardi e promemoria.
 
+use super::kit::{button, does, primary, row, strong, weak};
 use super::talk::local;
 use super::*;
 use crate::team::State;
-use egui::DragValue;
+use gpui_kit::component::{Disableable, Sizable};
 use jiff::civil::{Date, Weekday};
 use jiff::{ToSpan, ZonedDateTime};
 use video::team::Ask;
@@ -58,64 +59,57 @@ impl Default for When {
     }
 }
 
-impl When {
-    pub fn pick(&mut self, ui: &mut egui::Ui) -> Option<u64> {
-        ui.set_width(250.0);
-        let mut found = None;
-        ui.strong("Manda più tardi");
+impl App {
+    /// La scelta di quando mandare quello che si è scritto.
+    pub(super) fn when_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let (day, hour, minute) = (self.talk.later.day, self.talk.later.hour, self.talk.later.minute);
+        let mut form = kit::column().gap_2().child(strong("Manda più tardi"));
+        let send = |a: &mut App, t: u64, cx: &Gpui| {
+            a.open = None;
+            a.send_draft(Some(t), cx);
+        };
         for (name, t) in soon() {
-            if ui.button(name).clicked() {
-                found = Some(t);
-            }
+            form = form.child(button(name).small().on_click(does(cx, move |a, _, cx| send(a, t, cx))));
         }
-        ui.separator();
-        let now = ZonedDateTime::now();
-        ui.horizontal(|ui| {
-            if ui.button("<").on_hover_text("Giorno prima").clicked() && self.day > now.date() {
-                self.day = self.day.checked_sub(1.day()).unwrap_or(self.day);
+        let step = |n: i64| {
+            move |a: &mut App, _: &mut Window, _: &mut Cx| {
+                let day = a.talk.later.day.checked_add(n.days()).unwrap_or(a.talk.later.day);
+                a.talk.later.day = day.max(ZonedDateTime::now().date());
             }
-            ui.label(super::agenda::long(self.day));
-            if ui.button(">").on_hover_text("Giorno dopo").clicked() {
-                self.day = self.day.checked_add(1.day()).unwrap_or(self.day);
+        };
+        let before = kit::tool("chevron-left", "Giorno prima", false, cx).on_click(does(cx, step(-1)));
+        let after = kit::tool("chevron-right", "Giorno dopo", false, cx).on_click(does(cx, step(1)));
+        let h = self.number("ora", "Ora", hour as u32, 0..=23, w, cx, |a, v| a.talk.later.hour = v as i8);
+        let m = self.number("minuti", "Minuti", minute as u32, 0..=59, w, cx, |a, v| a.talk.later.minute = v as i8);
+        let t = at(&ZonedDateTime::now(), day, hour, minute).filter(|t| *t > crate::chat::now());
+        let ok = primary("Programma").disabled(t.is_none()).on_click(does(cx, move |a, _, cx| {
+            if let Some(t) = t {
+                send(a, t, cx);
             }
-        });
-        ui.horizontal(|ui| {
-            let label = ui.label("alle");
-            ui.add(DragValue::new(&mut self.hour).range(0..=23)).labelled_by(label.id);
-            let sep = ui.label(":").on_hover_text("Minuti");
-            ui.add(DragValue::new(&mut self.minute).range(0..=59).custom_formatter(|n, _| format!("{n:02}")))
-                .labelled_by(sep.id);
-            let t = at(&now, self.day, self.hour, self.minute).filter(|t| *t > crate::chat::now());
-            if ui.add_enabled(t.is_some(), primary(ui, "Programma")).clicked() {
-                found = t;
-            }
-        });
-        if found.is_some() {
-            ui.close();
-        }
-        found
+        }));
+        form.child(kit::line(cx))
+            .child(row().child(before).child(say(super::agenda::long(day))).child(after))
+            .child(row().child(say("alle")).child(h).child(say(":")).child(m).child(ok))
     }
-}
 
-/// Quelli già programmati in questa conversazione.
-pub fn list(ui: &mut egui::Ui, l: &Lobby, s: &State, with: &str) {
-    let mut all: Vec<_> = s.later.iter().filter(|m| m.to == with).collect();
-    if all.is_empty() {
-        return;
-    }
-    all.sort_by_key(|m| m.at);
-    for m in all.iter().take(5) {
-        ui.horizontal(|ui| {
-            if ui.button("Annulla").on_hover_text("Non lo mando più").clicked() {
-                l.ask(Ask::NotLater { id: m.id.clone() });
-            }
-            let text = l.book(|b| b.ring.unwrap(m).ok().and_then(|b| b.words())).flatten();
+    /// Quelli già programmati in questa conversazione.
+    pub(super) fn waiting(&mut self, s: &State, with: &str, cx: &mut Cx) -> Vec<Div> {
+        let mut all: Vec<_> = s.later.iter().filter(|m| m.to == with).collect();
+        all.sort_by_key(|m| m.at);
+        let one = |m: &&video::chat::Said| {
+            let id = m.id.clone();
+            let stop = button("Annulla").small().tooltip("Non lo mando più").on_click(does(cx, move |a, _, _| {
+                a.with(|l| l.ask(Ask::NotLater { id: id.clone() }));
+            }));
+            let text = self.with(|l| l.book(|b| b.ring.unwrap(m).ok().and_then(|b| b.words()))).flatten().flatten();
             let text = format!("Parte {}: {}", when(m.at), text.unwrap_or("messaggio cifrato".into()));
-            ui.add(egui::Label::new(RichText::new(text).weak()).truncate());
-        });
-    }
-    if all.len() > 5 {
-        ui.weak(format!("e altri {}", all.len() - 5));
+            div().flex().items_center().gap_2().child(stop).child(weak(text, cx).truncate())
+        };
+        let mut lines: Vec<Div> = all.iter().take(5).map(one).collect();
+        if all.len() > 5 {
+            lines.push(div().child(weak(format!("e altri {}", all.len() - 5), cx)));
+        }
+        lines
     }
 }
 
