@@ -167,7 +167,7 @@ fn profile() -> Vec<Element> {
         ask(Ask::Status { status, note: value("s-note") });
         text("sstate", "Salvata.");
     });
-    vec![
+    let mut all = vec![
         label(&me.name),
         label("Stato"),
         pick(status, &Status::ALL, Status::label, |status| ask(Ask::Status { status, note: value("s-note") })),
@@ -179,7 +179,14 @@ fn profile() -> Vec<Element> {
             keep("auto", &(on as u8));
             crate::team::update();
         }),
-    ]
+    ];
+    let v = crate::team::app();
+    if !v.is_empty() {
+        let a = el("a", "", &format!("Scarica Rustrovo {v} per computer"));
+        let _ = a.set_attribute("href", "/app");
+        all.push(a);
+    }
+    all
 }
 
 fn messages() -> Vec<Element> {

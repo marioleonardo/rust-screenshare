@@ -3,7 +3,7 @@
 use super::kit::{button, does, hint, named, pill, pills, primary, run, tick, u, weak, Item, Shape};
 use super::*;
 use crate::receiver;
-use gpui_kit::component::Disableable;
+use gpui_kit::component::{Disableable, Sizable};
 use relay::client::percent_decode;
 use video::{Codec, Preset};
 
@@ -110,7 +110,18 @@ impl App {
                 .child(self.entry("stanza", "Stanza", &s.room, short(), w, cx, |a, t| a.settings.room = t));
             let key = self.key.clone();
             let shape = Shape { secret: true, ..hint("Solo se richiesta") };
-            form = form.child(self.entry("chiave", "Chiave del server", &key, shape, w, cx, |a, t| a.key = t));
+            if !s.key_for.is_empty() && s.key_for == s.server.trim() {
+                let forget = button("Dimentica").small().on_click(does(cx, |a, _, _| a.forget_key()));
+                let line = kit::row().child(say("Salvata nel portachiavi di questo computer")).child(forget);
+                form = form.child(named("Chiave del server", line, cx));
+            } else {
+                form = form.child(self.entry("chiave", "Chiave del server", &key, shape, w, cx, |a, t| a.key = t));
+                if !key.trim().is_empty() {
+                    let keep =
+                        kit::check("Ricordala nel portachiavi", self.keep_key, cx, |a, on, _, _| a.keep_key = on);
+                    form = form.child(keep);
+                }
+            }
         }
         let pin = self.pin.clone();
         form.child(self.entry("pin", "PIN per chi guarda", &pin, short(), w, cx, |a, t| a.pin = t))

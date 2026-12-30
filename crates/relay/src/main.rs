@@ -41,6 +41,10 @@ fn token() -> Option<String> {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    if std::env::args().any(|a| a == "--version") {
+        println!("{}", video::APP);
+        return Ok(());
+    }
     let base = Config::default();
     let cfg = Config {
         publish_key: var("PUBLISH_KEY"),
@@ -79,6 +83,7 @@ async fn main() -> std::io::Result<()> {
         direct: var("DIRECT").unwrap_or(true),
         stun: var::<String>("STUN").iter().flat_map(|s| s.split(',')).map(|s| s.trim().into()).collect(),
         data: var("DATA"),
+        apps: var("APPS"),
         amqp: var("AMQP_URL").map(relay::Secret),
         max_file: var::<u64>("MAX_FILE_MB").map_or(base.max_file, |m| m << 20),
         history: var("HISTORY").unwrap_or_default(),
@@ -119,7 +124,7 @@ async fn main() -> std::io::Result<()> {
     let addr: String = var("LISTEN").unwrap_or("0.0.0.0:7878".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let scheme = if cfg.tls.is_some() { "https" } else { "http" };
-    println!("Relay in ascolto su {scheme}://{}", listener.local_addr()?);
+    println!("Relay {} in ascolto su {scheme}://{}", video::APP, listener.local_addr()?);
     relay::serve(listener, cfg, stop()).await
 }
 

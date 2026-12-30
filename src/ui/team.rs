@@ -585,8 +585,11 @@ impl App {
             Phase::Denied(e) => say(format!("Accesso negato: {e}")),
             Phase::Login => say(""),
         };
+        let refused =
+            matches!(s.phase, Phase::Denied(_)).then(|| self.get_update(cx).label("Scarica l'app da questo server"));
         let mut form = kit::column().gap_4();
-        form = form.child(row().child(state).children(s.me.as_ref().map(|m| weak(m.name.clone(), cx))));
+        form =
+            form.child(row().child(state).children(s.me.as_ref().map(|m| weak(m.name.clone(), cx))).children(refused));
 
         let live: Vec<_> = s.shares.iter().filter(|x| Some(x.by.id) != me).collect();
         let mut part = panel(cx).child(strong("In onda adesso"));

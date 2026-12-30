@@ -35,7 +35,7 @@ async fn generic(oidc: Oidc, cfg: Config) -> (String, Arc<Fake>) {
 
 async fn hello(addr: &str, (id_token, access_token): (String, String), device: &str, kind: Kind) -> Socket {
     let mut ws = dial(&format!("ws://{addr}/team"), 1 << 20).await.unwrap();
-    let h = Ask::Hello { version: TEAM_VERSION, id_token, access_token, device: device.into(), kind };
+    let h = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device: device.into(), kind };
     ask(&mut ws, h).await;
     ws
 }
@@ -434,4 +434,63 @@ async fn link_aperto_a_tutti_finche_chi_trasmette_vuole() {
     assert_ne!(first, second);
     assert!(connect(&addr, Role::Viewer, &room, &first, "").await.is_err());
     connect(&addr, Role::Viewer, &room, &second, "").await.unwrap();
+}
+
+/// Le app della 0.3 non dicono il livello, e possono arrivare messaggi di versioni future.
+#[tokio::test]
+async fn versioni_diverse_si_capiscono() {
+    let (addr, fake) = start(None).await;
+    let first = |version: u32, extra: &str| {
+        let (id, access) = fake.login("anna", APP);
+        format!(
+            r#"{{"t":"hello","version":{version},"id_token":"{id}","access_token":"{access}","device":"a","kind":"window"{extra}}}"#
+        )
+    };
+    for extra in ["", r#","level":99,"novita":{"a":[1]}"#] {
+        let mut ws = dial(&format!("ws://{addr}/team"), 1 << 20).await.unwrap();
+        ws.send(Message::text(first(TEAM_VERSION, extra))).await.unwrap();
+        let w = tell(&mut ws, |m| matches!(m, Tell::Welcome { .. })).await;
+        assert!(matches!(w, Tell::Welcome { level: LEVEL, .. }));
+        // Una richiesta sconosciuta si ignora, quella dopo funziona.
+        ws.send(Message::text(r#"{"t":"teletrasporto","dove":1}"#)).await.unwrap();
+        ask(&mut ws, Ask::Share { title: "Schermo".into(), only: vec![] }).await;
+        tell(&mut ws, |m| matches!(m, Tell::Granted { .. })).await;
+    }
+    for (version, who) in [(TEAM_VERSION - 1, "app è troppo vecchia"), (TEAM_VERSION + 1, "server è troppo vecchio")]
+    {
+        let mut ws = dial(&format!("ws://{addr}/team"), 1 << 20).await.unwrap();
+        ws.send(Message::text(first(version, ""))).await.unwrap();
+        let e = tell(&mut ws, |m| matches!(m, Tell::Error { .. })).await;
+        assert!(matches!(&e, Tell::Error { message, again: false } if message.contains(who)), "{e:?}");
+    }
+    // Un tipo di messaggio nuovo non fa perdere quello che lo contiene.
+    let new = r#"{"t":"said","n":7,"said":{"id":"x","from":{"tag":"a","name":"A"},"to":"b","at":1,"body":{"k":"ologramma","dati":[1,2]}}}"#;
+    let Ok(Tell::Said { n: 7, said }) = parse(new) else { panic!("non si legge") };
+    assert_eq!(said.body, video::chat::Body::New);
+}
+
+#[tokio::test]
+async fn l_app_si_scarica_dal_server() {
+    let dir = std::env::temp_dir().join(format!("rustrovo-app-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (addr, fake) = server(None, Config { apps: Some(dir.clone()), ..Config::default() }).await;
+    let get = async |p: &str| {
+        let r = relay::oidc::http().get(format!("http://{addr}{p}")).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    assert_eq!(get("/app").await.0, 404);
+    let name = "proj-linux-amd64.tar.gz";
+    std::fs::write(dir.join(name), "programma").unwrap();
+    std::fs::write(dir.join("segreto"), "no").unwrap();
+    std::fs::write(dir.join("SHA256SUMS"), format!("{}  {name}\n", "0f".repeat(32))).unwrap();
+    std::fs::write(dir.join("versione.txt"), "v9.8.7").unwrap();
+    let (code, page) = get("/app").await;
+    assert!(code == 200 && page.contains("Rustrovo 9.8.7") && page.contains(&"0f".repeat(32)), "{page}");
+    assert_eq!(get(&format!("/app/{name}")).await, (200, "programma".into()));
+    for p in ["/app/segreto", "/app/SHA256SUMS", "/app/..%2Fsegreto", "/app/proj-win-amd64.zip"] {
+        assert_eq!(get(p).await.0, 404, "{p}");
+    }
+    let mut ws = hello(&addr, fake.login("anna", APP), "a", Kind::Window).await;
+    tell(&mut ws, |m| matches!(m, Tell::Welcome { app, .. } if app == "9.8.7")).await;
+    let _ = std::fs::remove_dir_all(dir);
 }

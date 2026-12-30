@@ -46,6 +46,8 @@ pub struct Prefs {
     pub look: video::look::Look,
     /// Il codice di recupero è stato messo al sicuro.
     pub code_saved: bool,
+    /// La versione nuova di cui non si vuole più sapere.
+    pub skip: String,
 }
 
 impl Default for Prefs {
@@ -64,6 +66,7 @@ impl Default for Prefs {
             camera: None,
             look: Default::default(),
             code_saved: false,
+            skip: String::new(),
         }
     }
 }
@@ -122,7 +125,8 @@ mod secret {
             let h = ring::digest::digest(&ring::digest::SHA256, c.as_bytes());
             h.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
         };
-        folder().join(if name.starts_with("codice ") { format!("codice-{}", short(name)) } else { "accesso".into() })
+        let kind = ["codice", "chiave"].into_iter().find(|k| name.split_once(' ').is_some_and(|n| n.0 == *k));
+        folder().join(kind.map_or("accesso".into(), |k| format!("{k}-{}", short(name))))
     }
 
     fn entry(server: &str) -> Option<keyring::Entry> {
@@ -172,6 +176,22 @@ pub fn set_code(server: &str, tag: &str, code: Option<&str>) -> Result<(), Strin
     let name = format!("codice {server} {tag}");
     match code {
         Some(c) => secret::set(&name, c),
+        None => {
+            secret::clear(&name);
+            Ok(())
+        }
+    }
+}
+
+/// La chiave per trasmettere su un server, se si è scelto di ricordarla.
+pub fn key(server: &str) -> Option<String> {
+    secret::get(&format!("chiave {server}"))
+}
+
+pub fn set_key(server: &str, key: Option<&str>) -> Result<(), String> {
+    let name = format!("chiave {server}");
+    match key {
+        Some(k) => secret::set(&name, k),
         None => {
             secret::clear(&name);
             Ok(())
@@ -438,4 +458,24 @@ pub fn sign_out(server: &str) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_chiave_si_ricorda_e_si_dimentica() {
+        let dir = std::env::temp_dir().join(format!("rustrovo-chiave-{}", std::process::id()));
+        // Solo questa prova, nel programma delle prove interne, sposta la cartella.
+        std::env::set_var("PROJ_HOME", &dir);
+        assert_eq!(key("https://a.example.com"), None);
+        set_key("https://a.example.com", Some("segreta")).unwrap();
+        assert_eq!(key("https://a.example.com").as_deref(), Some("segreta"));
+        assert_eq!((key("https://b.example.com"), secret::get("https://a.example.com")), (None, None));
+        set_key("https://a.example.com", None).unwrap();
+        assert_eq!(key("https://a.example.com"), None);
+        std::env::remove_var("PROJ_HOME");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

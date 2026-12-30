@@ -11,4 +11,6 @@ Gli eseguibili non sono firmati. Al primo avvio Windows e Mac avvisano: su Windo
 
 Sul Mac serve anche il permesso di registrare lo schermo. La versione per Mac Intel è solo compilata, mai avviata.
 
+Se qualcosa non va, **Impostazioni > Informazioni > Salva diagnosi** crea un file con gli ultimi errori, senza messaggi, nomi né chiavi.
+
 Ci aiuta sapere se funzionano webcam, microfono, notifiche e controllo remoto.

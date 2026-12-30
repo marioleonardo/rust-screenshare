@@ -38,7 +38,7 @@ impl One {
         let (id_token, access_token) = fake.login(who, "app");
         let mut one = One(dial(&format!("ws://{addr}/team"), 1 << 20).await.unwrap());
         let (version, kind) = (TEAM_VERSION, Kind::Window);
-        one.ask(Ask::Hello { version, id_token, access_token, device: who.into(), kind }).await;
+        one.ask(Ask::Hello { version, level: LEVEL, id_token, access_token, device: who.into(), kind }).await;
         one.hear(|t| matches!(t, Tell::Welcome { .. }).then_some(())).await;
         one.ask(Ask::Inbox { keeps: true }).await;
         one

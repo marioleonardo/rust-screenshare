@@ -70,7 +70,7 @@ async fn peer(addr: &str, fake: &Fake, who: &str) -> Socket {
     let (id_token, access_token) = fake.login(who, "app");
     let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();
     let kind = Kind::Window;
-    let h = Ask::Hello { version: TEAM_VERSION, id_token, access_token, device: who.into(), kind };
+    let h = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device: who.into(), kind };
     ws.send(Message::text(json(&h))).await.unwrap();
     ws
 }

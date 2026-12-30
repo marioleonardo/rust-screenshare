@@ -1,6 +1,6 @@
 [package]
 name = "proj"
-version = "0.3.0"
+version.workspace = true
 edition = "2021"
 default-run = "proj"
 
@@ -85,6 +85,9 @@ windows = { version = "0.101", features = [
     "Win32_System_WinRT_Graphics_Capture",
 ] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[workspace.package]
+version = "0.4.0"
 
 [workspace]
 members = ["crates/video", "crates/relay", "crates/web", "crates/fakeoidc", "crates/seal"]

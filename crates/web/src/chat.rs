@@ -1564,6 +1564,7 @@ fn content(m: &Message, me: &str) -> Vec<Element> {
     match &m.content {
         Content::Text(t) => vec![words(t)],
         Content::Gone => vec![el("p", "hint", "Messaggio eliminato")],
+        Content::New => vec![el("p", "hint", "Ricarica la pagina per vedere questo messaggio")],
         Content::Locked(why) => vec![el("p", "hint", &format!("Messaggio cifrato: {why}"))],
         Content::File { file, key, voice: Some(secs), .. } => {
             let on = with(|c| c.playing.as_ref().is_some_and(|p| p.0 == m.id));

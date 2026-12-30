@@ -50,7 +50,16 @@ pub fn team() -> Team {
         };
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
+        // Una release finta, da offrire a chi si collega.
+        let apps = dir.join("release");
+        std::fs::create_dir_all(&apps).unwrap();
+        let name = "proj-linux-amd64.tar.gz";
+        let sums = format!("{}  {name}\n", "0".repeat(64));
+        for (n, t) in [(name, "app"), ("versione.txt", "99.0.0"), ("SHA256SUMS", &sums)] {
+            std::fs::write(apps.join(n), t).unwrap();
+        }
         let cfg = relay::Config {
+            apps: Some(apps),
             oidc: Some(oidc),
             guests: true,
             history: Rule::Choice,
@@ -75,7 +84,7 @@ pub fn team() -> Team {
         let (id_token, access_token) = fake.login("bruno", "app");
         let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();
         let (version, kind) = (TEAM_VERSION, Kind::Window);
-        say(&mut ws, Ask::Hello { version, id_token, access_token, device: "b".into(), kind }).await;
+        say(&mut ws, Ask::Hello { version, level: LEVEL, id_token, access_token, device: "b".into(), kind }).await;
         (addr, ws, fake)
     });
     Team { rt, addr, bruno, fake, dir }

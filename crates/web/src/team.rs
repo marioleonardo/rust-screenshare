@@ -23,6 +23,8 @@ struct Team {
     login: Option<Login>,
     socket: Option<Socket>,
     me: u32,
+    /// La versione dell'app che si scarica da qui.
+    app: String,
     people: Vec<Person>,
     shares: Vec<Share>,
     seen: HashSet<String>,
@@ -246,7 +248,7 @@ fn invited() -> Option<(String, String)> {
 fn visit() {
     let Some((meeting, pin, name)) = with(|t| t.guest.clone()) else { return };
     text("gstate", "Collegamento…");
-    let hello = Ask::Guest { version: TEAM_VERSION, name, meeting, pin };
+    let hello = Ask::Guest { version: TEAM_VERSION, level: LEVEL, name, meeting, pin };
     let s = Socket::raw("/team", json(&hello), event);
     with(|t| t.socket = Some(s));
 }
@@ -513,9 +515,14 @@ async fn connect() {
         }
         t.device.clone()
     });
-    let hello = Ask::Hello { version: TEAM_VERSION, id_token, access_token, device, kind: Kind::Window };
+    let hello = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device, kind: Kind::Window };
     let s = Socket::raw("/team", json(&hello), event);
     with(|t| (t.socket, t.listen) = (Some(s), true));
+}
+
+/// La versione dell'app che offre il server; vuota se non c'è.
+pub fn app() -> String {
+    with(|t| t.app.clone())
 }
 
 /// C'è il collegamento col server.
@@ -565,12 +572,15 @@ fn event(r: Raw) {
         },
     };
     match m {
-        Tell::Welcome { me, team } => {
+        Tell::Welcome { me, team, level, app } => {
             text("tname", if team.is_empty() { "Team" } else { &team });
-            state(&format!("Collegato come {}", me.name));
+            state(&match level > LEVEL {
+                true => "È uscita una versione nuova: ricarica la pagina.".into(),
+                false => format!("Collegato come {}", me.name),
+            });
             show("signin", false);
             show("inside", true);
-            with(|t| t.me = me.id);
+            with(|t| (t.me, t.app) = (me.id, app));
             if with(|t| t.guest.is_some()) {
                 show("team", true);
                 show("guest", false);

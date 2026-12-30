@@ -2,6 +2,7 @@
 //! È usato sia dal server dedicato sia dentro l'app desktop, per la rete locale.
 
 pub mod admin;
+mod apps;
 pub mod client;
 mod edge;
 mod files;
@@ -108,6 +109,8 @@ pub struct Config {
     pub guests: bool,
     /// Quanto dura un minuto per gli avvisi: le prove lo accorciano.
     pub minute: Duration,
+    /// Dove stanno i file di una release da offrire a chi usa l'app. Senza, `app` dentro `data`.
+    pub apps: Option<std::path::PathBuf>,
     /// Senza, HTTP in chiaro.
     pub tls: Option<tls::Files>,
 }
@@ -137,6 +140,7 @@ impl Default for Config {
             encryption: Default::default(),
             guests: false,
             minute: Duration::from_secs(60),
+            apps: None,
             tls: None,
         }
     }
@@ -174,6 +178,8 @@ fn router(cfg: Config, team: Arc<team::Team>) -> Router {
         .route("/team/config", get(login))
         .route("/team/file", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/team/file/{id}", get(download))
+        .route("/app", get(apps::page))
+        .route("/app/{name}", get(apps::file))
         .route("/health", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
         .fallback(web::file)

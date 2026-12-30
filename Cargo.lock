@@ -8308,7 +8308,7 @@ dependencies = [
 
 [[package]]
 name = "proj"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "auto-launch",
@@ -8958,7 +8958,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -11435,7 +11435,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "jpeg-encoder",
  "lz4_flex",
@@ -11722,7 +11722,7 @@ dependencies = [
 
 [[package]]
 name = "web"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
