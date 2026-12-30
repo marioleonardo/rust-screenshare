@@ -68,7 +68,7 @@ Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si p
 
 Con Tailscale si può fare anche senza alcun server: l'app mostra il link da usare nella vostra rete.
 
-Su Linux servono `libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libgbm-dev libasound2-dev cmake nasm`.
+Su Linux servono `libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libgbm-dev libasound2-dev libfontconfig-dev cmake nasm`.
 
 ## Audio e webcam
 

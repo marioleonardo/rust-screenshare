@@ -8,7 +8,7 @@ concurrency:
 env:
   LINUX_LIBS: >-
     libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-    libegl-dev libgbm-dev libasound2-dev cmake nasm xvfb
+    libegl-dev libgbm-dev libasound2-dev libfontconfig-dev cmake nasm xvfb
 
 jobs:
   web:
