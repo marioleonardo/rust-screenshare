@@ -4,19 +4,29 @@ Uno strumento da usare con più clienti: ogni azienda ha il suo server, ospitato
 
 | | Parte | Finita quando |
 |---|---|---|
-| 1 | [Basi](#1-basi) | un server si aggiorna e si ripristina senza perdere dati |
-| 2 | [Dispositivi e più server](#2-dispositivi-e-più-server) | con tre server collegati ne cade uno e gli altri continuano |
-| 3 | [Room](#3-room) | uno trasmette e ognuno vede quello che ha scelto |
-| 4 | [Notifiche e web](#4-notifiche-e-web) | arriva una notifica a pagina chiusa |
-| 5 | [Chiamata diretta](#5-chiamata-diretta) | se il diretto cade, la chiamata continua dal server |
-| 6 | [Il meglio degli altri](#6-il-meglio-degli-altri) | ogni voce c'è in app e web |
-| 7 | [Federazione](#7-federazione) | due aziende si parlano e nessuna vede dati in più |
-| 8 | [GPUI](#8-gpui) | ci sono i numeri per decidere |
+| 1 | [GPUI](#1-gpui) | fa tutto quello che fa la 0.3, con misure uguali o migliori |
+| 2 | [Basi](#2-basi) | un server si aggiorna e si ripristina senza perdere dati |
+| 3 | [Dispositivi e più server](#3-dispositivi-e-più-server) | con tre server collegati ne cade uno e gli altri continuano |
+| 4 | [Room](#4-room) | uno trasmette e ognuno vede quello che ha scelto |
+| 5 | [Notifiche e web](#5-notifiche-e-web) | arriva una notifica a pagina chiusa |
+| 6 | [Chiamata diretta](#6-chiamata-diretta) | se il diretto cade, la chiamata continua dal server |
+| 7 | [Il meglio degli altri](#7-il-meglio-degli-altri) | ogni voce c'è in app e web |
+| 8 | [Federazione](#8-federazione) | due aziende si parlano e nessuna vede dati in più |
 | 9 | [Controllo finale](#9-controllo-finale) | revisione fatta, prove vere superate |
 
 Per ogni parte: PR piccole, prove insieme al codice, CI verde, consumo in attesa rimisurato, versione precedente che funziona ancora.
 
-## 1. Basi
+## 1. GPUI
+
+L'interfaccia dell'app si rifà con [GPUI](https://github.com/zed-industries/gpui), la libreria di Zed e di [Rusty Teams](https://github.com/danieldaeschle/rusty-teams). Il web resta com'è.
+
+1. Prototipo a parte: chat da 10.000 messaggi, un video a schermo intero e quattro insieme, scrittura con emoji e accenti.
+2. Confronto con egui: avvio, memoria, CPU, fluidità, ritardo del video. Si resta su egui solo se qualcosa peggiora e non si riesce a risolvere. Riserva: Slint.
+3. Tutta l'interfaccia, con le prove. Egui si toglie. Impostazioni e chat della 0.3 si conservano.
+
+La prima release è la 0.4, quando fa tutto quello che fa la 0.3. L'attesa a finestra chiusa non usa l'interfaccia e resta leggera.
+
+## 2. Basi
 
 - App e server di versioni diverse si capiscono. Oggi si rifiutano.
 - Avviso quando esce una versione nuova. L'app si scarica dal proprio server.
@@ -24,14 +34,14 @@ Per ogni parte: PR piccole, prove insieme al codice, CI verde, consumo in attesa
 - Guida per installare, fare la copia di sicurezza, ripristinare e aggiornare.
 - Chiave del server nel portachiavi, con "Dimentica".
 
-## 2. Dispositivi e più server
+## 3. Dispositivi e più server
 
 - Ogni dispositivo ha un nome, come `mario-portatile`, che si può cambiare. Sotto resta un codice fisso.
 - L'accesso dura a lungo. Da "I miei dispositivi" si scollega un computer perso.
 - La stessa persona sta in chiamata con più dispositivi, ognuno col suo riquadro. Si può sentire e parlare anche da più di uno; ogni microfono e altoparlante si accende e spegne con un tocco. Chi entra col secondo parte muto, per non fischiare.
 - L'app resta collegata a più server, con un accesso per ognuno: una sola icona, una sola finestra, il nome del server accanto a ogni chat. I dati di un server non passano a un altro.
 
-## 3. Room
+## 4. Room
 
 Sono i gruppi della chat, con in più la trasmissione. Ci si iscrive a più room insieme.
 
@@ -39,40 +49,40 @@ Sono i gruppi della chat, con in più la trasmissione. Ci si iscrive a più room
 
 **Temporanee**: per un evento, con un codice o un link generato.
 
-- Restano nel tempo e si possono riaprire, come i link di Google Meet. Chi ha un account entra anche prima e dopo l'evento.
+- Restano nel tempo e si possono riaprire, come i link di Google Meet. Chi ha un account entra anche prima e dopo l'evento. Dopo un anno senza uso si archiviano.
 - Durante l'evento gli ospiti entrano da soli, o quando qualcuno li accetta se la room è impostata così. Fuori orario aspettano.
-- Tutti gli invitati con un account aggiungono e gestiscono gli ospiti. Chi ha creato la room può tenerlo solo per sé. Un ospite non invita altri ospiti.
+- Tutti gli invitati con un account aggiungono e gestiscono gli ospiti. Chi ha creato la room può tenerlo solo per sé. Un ospite non invita altri ospiti. Se chi la gestisce non c'è più, passa a un amministratore.
 - Il server deve accettare ospiti.
 
-**Quando qualcuno trasmette**: finestra piccola, schermo intero, banner da cliccare o niente; muta o con audio. C'è una regola generale e, entrando, una per ogni room. Se trasmettono in più room, una finestra sola a riquadri.
+**Quando qualcuno trasmette**: finestra piccola, schermo intero, banner da cliccare o niente; muta o con audio. C'è una regola generale e, entrando, una per ogni room. Di base: finestra piccola e muta. Se trasmettono in più room, una finestra sola a riquadri.
 
 **Trasmettere**: un clic dal menu dell'icona, con l'ultimo schermo usato. L'icona diventa rossa. Mai senza un clic.
 
 In attesa si consuma quasi come oggi: circa 20 MB e CPU quasi a zero, da rimisurare con più server.
 
-## 4. Notifiche e web
+## 5. Notifiche e web
 
 - Ognuno sceglie cosa mostrare, in app e web. Di base il testo si vede nelle chat normali e non in quelle cifrate.
 - Pagina **installabile** su telefono e computer, con notifiche anche a pagina chiusa.
-- [Room](#3-room): iscriversi, entrare con un codice, vedere da sole le trasmissioni a pagina aperta.
+- [Room](#4-room): iscriversi, entrare con un codice, vedere da sole le trasmissioni a pagina aperta.
 - Finestrella sempre in primo piano e schermo intero.
 - Trasmettere con audio e webcam, dove il browser lo permette. Frecce e cerchi come nell'app.
-- Telefono come [secondo dispositivo](#2-dispositivi-e-più-server), con un QR.
+- Telefono come [secondo dispositivo](#3-dispositivi-e-più-server), con un QR.
 - Registrare sul proprio computer, avvisando tutti.
 - Scelta di microfono e webcam, sfondo sfocato, file più grandi di 20 MB.
 
 Restano solo nell'app: farsi comandare, trasmettere dall'icona, trascrizione e riassunto.
 
-## 5. Chiamata diretta
+## 6. Chiamata diretta
 
 Oggi va diretto solo lo schermo, in due e tra due app.
 
 - In due vanno diretti schermo, voce, webcam e file. Poi anche dal browser, con WebRTC.
-- La imposta chi gestisce la [room](#3-room), fissa o temporanea, anche durante la chiamata e anche con un ospite. Gli altri non la cambiano, ma vedono sempre se si è diretti: in quel caso i due si mostrano l'indirizzo di rete.
+- Parte spenta. La imposta chi gestisce la [room](#4-room), fissa o temporanea, anche durante la chiamata e anche con un ospite. Gli altri non la cambiano, ma vedono sempre se si è diretti: in quel caso i due si mostrano l'indirizzo di rete.
 - Se entra un terzo, o il diretto cade, si passa dal server senza interrompere.
 - Si misurano ritardo, CPU e quante volte riesce.
 
-## 6. Il meglio degli altri
+## 7. Il meglio degli altri
 
 | Cosa | Da chi |
 |---|---|
@@ -86,7 +96,7 @@ Oggi va diretto solo lo schermo, in due e tra due app.
 
 Prima di ogni voce si guarda anche come la fanno Mattermost, Rocket.Chat, Element, Nextcloud Talk e Jitsi.
 
-## 7. Federazione
+## 8. Federazione
 
 Aziende diverse, ognuna col suo server e il suo accesso, che si parlano come in Teams.
 
@@ -96,11 +106,7 @@ Aziende diverse, ognuna col suo server e il suo accesso, che si parlano come in 
 - Una persona esterna si cerca solo con l'indirizzo completo. Il primo messaggio si accetta o si blocca. Il nome dell'azienda si vede sempre.
 - Valgono le regole normali: in chiaro o cifrata. Se una delle due aziende obbliga la cifratura, vale per entrambe. Ogni server tiene la sua copia, se la cronologia è accesa.
 
-In ordine: chat e presenza, chiamate e schermo, [room](#3-room) condivise. Per i dati personali scambiati tra aziende serve il parere di chi segue la parte legale.
-
-## 8. GPUI
-
-Un prototipo con la libreria di [Rusty Teams](https://github.com/danieldaeschle/rusty-teams): elenco delle chat, conversazione da 10.000 messaggi, video. Si confronta con egui sullo stesso computer: avvio, memoria, CPU, fluidità, aspetto, accessibilità. Se conviene si passa a GPUI; il web non cambia.
+In ordine: chat e presenza, chiamate e schermo, [room](#4-room) condivise. Per i dati personali scambiati tra aziende serve il parere di chi segue la parte legale.
 
 ## 9. Controllo finale
 
