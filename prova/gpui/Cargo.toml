@@ -1,0 +1,12 @@
+[package]
+name = "prova-gpui"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+comune = { path = "../comune" }
+gpui-kit = "1.2"
+image = { version = "0.25", default-features = false }
+
+[workspace]
+[profile.release]
+strip = true

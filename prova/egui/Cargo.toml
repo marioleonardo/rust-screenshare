@@ -1,0 +1,13 @@
+[package]
+name = "prova-egui"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+comune = { path = "../comune" }
+eframe = "0.38"
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
+
+
+[workspace]
+[profile.release]
+strip = true

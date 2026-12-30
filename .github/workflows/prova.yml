@@ -1,0 +1,29 @@
+# Solo in questo ramo: misura GPUI ed egui su Windows e Mac.
+name: Prova GPUI
+on: push
+permissions:
+  contents: read
+jobs:
+  misura:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        lib: [gpui, egui]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+        working-directory: prova/${{ matrix.lib }}
+      - working-directory: prova/${{ matrix.lib }}
+        run: |
+          ls -l target/release/prova-${{ matrix.lib }}*
+          for giro in 1 2; do for s in idle scroll video four tiles; do
+            target/release/prova-${{ matrix.lib }} $s & p=$!
+            ( sleep 45; kill $p 2>/dev/null ) & g=$!
+            wait $p || echo "$s: uscita $?"
+            kill $g 2>/dev/null || true
+          done; done
