@@ -271,7 +271,18 @@ pub fn pill(
     f: impl Fn(&mut App, &mut Window, &mut Cx) + 'static,
 ) -> Button {
     let name = name.into();
-    let b = Button::new(ElementId::Name(name.clone())).label(name).small().aria_selected(on).on_click(does(cx, f));
+    pick(ElementId::Name(name.clone()), name, on, cx, f)
+}
+
+/// Come sopra, per scritte che cambiano o possono ripetersi.
+pub fn pick(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    on: bool,
+    cx: &Cx,
+    f: impl Fn(&mut App, &mut Window, &mut Cx) + 'static,
+) -> Button {
+    let b = Button::new(id).label(name).small().aria_selected(on).on_click(does(cx, f));
     if on {
         b.primary()
     } else {

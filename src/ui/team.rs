@@ -489,11 +489,17 @@ impl App {
         let mut all = row().child(kit::pill("Tutto il team", only.is_empty(), cx, |a, _, _| a.squad.only.clear()));
         for p in &others {
             let (tag, name) = (p.tag.clone(), p.name.clone());
-            all = all.child(kit::pill(p.name.clone(), only.contains_key(&p.tag), cx, move |a, _, _| {
-                if a.squad.only.remove(&tag).is_none() {
-                    a.squad.only.insert(tag.clone(), name.clone());
-                }
-            }));
+            all = all.child(kit::pick(
+                SharedString::from(p.tag.clone()),
+                p.name.clone(),
+                only.contains_key(&p.tag),
+                cx,
+                move |a, _, _| {
+                    if a.squad.only.remove(&tag).is_none() {
+                        a.squad.only.insert(tag.clone(), name.clone());
+                    }
+                },
+            ));
         }
         for (tag, name) in only.iter().filter(|(t, _)| !others.iter().any(|p| p.tag == **t)) {
             let tag = tag.clone();

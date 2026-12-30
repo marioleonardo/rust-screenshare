@@ -1,6 +1,6 @@
 //! Registrazione e trascrizione, uguali per chi trasmette e per chi guarda.
 
-use super::kit::{button, danger, does, modal, named, primary, progress, row, strong, u, weak};
+use super::kit::{button, does, modal, named, primary, progress, row, strong, u, weak};
 use super::*;
 use crate::recording::{Packet, Plan, Recording, Screen};
 use crate::speech::{Model, LANGUAGES, MODELS};
@@ -174,7 +174,12 @@ impl App {
             if s.stopped {
                 return say("Finisco la trascrizione…").into_any_element();
             }
-            let b = danger(format!("Ferma registrazione {:02}:{:02}", s.seconds / 60, s.seconds % 60));
+            // Nome fisso: la scritta cambia ogni secondo e il clic si perderebbe.
+            let b = Button::new("ferma-registrazione").danger().label(format!(
+                "Ferma registrazione {:02}:{:02}",
+                s.seconds / 60,
+                s.seconds % 60
+            ));
             return b
                 .small()
                 .on_click(does(cx, |a, _, _| a.record.now.iter().for_each(|r| r.stop())))

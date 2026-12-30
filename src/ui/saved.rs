@@ -75,8 +75,30 @@ fn old_file() -> Option<PathBuf> {
 #[derive(Deserialize)]
 struct OldKeys {
     modifiers: OldMods,
-    logical_key: String,
+    logical_key: Name,
 }
+
+/// Il nome di un tasto: era scritto senza virgolette.
+struct Name(String);
+
+impl<'de> Deserialize<'de> for Name {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = Name;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("un tasto")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Name, E> {
+                Ok(Name(s.into()))
+            }
+        }
+        d.deserialize_identifier(V)
+    }
+}
+
+#[derive(Deserialize)]
+struct OldFour([OldKeys; 4]);
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -90,7 +112,7 @@ struct OldMods {
 /// Le scorciatoie si leggono a parte: erano scritte in un altro modo.
 #[derive(Deserialize)]
 struct OldShortcuts {
-    shortcuts: Option<Vec<OldKeys>>,
+    shortcuts: OldFour,
 }
 
 fn parse_old(text: &str) -> Option<Settings> {
@@ -126,16 +148,14 @@ fn parse_old(text: &str) -> Option<Settings> {
         }
     }
     let o: Old = ron::from_str(app).ok()?;
-    let keys = ron::from_str::<OldShortcuts>(app).ok().and_then(|o| o.shortcuts).and_then(|all| {
-        let one = |k: OldKeys| Keys {
-            command: k.modifiers.command,
-            ctrl: k.modifiers.ctrl && cfg!(target_os = "macos"),
-            alt: k.modifiers.alt,
-            shift: k.modifiers.shift,
-            key: k.logical_key.trim_start_matches("Num").to_uppercase(),
-        };
-        <[Keys; 4]>::try_from(all.into_iter().map(one).collect::<Vec<_>>()).ok()
-    });
+    let one = |k: OldKeys| Keys {
+        command: k.modifiers.command,
+        ctrl: k.modifiers.ctrl && cfg!(target_os = "macos"),
+        alt: k.modifiers.alt,
+        shift: k.modifiers.shift,
+        key: k.logical_key.0.trim_start_matches("Num").to_uppercase(),
+    };
+    let keys = ron::from_str::<OldShortcuts>(app).ok().map(|o| o.shortcuts.0.map(one));
     Some(Settings {
         params: o.params,
         remote: o.remote,

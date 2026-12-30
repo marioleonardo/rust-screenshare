@@ -1,37 +1,20 @@
 //! Il team visto dalla finestra: un collega trasmette e lo schermo si apre da solo.
 
 mod mano;
+mod squadra;
 
 use futures_util::{SinkExt, StreamExt};
 use mano::Hand;
-use relay::client::{dial, Socket};
-use relay::oidc::Oidc;
+use relay::client::Socket;
 use relay::tokio_tungstenite::tungstenite::Message;
 use screenshare::caster::{Caster, Config};
-use screenshare::login::{self, Prefs};
 use screenshare::source::Target;
+use squadra::{hear, say, team, Team};
 use std::sync::Arc;
 use std::time::Duration;
 use video::board::{Op, Stroke};
 use video::chat::*;
 use video::team::*;
-
-async fn say(ws: &mut Socket, a: Ask) {
-    ws.send(Message::text(json(&a))).await.unwrap();
-}
-
-async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
-    let find = async {
-        loop {
-            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
-                if let Some(v) = parse(&t).ok().and_then(&f) {
-                    return v;
-                }
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), find).await.expect("messaggio mai arrivato")
-}
 
 fn webcam_lavagna_e_stanze(h: &mut Hand, rt: &tokio::runtime::Runtime, bruno: &mut Socket, call: u32) {
     h.click("Webcam");
@@ -131,49 +114,7 @@ fn organizzazione(h: &mut Hand, fake: &fakeoidc::Fake) {
 
 #[test]
 fn lo_schermo_del_collega_si_apre_da_solo() {
-    let dir = std::env::temp_dir().join(format!("proj-squadra-{}", std::process::id()));
-    std::env::set_var("PROJ_HOME", &dir);
-    std::env::set_var("PROJ_FAKE_CAMERA", "1");
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (addr, mut bruno, fake) = rt.block_on(async {
-        let fake = fakeoidc::Fake::start(0).await;
-        let oidc = Oidc {
-            issuer: fake.issuer.clone(),
-            client_id: "app".into(),
-            web_client_id: "web".into(),
-            ..Default::default()
-        };
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("http://{}", l.local_addr().unwrap());
-        let cfg = relay::Config {
-            oidc: Some(oidc),
-            guests: true,
-            history: Rule::Choice,
-            encryption: Rule::Choice,
-            zitadel: Some(relay::admin::Zitadel {
-                token: relay::Secret(fakeoidc::zitadel::TOKEN.into()),
-                project: fakeoidc::zitadel::PROJECT.into(),
-            }),
-            ..Default::default()
-        };
-        tokio::spawn(relay::serve(l, cfg, std::future::pending()));
-        let browser = |url: &str| {
-            let url = format!("{url}&login_hint=anna");
-            tokio::spawn(async move {
-                relay::client::tls();
-                reqwest::Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
-            });
-            Ok(())
-        };
-        login::sign_in(&addr, None, browser).await.unwrap();
-        Prefs { server: addr.clone(), signed_in: true, ..Prefs::load() }.save().unwrap();
-        let (id_token, access_token) = fake.login("bruno", "app");
-        let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();
-        let (version, kind) = (TEAM_VERSION, Kind::Window);
-        say(&mut ws, Ask::Hello { version, id_token, access_token, device: "b".into(), kind }).await;
-        (addr, ws, fake)
-    });
-
+    let Team { rt, addr, mut bruno, fake, dir } = team();
     let mut h = Hand::new(1000.0, 720.0);
     h.sees("Bruno Prova");
     h.sees("Nessuno sta trasmettendo.");

@@ -253,7 +253,7 @@ impl App {
         let mut who = row().child(pill("Tutti", f.m.invited.is_empty(), cx, |a, _, _| a.form(|f| f.m.invited.clear())));
         for c in s.contacts.iter().filter(|c| s.me.as_ref().is_none_or(|m| m.tag != c.tag)) {
             let (on, tag) = (f.m.invited.contains(&c.tag), c.tag.clone());
-            who = who.child(pill(c.name.clone(), on, cx, move |a, _, _| {
+            who = who.child(kit::pick(SharedString::from(c.tag.clone()), c.name.clone(), on, cx, move |a, _, _| {
                 a.form(|f| match on {
                     true => f.m.invited.retain(|t| *t != tag),
                     false => f.m.invited.push(tag.clone()),

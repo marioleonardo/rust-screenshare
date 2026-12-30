@@ -815,12 +815,13 @@ impl App {
             let mut all = row();
             for c in s.contacts.iter().filter(|c| c.tag != me) {
                 let (on, tag) = (g.members.contains(&c.tag), c.tag.clone());
-                all = all.child(pill(c.name.clone(), on, cx, move |a, _, _| {
-                    change(a, |g| match on {
-                        true => g.members.retain(|t| *t != tag),
-                        false => g.members.push(tag.clone()),
-                    })
-                }));
+                all =
+                    all.child(kit::pick(SharedString::from(c.tag.clone()), c.name.clone(), on, cx, move |a, _, _| {
+                        change(a, |g| match on {
+                            true => g.members.retain(|t| *t != tag),
+                            false => g.members.push(tag.clone()),
+                        })
+                    }));
             }
             let t = "Chi ne fa parte. Senza scegliere nessuno diventa un canale aperto a tutto il team.";
             form = form.child(named(t, all, cx));
@@ -1211,9 +1212,9 @@ impl App {
         card.child(row().gap_1().children(chat::reactions(m, &s.names).into_iter().map(|(e, who)| {
             let mine = m.reactions.get(&s.me) == Some(&e);
             let (with, to) = (s.with.clone(), m.id.clone());
-            let label = format!("{e} {}", who.len());
+            let (id, label) = (SharedString::from(e.clone()), format!("{e} {}", who.len()));
             let emoji = if mine { String::new() } else { e };
-            let b = pill(label, mine, cx, move |a, _, _| {
+            let b = kit::pick(id, label, mine, cx, move |a, _, _| {
                 a.attempt(|l| l.say(&with, Body::React { to: to.clone(), emoji: emoji.clone() }));
             });
             b.xsmall().rounded_full().tooltip(who.join(", "))

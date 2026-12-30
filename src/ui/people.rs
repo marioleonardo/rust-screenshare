@@ -1,6 +1,6 @@
 //! Le persone dell'organizzazione, per chi le amministra.
 
-use super::kit::{alert, button, danger, does, go, menu, person, pill, primary, row, strong, weak, Item, Shape};
+use super::kit::{alert, button, danger, does, go, menu, person, primary, row, strong, weak, Item, Shape};
 use super::*;
 use crate::team::State;
 use gpui_kit::component::spinner::Spinner;
@@ -93,8 +93,13 @@ impl App {
         let mut list = row();
         for c in all {
             let org = c.id.clone();
-            list = list
-                .child(pill(c.name.clone(), c.id == mine, cx, move |a, _, _| a.admin(Act::List { org: org.clone() })));
+            list = list.child(kit::pick(
+                SharedString::from(c.id.clone()),
+                c.name.clone(),
+                c.id == mine,
+                cx,
+                move |a, _, _| a.admin(Act::List { org: org.clone() }),
+            ));
         }
         let name = self.setup.people.company.clone();
         let new = self

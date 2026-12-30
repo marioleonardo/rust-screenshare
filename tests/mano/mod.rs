@@ -107,6 +107,23 @@ impl Hand {
         self.click_at(e.bounds().center());
     }
 
+    /// Porta il mouse su un testo.
+    #[track_caller]
+    pub fn over(&mut self, text: &str) {
+        self.sees(text);
+        let found =
+            self.with(|w, _| texts(w).iter().rev().find(|t| t.visible() && t.text() == text).map(|t| t.bounds()));
+        let p = found.unwrap_or_else(|| panic!("non si vede: {text}")).center();
+        self.with(|w, cx| w.pointer_move(p, None, cx));
+        self.step();
+    }
+
+    /// Sceglie una voce di menu, che può non avere un nome per i lettori di schermo.
+    #[track_caller]
+    pub fn menu(&mut self, name: &str) {
+        self.click(name);
+    }
+
     pub fn click_at(&mut self, p: Point<Pixels>) {
         self.with(|w, cx| {
             w.pointer_move(p, None, cx);

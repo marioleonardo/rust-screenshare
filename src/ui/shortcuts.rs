@@ -204,11 +204,12 @@ mod tests {
 
     #[test]
     fn una_lettera_sola_non_basta() {
-        let (mut s, key) = (Shortcuts::default(), |k: &'static str| Keystroke::parse(k).unwrap());
+        let main = if cfg!(target_os = "macos") { "cmd-" } else { "ctrl-" };
+        let (mut s, key) = (Shortcuts::default(), |k: &str| Keystroke::parse(k.replace("main-", main).leak()).unwrap());
         assert!(!s.choose(Action::Pause, &key("k")) && !s.choose(Action::Pause, &key("shift-k")));
-        assert!(!s.choose(Action::Pause, &key("secondary-shift-s")), "già presa");
+        assert!(!s.choose(Action::Pause, &key("main-shift-s")), "già presa");
         assert!(s.choose(Action::Pause, &key("f6")));
         assert_eq!(s.pressed(&key("f6")), Some(Action::Pause));
-        assert_eq!(s.pressed(&key("secondary-shift-x")), Some(Action::Stop));
+        assert_eq!(s.pressed(&key("main-shift-x")), Some(Action::Stop));
     }
 }
