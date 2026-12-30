@@ -107,6 +107,15 @@ impl Hand {
         self.click_at(e.bounds().center());
     }
 
+    /// Per i pulsanti la cui scritta cambia di continuo.
+    #[track_caller]
+    pub fn click_like(&mut self, start: &str) {
+        self.sees(start);
+        let name = self.all().into_iter().find(|t| t.starts_with(start)).unwrap();
+        let p = self.find(&name).unwrap().bounds().center();
+        self.click_at(p);
+    }
+
     /// Porta il mouse su un testo.
     #[track_caller]
     pub fn over(&mut self, text: &str) {
