@@ -519,7 +519,7 @@ impl Lobby {
         let sent = self.book(|b| {
             let body = b.dress(to, &id, &body)?;
             let said = Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body: body.clone() };
-            b.add(said);
+            b.own(said);
             Ok::<_, String>(body)
         });
         let body = sent.unwrap_or(Err("non ti sei ancora collegato al team".into()))?;
@@ -533,9 +533,14 @@ impl Lobby {
             return Err("non si è sentita nessuna voce".into());
         }
         let name = format!("vocale-{}.ogg", jiff::ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S"));
-        let path = self.book(|b| b.place_for(&chat::new_id(), &name)).ok_or("non ti sei ancora collegato al team")?;
+        let path =
+            self.book(|b| b.place_for(to, &chat::new_id(), &name)).ok_or("non ti sei ancora collegato al team")?;
+        let mut o = std::fs::File::options();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let save = std::fs::create_dir_all(path.parent().unwrap())
-            .and_then(|_| std::fs::write(&path, video::ogg::write(packets)));
+            .and_then(|_| std::io::Write::write_all(&mut o.open(&path)?, &video::ogg::write(packets)));
         save.map_err(|e| format!("il messaggio non si salva: {e}"))?;
         self.send(to, path, Some(name), Some(video::ogg::seconds(packets.len())))
     }
@@ -559,7 +564,7 @@ impl Lobby {
         let ready = self.book(|b| {
             let body = Body::File { name, size: size.len(), file: String::new(), key: None, voice };
             b.dress(to, &id, &body)?;
-            b.add(Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body });
+            b.own(Said { id: id.clone(), from: b.me.clone(), to: to.into(), at: chat::now(), body });
             b.saved(to, &id, path.clone());
             Ok::<_, String>(())
         });
@@ -634,8 +639,7 @@ impl Lobby {
 
     /// Cambia le proprie preferenze, qui e sul server.
     pub fn prefer(&self, f: impl FnOnce(&mut Wishes)) {
-        let mut wishes = self.state().office.mine;
-        f(&mut wishes);
+        let Some(wishes) = self.book(|b| b.choose(f)) else { return };
         self.shared.update(|s| s.office.mine = wishes.clone());
         self.ask(Ask::Prefer { wishes });
     }
@@ -643,7 +647,7 @@ impl Lobby {
     /// Prende un allegato conservato sul server.
     pub fn fetch(&self, with: &str, id: &str) {
         let find = |b: &mut Book| match &b.thread(with)?.find(id)?.content {
-            Content::File { name, file, key, .. } => Some((b.place_for(id, name), file.clone(), key.clone())),
+            Content::File { name, file, key, .. } => Some((b.place_for(with, id, name), file.clone(), key.clone())),
             _ => None,
         };
         let Some((path, file, key)) = self.book(find).flatten() else { return };
@@ -1137,8 +1141,10 @@ fn meet(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, m: Meet) {
     let weak = Arc::downgrade(shared);
     let place = move |id: &str, name: &str| {
         let s = weak.upgrade()?;
+        // Un ospite non manda file: arriverebbero senza un messaggio che dica di chi sono.
+        let from = s.state.lock().unwrap().people.iter().find(|p| p.id == with)?.tag.clone();
         let b = s.book.lock().unwrap();
-        b.as_ref().map(|b| b.place_for(id, name))
+        b.as_ref().map(|b| b.place_for(&from, id, name))
     };
     // Prima si lascia andare quello vecchio.
     shared.pair.lock().unwrap().take();
@@ -1165,15 +1171,24 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
     }
     let open = b.ring.unwrap(&said);
     let place = match &open {
-        Ok(Body::File { name, file, key, .. }) => Some((b.place_for(&said.id, name), file.clone(), key.clone())),
+        Ok(Body::File { name, file, key, .. }) => Some((b.place_for(&with, &said.id, name), file.clone(), key.clone())),
         _ => None,
     };
+    // Un secondo messaggio con lo stesso numero non deve cambiare il file del primo.
+    let same = |file: &str| {
+        let m = b.thread(&with).and_then(|t| t.find(&said.id));
+        m.is_some_and(|m| {
+            m.from.tag == said.from.tag && matches!(&m.content, Content::File { file: f, path: None, .. } if f == file)
+        })
+    };
+    let place = place.filter(|(_, file, _)| new || same(file));
     // È già arrivato direttamente, o è andato a un altro mio computer.
     let place = place.filter(|(path, file, _)| {
-        if file.is_empty() && path.is_file() {
+        let there = path.is_file();
+        if there {
             b.saved(&with, &said.id, path.clone());
         }
-        !file.is_empty()
+        !there && !file.is_empty()
     });
     let me = b.me.tag.clone();
     let group = b.office.groups.iter().find(|g| g.id == with).map(|g| g.name.clone());

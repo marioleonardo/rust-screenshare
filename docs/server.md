@@ -110,7 +110,7 @@ Ogni azienda ha il suo server, e le persone di due aziende possono scriversi e c
 2. Chi amministra apre **Impostazioni, Altre aziende** e aggiunge l'indirizzo dell'altra. Finché non l'hanno fatto tutte e due non succede niente.
 3. Confrontate a voce i due codici: se sono gli stessi, nessuno è in mezzo.
 
-Lì si sceglie anche chi può parlare con l'esterno, e cosa: file, chiamate e schermi, room in comune, controllo di un vostro computer (spento finché non lo accendete). Una persona di fuori si trova solo col suo indirizzo completo (`nome.cognome@chat.example.com`), e può scrivere al massimo tre messaggi prima di essere accettata. Ognuna delle due aziende può interrompere subito. Se una obbliga la cifratura vale per entrambe, e ogni server tiene la sua copia solo se ha la cronologia accesa.
+Lì si sceglie anche chi può parlare con l'esterno, e cosa: file, chiamate e schermi, room in comune, controllo di un vostro computer (spento finché non lo accendete). Una persona di fuori si trova solo col suo indirizzo completo (`nome.cognome@chat.example.com`), e può scrivere al massimo tre messaggi prima di essere accettata. Ognuna delle due aziende può interrompere subito, e se una manda troppo l'altra la rallenta. Se una obbliga la cifratura vale per entrambe, e ogni server tiene la sua copia solo se ha la cronologia accesa.
 
 Una chiamata vive sul server di chi chiama. Chi risponde passa dal suo, che porta voce e schermi da una parte all'altra: serve banda su tutti e due. Se la chiamata diretta è accesa, in due ci si vede l'indirizzo di rete come tra colleghi.
 
@@ -197,7 +197,7 @@ I ruoli possono avere altri nomi: `OIDC_ADMIN_ROLE` e `OIDC_OWNER_ROLE`.
 
 **In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
 
-Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=false` spegne tutto, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.
+Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=false` spegne tutto, anche verso altre aziende, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.
 
 Il team vive nella memoria di un solo server: i relay in cascata servono per gli spettatori, non per l'accesso.
 

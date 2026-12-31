@@ -5,6 +5,7 @@ use screenshare::{agent, diary, ui};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    screenshare::login::private();
     diary::start(args.iter().any(|a| a == agent::FLAG));
     if args.iter().any(|a| a == agent::FLAG) {
         if let Err(e) = agent::run() {

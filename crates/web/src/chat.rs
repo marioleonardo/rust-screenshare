@@ -326,16 +326,13 @@ fn send(to: &str, body: Body) -> Result<(), String> {
 }
 
 fn send_as(id: String, to: &str, body: Body) -> Result<(), String> {
-    let body = with(|c| match c.sealed(to) {
-        true => c.ring.wrap(&c.office, to, &id, &body),
-        false => Ok(body.clone()),
-    })?;
+    let body = with(|c| c.ring.dress(&c.office, c.threads.get(to), to, &id, &body))?;
     if !body.letter() && !crate::team::linked() {
         return Err("non sei collegato: riprova tra poco".into());
     }
     // Anche reazioni, correzioni ed eliminazioni: il server non le rimanda a chi le ha fatte.
     let said = Said { id: id.clone(), from: with(|c| c.me.clone()), to: to.into(), at: clock(), body: body.clone() };
-    with(|c| c.write(to, Line::Said { said }));
+    with(|c| c.write(to, Line::Said { said, far: false }));
     save();
     ask(Ask::Say { id, to: to.into(), body });
     draw();
@@ -348,10 +345,7 @@ fn say_later(to: &str, body: Body, at: u64) -> Result<(), String> {
         return Err("non sei collegato: riprova tra poco".into());
     }
     let id = if with(|c| c.me.tag == to) { format!("{REMINDER}{}", id()) } else { id() };
-    let body = with(|c| match c.sealed(to) {
-        true => c.ring.wrap(&c.office, to, &id, &body),
-        false => Ok(body.clone()),
-    })?;
+    let body = with(|c| c.ring.dress(&c.office, None, to, &id, &body))?;
     ask(Ask::Later { id, to: to.into(), body, at });
     Ok(())
 }
@@ -904,7 +898,7 @@ fn received(n: Option<u64>, said: Said) {
         return;
     }
     let (id, at, letter) = (said.id.clone(), said.at, said.body.letter());
-    with(|c| c.write(&w, Line::Said { said }));
+    with(|c| c.write(&w, Line::Said { said, far: true }));
     if !letter {
         return;
     }
@@ -948,7 +942,9 @@ pub fn event(m: Tell) {
             let old: Vec<(String, String, Body)> = with(|c| {
                 let said = |id: &str| {
                     c.kept.lines.iter().find_map(|(w, l)| match l {
-                        Line::Said { said } if said.id == id => Some((w.clone(), id.to_string(), said.body.clone())),
+                        Line::Said { said, .. } if said.id == id => {
+                            Some((w.clone(), id.to_string(), said.body.clone()))
+                        }
                         _ => None,
                     })
                 };
@@ -1042,6 +1038,16 @@ pub fn office() -> (Office, Contact, Standing) {
     with(|c| (c.office.clone(), c.me.clone(), c.ring.standing(&c.office)))
 }
 
+/// Mi occupo io degli ospiti di questa room.
+pub fn hosts(room: &str) -> bool {
+    with(|c| c.office.groups.iter().any(|g| g.id == room && g.door.is_some() && g.hosts(&c.me.tag)))
+}
+
+/// «Cifra tutte» è accesa, qui o sul server.
+pub fn seals_all() -> bool {
+    with(|c| c.ring.all(&c.office))
+}
+
 pub fn contacts() -> Vec<Contact> {
     with(|c| c.contacts.iter().filter(|p| p.tag != c.me.tag).cloned().collect())
 }
@@ -1052,10 +1058,8 @@ pub fn everybody() -> Vec<Contact> {
 }
 
 pub fn prefer(f: impl FnOnce(&mut Wishes)) {
-    let wishes = with(|c| {
-        f(&mut c.office.mine);
-        c.office.mine.clone()
-    });
+    let wishes = with(|c| c.ring.choose(&mut c.office, f));
+    save_ring();
     ask(Ask::Prefer { wishes });
 }
 
@@ -1541,17 +1545,30 @@ fn header(w: &str) {
         all.push(row);
     }
     all.extend(outside.and_then(crate::abroad::bar));
+    let fresh = with(|c| c.ring.fresh(w).iter().map(|t| c.name(t)).collect::<Vec<_>>());
+    if !fresh.is_empty() {
+        let row = el("div", "chips all", "");
+        let _ = row.append_child(&el("span", "", &format!("Da adesso legge anche {}.", fresh.join(", "))));
+        let w = w.to_string();
+        let _ = row.append_child(&button("small", "Va bene", move || {
+            with(|c| c.ring.noted(&w));
+            save_ring();
+            draw();
+        }));
+        all.push(row);
+    }
     if changed || digits {
         let row = el("div", "stack all", "");
         if changed {
             let t = format!("La chiave di {name} è cambiata: di solito è un codice di recupero nuovo. Chiama per confrontare le cifre prima di fidarti.");
             let _ = row.append_child(&el("strong", "", &t));
         }
-        match with(|c| c.ring.digits(w)) {
+        let seen = with(|c| c.ring.digits(w));
+        match &seen {
             Some(d) => {
                 let t = format!("Leggetevi a voce queste cifre. Se {name} vede le stesse, nessuno è in mezzo.");
                 let _ = row.append_child(&el("span", "hint", &t));
-                let _ = row.append_child(&el("code", "", &d));
+                let _ = row.append_child(&el("code", "", d));
             }
             None => {
                 let _ = row.append_child(&el(
@@ -1564,9 +1581,10 @@ fn header(w: &str) {
         if changed {
             let w = w.to_string();
             let _ = row.append_child(&button("danger", "Sono le stesse, mi fido", move || {
-                with(|c| c.ring.trust(&w));
+                let yes = seen.as_ref().is_some_and(|d| with(|c| c.ring.trust(&w, d)));
                 save_ring();
                 reload();
+                report(if yes { Ok(()) } else { Err("Le cifre sono appena cambiate: riguardale.".into()) });
             }));
         } else {
             let _ = row.append_child(&button("", "Chiudi", || set(|c| c.digits = false)));
@@ -1939,7 +1957,7 @@ fn again(w: &str, id: &str) {
         let m = c.threads.get_mut(w)?.find_mut(id)?;
         m.error = None;
         c.kept.lines.iter().find_map(|(_, l)| match l {
-            Line::Said { said } if said.id == id => Some(said.body.clone()),
+            Line::Said { said, .. } if said.id == id => Some(said.body.clone()),
             _ => None,
         })
     });

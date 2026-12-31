@@ -884,6 +884,15 @@ impl App {
             let close = button("Chiudi").on_click(does(cx, |a, _, _| a.talk.find = None));
             top = top.child(div().flex().gap_2().child(div().flex_1().child(f)).child(close));
         }
+        let fresh = self.with(|l| l.book(|b| b.ring.fresh(with))).flatten().unwrap_or_default();
+        if !fresh.is_empty() {
+            let names: Vec<String> = fresh.iter().map(|t| s.title(t).unwrap_or("una persona nuova".into())).collect();
+            let ok = with.to_string();
+            let ok = button("Va bene").small().on_click(does(cx, move |a, _, _| {
+                a.with(|l| l.book(|b| b.noted(&ok)));
+            }));
+            top = top.child(row().child(say(format!("Da adesso legge anche {}.", names.join(", ")))).child(ok));
+        }
         let changed = self.with(|l| l.book(|b| b.ring.changed(with))).flatten().unwrap_or(false);
         if changed {
             top = top.child(alert(format!("La chiave di {name} è cambiata: di solito è un codice di recupero nuovo. Chiama per confrontare le cifre prima di fidarti."), cx));
@@ -891,20 +900,23 @@ impl App {
         if self.talk.digits || changed {
             let digits = self.with(|l| l.book(|b| b.ring.digits(with))).flatten().flatten();
             let none = "Le cifre ci sono quando tutti e due avete la cifratura attiva.";
-            top = match digits {
+            top = match &digits {
                 Some(d) => top
                     .child(weak(
                         format!("Leggetevi a voce queste cifre. Se {name} vede le stesse, nessuno è in mezzo."),
                         cx,
                     ))
-                    .child(div().text_size(u(18.0)).child(kit::copyable("cifre", d))),
+                    .child(div().text_size(u(18.0)).child(kit::copyable("cifre", d.clone()))),
                 None => top.child(weak(none, cx)),
             };
             let mut foot = row();
-            if changed {
+            if let Some(d) = digits.filter(|_| changed) {
                 let with = with.to_string();
                 foot = foot.child(danger("Sono le stesse, mi fido").on_click(does(cx, move |a, _, _| {
-                    a.with(|l| l.book(|b| b.trust(&with)));
+                    let yes = a.with(|l| l.book(|b| b.trust(&with, &d))).flatten();
+                    a.attempt(|_| {
+                        yes.filter(|y| *y).map(drop).ok_or("le cifre sono appena cambiate: riguardale".into())
+                    });
                 })));
             }
             if self.talk.digits {

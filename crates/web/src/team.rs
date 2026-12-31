@@ -524,6 +524,13 @@ pub fn calls() {
         }
         let mine = c.people.iter().find(|p| p.is_me(me)).and_then(|p| crate::together::cheer(p.seat()));
         faces.extend(mine.map(|e| el("span", "seat", &format!("Tu {e}"))));
+        // Come nell'app: un ospite lo fa uscire chi si occupa della room.
+        if c.meeting.as_deref().is_some_and(chat::hosts) {
+            for p in others.iter().filter(|p| !tags.iter().any(|x| x.id == p.person)) {
+                let person = p.person;
+                faces.push(button("small", &format!("Fai uscire {}", p.name), move || ask(Ask::Oust { person })));
+            }
+        }
         fill(&get("cpeople"), faces);
         let up = with(|t| t.hand());
         pressed("hand", up);
@@ -839,6 +846,13 @@ fn event(r: Raw) {
                 set_mic(false);
             }
             state(&message);
+            // Era dentro e non può tornare: la chiamata per lui è finita.
+            if !again && with(|t| t.guest.is_some() && t.call.is_some()) {
+                return later(0, move || {
+                    hang_up();
+                    home(&message);
+                });
+            }
             if with(|t| t.guest.is_some()) {
                 text("gstate", &if again { format!("{message}. Resta qui: si entra appena si può.") } else { message });
                 if !again {

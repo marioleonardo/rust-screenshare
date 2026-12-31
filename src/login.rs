@@ -125,6 +125,16 @@ pub fn folder() -> PathBuf {
         .unwrap_or_else(|| dirs::config_dir().unwrap_or_default().join("condivisione-schermo"))
 }
 
+/// Chat, file e accessi li apre solo chi usa il computer. Su Windows è già così.
+pub fn private() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::create_dir_all(folder());
+        let _ = std::fs::set_permissions(folder(), std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 impl Prefs {
     pub fn load() -> Prefs {
         let read = std::fs::read(folder().join("team.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
