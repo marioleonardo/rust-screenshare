@@ -31,6 +31,19 @@ pub enum Body {
         /// `tag` di chi è nominato; `EVERYONE` per tutti.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mentions: Vec<String>,
+        /// Il messaggio sotto cui se ne parla. Chi non lo conosce lo vede come una risposta.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<String>,
+    },
+    /// Una cosa da fare. Chi la segna fatta manda un `Vote` con una scelta; senza scelte la riapre.
+    Task {
+        text: String,
+        /// `tag` di chi la deve fare.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        who: Option<String>,
+        /// Entro quando, come "2027-01-31".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<String>,
     },
     /// Il contenuto si prende dal server con `file`, finché tutti non lo hanno.
     File {
@@ -88,7 +101,7 @@ pub enum Body {
 
 impl Body {
     pub fn text(text: impl Into<String>) -> Body {
-        Body::Text { text: text.into(), reply: None, mentions: Vec::new() }
+        Body::Text { text: text.into(), reply: None, mentions: Vec::new(), under: None }
     }
 
     /// È un messaggio, non qualcosa che ne riguarda un altro.
@@ -98,6 +111,7 @@ impl Body {
             Body::Text { .. }
                 | Body::File { .. }
                 | Body::Poll { .. }
+                | Body::Task { .. }
                 | Body::Sealed(Sealed { letter: true, .. })
                 | Body::New
         )
@@ -109,6 +123,7 @@ impl Body {
             Body::Text { text, .. } => Some(text),
             Body::File { name, .. } => Some(name),
             Body::Poll { question, .. } => Some(format!("Sondaggio: {question}")),
+            Body::Task { text, .. } => Some(format!("Da fare: {text}")),
             _ => None,
         }
     }
@@ -120,6 +135,7 @@ impl Body {
             Body::File { voice: Some(_), .. } => "Messaggio vocale".into(),
             Body::File { name, .. } => format!("File: {name}"),
             Body::Poll { question, .. } => format!("Sondaggio: {question}"),
+            Body::Task { text, .. } => format!("Da fare: {text}"),
             Body::Sealed(s) if s.letter => "Messaggio cifrato".into(),
             _ => return None,
         };
@@ -221,9 +237,55 @@ pub struct Wishes {
     pub mute: Vec<String>,
     /// Dopo quanti minuti avvisare per posta di un messaggio non letto.
     pub mail: Option<u32>,
+    /// Conversazioni messe insieme da me.
+    pub folders: Vec<Folder>,
+    /// Messaggi da ritrovare.
+    pub saved: Vec<Mark>,
+}
+
+pub const MAX_FOLDERS: usize = 20;
+pub const MAX_SAVED: usize = 300;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub name: String,
+    pub chats: Vec<String>,
+}
+
+/// Un messaggio, e la conversazione in cui sta.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub with: String,
+    pub id: String,
 }
 
 impl Wishes {
+    pub fn saves(&self, id: &str) -> bool {
+        self.saved.iter().any(|m| m.id == id)
+    }
+
+    /// Mette un messaggio tra i salvati, o lo toglie. I più vecchi escono quando sono troppi.
+    pub fn mark(&mut self, with: &str, id: &str) {
+        let old = self.saves(id);
+        self.saved.retain(|m| m.id != id);
+        if !old {
+            self.saved.push(Mark { with: with.into(), id: id.into() });
+            let many = self.saved.len().saturating_sub(MAX_SAVED);
+            self.saved.drain(..many);
+        }
+    }
+
+    /// Mette una conversazione in una cartella, che se serve nasce, o la toglie. Vuota sparisce.
+    pub fn file(&mut self, folder: &str, with: &str) {
+        match self.folders.iter_mut().find(|f| f.name == folder) {
+            Some(f) if f.chats.iter().any(|c| c == with) => f.chats.retain(|c| c != with),
+            Some(f) => f.chats.push(with.into()),
+            None => self.folders.push(Folder { name: folder.into(), chats: vec![with.into()] }),
+        }
+        self.folders.retain(|f| !f.chats.is_empty());
+        self.folders.truncate(MAX_FOLDERS);
+    }
+
     pub fn keeps(&self, with: &str) -> bool {
         self.keep_all || self.keep.iter().any(|k| k == with)
     }

@@ -548,6 +548,7 @@ pub fn sign_out(server: &str) {
     let one = lock();
     let old = recall(server);
     secret::clear(server);
+    crate::chat::Known::forget(server);
     drop(one);
     let Some(old) = old else { return };
     std::thread::spawn(move || {

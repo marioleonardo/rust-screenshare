@@ -1,7 +1,7 @@
 //! Collegamento al team: presenza, avvisi, voce, richieste. Uno per processo.
 
 use crate::camera::{Camera, Feed};
-use crate::chat::{self, Book, Content};
+use crate::chat::{self, Book, Content, Known};
 use crate::login::{self, Failure, Tokens};
 use crate::pair::{self, Event, Line, Meet, Pair};
 use crate::recording::{Names, Packet, Source, Tap};
@@ -306,7 +306,10 @@ impl Lobby {
         let (s, address) = (shared.clone(), server.clone());
         let thread = std::thread::spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(2).build() {
-                Ok(rt) => rt.block_on(network(&s, &address, &device, kind, rx)),
+                Ok(rt) => {
+                    early(&s);
+                    rt.block_on(network(&s, &address, &device, kind, rx))
+                }
                 Err(e) => s.update(|s| s.phase = Phase::Offline(e.to_string())),
             }
         });
@@ -748,6 +751,23 @@ fn with_voice(shared: &Arc<Shared>, tx: &UnboundedSender<Cmd>, f: impl FnOnce(&V
     f(v);
 }
 
+/// Le chat di questo computer si vedono subito, senza aspettare il server.
+fn early(shared: &Shared) {
+    let Some(k) = Known::load(&shared.server).filter(|_| shared.kind == Kind::Window) else { return };
+    let who = Contact { tag: k.me.tag.clone(), name: k.me.name.clone() };
+    let book = Book::open(&shared.server, who, false);
+    let office = book.office.clone();
+    *shared.book.lock().unwrap() = Some(book);
+    shared.update(|s| (s.me, s.team, s.contacts, s.office) = (Some(k.me), k.team, k.contacts, office));
+}
+
+/// Per la prossima volta.
+fn know(shared: &Shared, s: &State) {
+    if let Some(me) = s.me.clone().filter(|_| shared.kind == Kind::Window) {
+        Known { me, team: s.team.clone(), contacts: s.contacts.clone() }.save(&shared.server);
+    }
+}
+
 async fn network(shared: &Arc<Shared>, server: &str, device: &str, kind: Kind, mut rx: UnboundedReceiver<Cmd>) {
     let mut tokens: Option<Tokens> = None;
     let mut wait = 1.0;
@@ -1063,7 +1083,7 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
         Ok(Body::Text { text, .. }) => Some(text.clone()),
         Ok(Body::File { voice: Some(_), .. }) => Some("Ti ha mandato un messaggio vocale".into()),
         Ok(Body::File { name, .. }) => Some(format!("Ti ha mandato {name}")),
-        Ok(Body::Poll { question, .. }) => Some(format!("Sondaggio: {question}")),
+        Ok(b @ (Body::Poll { .. } | Body::Task { .. })) => b.brief(),
         Err(_) if said.body.letter() => Some("Messaggio cifrato".into()),
         _ => None,
     };
@@ -1221,7 +1241,10 @@ fn news(shared: &Shared, m: Tell) {
             (s.phase, s.me, s.team) = (Phase::Online, Some(me), team);
             (s.level, s.app) = (level, app);
         }
-        Tell::Contacts { contacts } => s.contacts = contacts,
+        Tell::Contacts { contacts } => {
+            s.contacts = contacts;
+            know(shared, s);
+        }
         Tell::Meetings { meetings } => s.meetings = meetings,
         Tell::Planned { message, ok } => s.planned = Some((message, ok)),
         Tell::Sent { id, at } => {

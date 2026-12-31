@@ -1,6 +1,7 @@
 //! I messaggi restano qui, in file di testo dentro la cartella dell'app: una riga per ogni cosa successa.
 
 use seal::{Ring, Standing};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{create_dir_all, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -8,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use video::chat::*;
 use video::look::{About, Note};
-use video::team::Ask;
+use video::team::{Ask, Person};
 
-pub use seal::talk::{mentions, reactions, size, Content, Line, Message, Thread, Tick};
+pub use seal::talk::{mentions, reactions, size, Content, Line, Message, Thread, Tick, View};
 
 const MONTH: u64 = 30 * 24 * 3600 * 1000;
 
@@ -65,6 +66,54 @@ pub fn risky(name: &str) -> bool {
     ext.is_none_or(|e| BAD.contains(&e.as_str()))
 }
 
+/// Lo sostituisce tutto insieme, leggibile solo da chi usa il computer.
+fn write(dir: &Path, name: &str, data: &[u8]) {
+    let part = dir.join(format!("{name}.{}", std::process::id()));
+    let save = || {
+        create_dir_all(dir)?;
+        let mut o = File::options();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&part)?.write_all(data)?;
+        std::fs::rename(&part, dir.join(name))
+    };
+    if let Err(e) = save() {
+        log::error!("{name} non si salva: {e}");
+    }
+}
+
+/// Chi sono e con chi parlo su questo server: le chat si vedono anche prima di collegarsi.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Known {
+    pub me: Person,
+    pub team: String,
+    pub contacts: Vec<Contact>,
+}
+
+fn known_at(server: &str) -> (PathBuf, String) {
+    let hash = ring::digest::digest(&ring::digest::SHA256, server.as_bytes());
+    let name: String = hash.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    (crate::login::folder().join("chat"), format!("{name}.json"))
+}
+
+impl Known {
+    pub fn load(server: &str) -> Option<Known> {
+        let (dir, name) = known_at(server);
+        serde_json::from_slice(&std::fs::read(dir.join(name)).ok()?).ok()
+    }
+
+    pub fn save(&self, server: &str) {
+        let (dir, name) = known_at(server);
+        write(&dir, &name, &serde_json::to_vec(self).unwrap());
+    }
+
+    pub fn forget(server: &str) {
+        let (dir, name) = known_at(server);
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
 impl Book {
     pub fn open(server: &str, me: Contact, light: bool) -> Book {
         let hash = ring::digest::digest(&ring::digest::SHA256, format!("{server}\n{}", me.tag).as_bytes());
@@ -105,6 +154,20 @@ impl Book {
         }
     }
 
+    /// Quello che si stava scrivendo. Dove si scrive cifrato non si salva: resterebbe in chiaro.
+    pub fn drafts(&self) -> HashMap<String, String> {
+        std::fs::read(self.dir.join("bozze.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn keep_drafts(&self, all: &HashMap<String, String>) {
+        let open = |slot: &str| !self.sealed(slot.split('/').next().unwrap_or(slot));
+        let all: BTreeMap<_, _> = all.iter().filter(|(s, t)| !t.trim().is_empty() && open(s)).collect();
+        self.keep("bozze.json", &serde_json::to_vec(&all).unwrap());
+    }
+
     /// Legge chiavi e gruppi salvati.
     fn keys(&mut self) {
         let read = |n: &str| std::fs::read(self.dir.join(n)).ok();
@@ -130,19 +193,7 @@ impl Book {
     }
 
     fn keep(&self, name: &str, data: &[u8]) {
-        let part = self.dir.join(format!("{name}.{}", std::process::id()));
-        let save = || {
-            create_dir_all(&self.dir)?;
-            let mut o = File::options();
-            o.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            o.open(&part)?.write_all(data)?;
-            std::fs::rename(&part, self.dir.join(name))
-        };
-        if let Err(e) = save() {
-            log::error!("{name} non si salva: {e}");
-        }
+        write(&self.dir, name, data);
     }
 
     pub fn save_ring(&self) {
@@ -422,8 +473,11 @@ impl Book {
 /// Il messaggio da rimandare. I file ripassano dal caricamento.
 pub fn again(m: &Message) -> Option<Body> {
     Some(match m.content.clone() {
-        Content::Text(text) => Body::Text { text, reply: m.reply.clone(), mentions: m.mentions.clone() },
+        Content::Text(text) => {
+            Body::Text { text, reply: m.reply.clone(), mentions: m.mentions.clone(), under: m.under.clone() }
+        }
         Content::Poll { question, options, many } => Body::Poll { question, options, many },
+        Content::Task { text, who, due } => Body::Task { text, who, due },
         _ => return None,
     })
 }

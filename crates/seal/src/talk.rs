@@ -55,6 +55,11 @@ pub enum Content {
         options: Vec<String>,
         many: bool,
     },
+    Task {
+        text: String,
+        who: Option<String>,
+        due: Option<String>,
+    },
     /// Eliminato da chi lo ha scritto.
     Gone,
     /// Cifrato, e qui non si legge.
@@ -78,6 +83,10 @@ pub struct Message {
     pub heard: Option<String>,
     pub reply: Option<String>,
     pub mentions: Vec<String>,
+    /// Il messaggio sotto cui se ne parla.
+    pub under: Option<String>,
+    /// Chi l'ha fatta, se è una cosa da fare.
+    pub done: Option<String>,
     pub edited: bool,
     pub pinned: bool,
     /// Emoji per persona.
@@ -103,6 +112,7 @@ impl Message {
             Content::File { voice: Some(n), .. } => format!("Messaggio vocale, {}:{:02}", n / 60, n % 60),
             Content::File { name, .. } => format!("File: {name}"),
             Content::Poll { question, .. } => format!("Sondaggio: {question}"),
+            Content::Task { text, .. } => format!("Da fare: {text}"),
             Content::Gone => "Messaggio eliminato".into(),
             Content::Locked(_) => "Messaggio cifrato".into(),
             Content::New => "Aggiorna l'app per vedere questo messaggio".into(),
@@ -125,6 +135,7 @@ impl Message {
             Content::Text(t) => t,
             Content::File { name, .. } => self.heard.as_ref().unwrap_or(name),
             Content::Poll { question, .. } => question,
+            Content::Task { text, .. } => text,
             _ => return false,
         };
         text.to_lowercase().contains(low) || self.from.name.to_lowercase().contains(low)
@@ -141,6 +152,41 @@ pub enum Line {
     Path { id: String, path: PathBuf },
     Read { at: u64 },
     Heard { id: String, text: String },
+}
+
+/// Cosa si guarda di una conversazione.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum View {
+    #[default]
+    All,
+    /// Un messaggio e quello che ci si è detti sotto.
+    Under(String),
+    Tasks,
+    Files,
+}
+
+impl View {
+    /// Dove tenere la bozza: sotto un messaggio se ne scrive un'altra.
+    pub fn slot(&self, with: &str) -> String {
+        match self {
+            View::Under(u) => format!("{with}/{u}"),
+            _ => with.into(),
+        }
+    }
+
+    pub fn under(&self) -> Option<&String> {
+        match self {
+            View::Under(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    /// Un messaggio scritto da qui, in risposta a `reply`.
+    pub fn text(&self, text: String, reply: Option<String>, mentions: Vec<String>) -> Body {
+        let under = self.under().cloned();
+        // Chi ha un'app vecchia lo vede come una risposta al primo.
+        Body::Text { text, reply: reply.or(under.clone()), mentions, under }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,6 +220,67 @@ impl Thread {
 
     pub fn find_mut(&mut self, id: &str) -> Option<&mut Message> {
         self.messages.iter_mut().rev().find(|m| m.id == id)
+    }
+
+    /// Il messaggio sotto cui sta questo, se qui c'è ancora.
+    pub fn root(&self, m: &Message) -> Option<&str> {
+        self.find(m.under.as_deref()?).map(|r| r.id.as_str()).filter(|r| *r != m.id)
+    }
+
+    /// Quante risposte ha sotto, e quando è arrivata l'ultima.
+    pub fn below(&self) -> HashMap<&str, (usize, u64)> {
+        let mut out: HashMap<&str, (usize, u64)> = HashMap::new();
+        for m in self.messages.iter().filter(|m| m.content != Content::Gone) {
+            if let Some(u) = &m.under {
+                let e = out.entry(u).or_default();
+                *e = (e.0 + 1, m.at);
+            }
+        }
+        out
+    }
+
+    /// I messaggi da mostrare. Di quello che sta sotto un altro, tra tutti compare solo l'ultimo:
+    /// se intanto si è parlato d'altro, così non sfugge.
+    pub fn view(&self, v: &View) -> Vec<&Message> {
+        let all = self.messages.iter();
+        match v {
+            View::All if all.clone().all(|m| m.under.is_none()) => all.collect(),
+            View::All => {
+                let known: HashSet<&str> = all.clone().map(|m| m.id.as_str()).collect();
+                let last = self.below();
+                let mut out: Vec<&Message> = Vec::new();
+                for m in all {
+                    let show = match m.under.as_deref().filter(|u| known.contains(u) && *u != m.id) {
+                        Some(u) => {
+                            let after = out.last().is_some_and(|l| l.id != u);
+                            after && m.content != Content::Gone && last.get(u).is_some_and(|l| l.1 == m.at)
+                        }
+                        None => true,
+                    };
+                    if show {
+                        out.push(m);
+                    }
+                }
+                out
+            }
+            View::Under(u) => all.filter(|m| m.id == *u || m.under.as_ref() == Some(u)).collect(),
+            View::Files => all.filter(|m| matches!(m.content, Content::File { voice: None, .. })).collect(),
+            View::Tasks => {
+                let mut all: Vec<_> = all.filter(|m| matches!(m.content, Content::Task { .. })).collect();
+                // In fondo quelle da fare, dove si guarda per prima cosa.
+                all.sort_by_key(|m| m.done.is_none());
+                all
+            }
+        }
+    }
+
+    /// Dove si trova un messaggio, per chi adesso guarda `now`.
+    pub fn place(&self, id: &str, now: &View) -> View {
+        if self.view(now).iter().any(|m| m.id == id && (*now != View::All || self.root(m).is_none())) {
+            return now.clone();
+        }
+        let root = self.find(id).and_then(|m| self.root(m));
+        root.map_or(View::All, |r| View::Under(r.into()))
     }
 
     /// È già passato di qui.
@@ -230,15 +337,16 @@ impl Thread {
             };
         }
         let mine = said.from.tag == me;
-        let (mut reply, mut mentions) = (None, Vec::new());
+        let (mut reply, mut mentions, mut under) = (None, Vec::new(), None);
         let content = match body {
             _ if locked.is_some() => Content::Locked(locked.unwrap()),
-            Body::Text { text, reply: r, mentions: m } => {
-                (reply, mentions) = (r, m);
+            Body::Text { text, reply: r, mentions: m, under: u } => {
+                (reply, mentions, under) = (r, m, u);
                 Content::Text(text)
             }
             Body::File { name, size, file, key, voice } => Content::File { name, size, file, key, path: None, voice },
             Body::Poll { question, options, many } => Content::Poll { question, options, many },
+            Body::Task { text, who, due } => Content::Task { text, who, due },
             Body::New => Content::New,
             Body::Seen { ids, read } => return self.seen(mine, ids, read),
             _ => return,
@@ -258,6 +366,8 @@ impl Thread {
             heard: None,
             reply,
             mentions,
+            under,
+            done: None,
             edited: false,
             pinned: false,
             reactions: BTreeMap::new(),
@@ -315,8 +425,15 @@ fn touch(m: &mut Message, said: &Said, body: &Body) {
             m.reactions.clear();
             m.votes.clear();
             m.mentions.clear();
+            m.done = None;
         }
         Body::Pin { on, .. } if m.newer("p".into(), said.at) => m.pinned = *on,
+        // La può segnare chiunque: vale l'ultimo.
+        Body::Vote { picks, .. } if matches!(m.content, Content::Task { .. }) => {
+            if m.newer("d".into(), said.at) {
+                m.done = (!picks.is_empty()).then(|| who.clone());
+            }
+        }
         Body::Vote { picks, .. } if m.newer(format!("v{who}"), said.at) => {
             if let Content::Poll { options, many, .. } = &m.content {
                 let mut p: Vec<u8> = picks.iter().copied().filter(|p| (*p as usize) < options.len()).collect();
@@ -408,6 +525,16 @@ mod tests {
             line("10", "b", 10, Body::Delete { to: to("1") }),
             line("11", "a", 11, Body::Delete { to: to("3") }),
             line("12", "b", 12, Body::Pin { to: to("1"), on: true }),
+            line("13", "a", 13, Body::Task { text: "fare".into(), who: Some(to("b")), due: None }),
+            line("14", "b", 14, Body::Vote { to: to("13"), picks: vec![0] }),
+            line("15", "a", 15, Body::Vote { to: to("13"), picks: vec![] }),
+            line("16", "c", 16, Body::Vote { to: to("13"), picks: vec![0] }),
+            line(
+                "17",
+                "b",
+                17,
+                Body::Text { text: "sotto".into(), reply: Some(to("1")), mentions: vec![], under: Some(to("1")) },
+            ),
         ];
         let ring = Ring::new("io");
         let run = |all: Vec<Line>| {
@@ -419,12 +546,22 @@ mod tests {
         back.reverse();
         for t in [run(all.to_vec()), run(back)] {
             let m = &t.messages;
-            assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+            assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "13", "17"]);
             assert_eq!((&m[0].content, m[0].edited, m[0].pinned), (&Content::Text("nuovo".into()), true, true));
             assert_eq!(m[0].reactions["b"], "👍");
             assert_eq!((m[1].count(0), m[1].count(1)), (1, 0), "una risposta sola: la prima delle due");
             assert_eq!(m[2].content, Content::Gone);
-            assert_eq!(t.unread(), 2, "un messaggio eliminato non è da leggere");
+            assert_eq!(m[3].done.as_deref(), Some("c"), "vale l'ultimo che la segna");
+            let ids = |v: View| t.view(&v).iter().map(|m| m.id.clone()).collect::<Vec<_>>().concat();
+            assert_eq!(
+                (t.below()["1"].0, ids(View::All), ids(View::Under(to("1")))),
+                (1, "1231317".into(), "117".into())
+            );
+            assert_eq!((ids(View::Tasks), ids(View::Files)), ("13".into(), "".into()));
+            assert_eq!(t.place("17", &View::All), View::Under(to("1")));
+            assert_eq!(t.place("1", &View::Under(to("1"))), View::Under(to("1")));
+            assert_eq!(t.place("2", &View::Under(to("1"))), View::All);
+            assert_eq!(t.unread(), 4, "un messaggio eliminato non è da leggere");
         }
     }
 

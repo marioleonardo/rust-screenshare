@@ -58,11 +58,15 @@ struct One {
 impl One {
     /// `keeps`: come l'app, che conserva i messaggi; il browser no.
     async fn enter(s: &Server, who: &str, keeps: bool) -> One {
+        One::with(s, who, keeps, LEVEL).await
+    }
+
+    async fn with(s: &Server, who: &str, keeps: bool, level: u32) -> One {
         let (id_token, access_token) = s.fake.login(who, "app");
         let mut ws = dial(&format!("ws://{}/team", s.addr), 1 << 20).await.unwrap();
         let hello = Ask::Hello {
             version: TEAM_VERSION,
-            level: LEVEL,
+            level,
             id_token,
             access_token,
             device: who.into(),
@@ -395,7 +399,7 @@ async fn un_avviso_per_posta_solo_a_chi_lo_chiede_e_non_c_e() {
     // Torna, va via, e lo nominano nel canale di tutti.
     drop(One::enter(&s, "bruno", true).await);
     sleep(Duration::from_millis(300)).await;
-    let body = Body::Text { text: "@Bruno guarda".into(), reply: None, mentions: vec![b] };
+    let body = Body::Text { text: "@Bruno guarda".into(), reply: None, mentions: vec![b], under: None };
     anna.say("6", EVERYONE, body).await.unwrap();
     sleep(Duration::from_millis(1800)).await;
     assert_eq!(count(), 2);
@@ -1052,4 +1056,36 @@ async fn in_due_ci_si_collega_solo_se_chi_gestisce_vuole() {
     assert!(calls(&mut bruno, |c| c.id == id && c.people.len() == 2).await.rule);
     bruno.ask(Ask::Direct { share: id, on: true }).await;
     assert_eq!(meet(&mut bruno).await.0, id);
+}
+
+#[tokio::test]
+async fn cartelle_salvati_e_attivita() {
+    let s = server(Config::default()).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let (a, b) = (anna.tag.clone(), bruno.tag.clone());
+
+    let mut mine = Wishes::default();
+    mine.file("Clienti", &b);
+    mine.mark(&b, "m1");
+    anna.ask(Ask::Prefer { wishes: mine.clone() }).await;
+    anna.office(|o| o.mine == mine).await;
+    // Un'app di prima non sa che ci sono, e non le cancella.
+    let mut old = One::with(&s, "anna", false, 5).await;
+    let ask = Ask::Prefer { wishes: Wishes { mute: vec![b.clone()], ..Wishes::default() } };
+    old.ask(ask).await;
+    let now = anna.office(|o| o.mine.mute.contains(&b)).await.mine;
+    assert_eq!((now.folders, now.saved), (mine.folders.clone(), mine.saved.clone()));
+    // Troppe, o senza nome: niente.
+    let many = Wishes { folders: vec![Folder::default()], ..Wishes::default() };
+    anna.ask(Ask::Prefer { wishes: many }).await;
+    anna.ask(Ask::Prefer { wishes: mine.clone() }).await;
+    assert_eq!(anna.office(|o| o.mine.mute.is_empty()).await.mine, mine);
+
+    let task = |due: &str| Body::Task { text: "Preventivo".into(), who: Some(a.clone()), due: Some(due.into()) };
+    bruno.say("t1", &a, task("2027-01-31")).await.unwrap();
+    assert!(bruno.say("t2", &a, task("domani")).await.is_err());
+    let got = anna.hear(|t| if let Tell::Said { said, .. } = t { Some(said.body) } else { None }).await;
+    assert_eq!(got, task("2027-01-31"));
+    anna.say("v1", &b, Body::Vote { to: "t1".into(), picks: vec![0] }).await.unwrap();
 }

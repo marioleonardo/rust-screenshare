@@ -563,6 +563,80 @@ if (existsSync(`${bin}/coppia`)) await test("in due con l'app, senza passare dal
   await bruno.close();
 });
 
+await test("risposte sotto un messaggio, attività, cartelle, salvati e bozze", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  const open = async (p, name) => {
+    await p.click("#tab-chat");
+    await p.click(`#talks button:has-text("${name}")`);
+  };
+  await open(anna, "Bruno Prova");
+  await open(bruno, "Anna Prova");
+  const say = async (p, t) => {
+    await p.fill("#msg", t);
+    await p.press("#msg", "Enter");
+  };
+  const about = async (p, t, name) => {
+    await p.hover(`#log li.m:has-text("${t}")`);
+    await p.click(`#log li.m:has-text("${t}") .dots`);
+    await p.click(`#log .chips >> text="${name}"`);
+  };
+  await say(anna, "Che colore usiamo?");
+  await about(bruno, "Che colore usiamo?", "Rispondi qui sotto");
+  await say(bruno, "Il blu");
+  await bruno.click('#chead [aria-label="Torna ai messaggi"]');
+  await say(bruno, "Pagina finita");
+  await anna.waitForSelector('#log li.m:has-text("Pagina finita")');
+  assert.equal(await anna.locator('#log li.m:has-text("Il blu")').count(), 0, "resta sotto il suo messaggio");
+  await anna.click("#log >> text=/1 risposta, ultima/");
+  await anna.waitForSelector('#log li.m:has-text("Il blu")');
+  await say(anna, "Meglio scuro");
+  if (shots) await anna.screenshot({ path: `${shots}/sotto.png` });
+  await bruno.click("#log >> text=/Anna Prova sotto «Che colore usiamo\\?»: Meglio scuro/");
+  await bruno.waitForSelector('#log li.m:has-text("Il blu")');
+  // Quello che si scrive qui sotto non finisce nella bozza degli altri messaggi.
+  await bruno.fill("#msg", "bozza sotto");
+  await bruno.click('#chead [aria-label="Torna ai messaggi"]');
+  assert.equal(await bruno.inputValue("#msg"), "");
+  await anna.click('#chead [aria-label="Torna ai messaggi"]');
+
+  await anna.click("#showtask");
+  await anna.fill("#twhat", "Mandare il preventivo");
+  await anna.selectOption("#twho", { label: "Bruno Prova" });
+  await anna.fill("#tdue", "2020-01-31");
+  if (shots) await anna.screenshot({ path: `${shots}/attivita-nuova.png` });
+  await anna.click("#task >> text=Aggiungi");
+  await anna.waitForSelector("#log >> text=/entro 31\\/01\\/2020 · scaduta/");
+  await bruno.click('#chead [aria-label="Attività e file"]');
+  await bruno.waitForSelector("#log >> text=/Per te/");
+  await bruno.click("#log >> text=Mandare il preventivo");
+  await anna.waitForSelector("#log >> text=/fatta, segnata da Bruno Prova/");
+  if (shots) await anna.screenshot({ path: `${shots}/attivita.png` });
+  await anna.click('#chead >> text="File"');
+  await anna.waitForSelector("#log >> text=Nessun file.");
+  await anna.click('#chead [aria-label="Torna ai messaggi"]');
+
+  await about(anna, "Pagina finita", "Salva");
+  await anna.click('#chead [aria-label="Altro"]');
+  await anna.click("#chead >> text=Nuova cartella");
+  await anna.fill("#fname", "Clienti");
+  await anna.click("#newfolder >> text=Crea");
+  await anna.click('#filters >> text="Clienti"');
+  await anna.waitForFunction(() => document.querySelectorAll("#talks li").length === 1);
+  await anna.fill("#msg", "da finire");
+  await sleep(1000);
+  await anna.reload();
+  await anna.waitForSelector("#inside:not([hidden])", { state: "attached" });
+  await open(anna, "Bruno Prova");
+  assert.equal(await anna.inputValue("#msg"), "da finire");
+  await anna.click('#filters >> text="Salvati"');
+  if (shots) await anna.screenshot({ path: `${shots}/salvati.png` });
+  await anna.click('#talks button:has-text("Pagina finita")');
+  await anna.waitForSelector('#log li.m:has-text("Pagina finita"):has-text("salvato")');
+  await anna.close();
+  await bruno.close();
+});
+
 await test("messaggi programmati, promemoria e vocali", async () => {
   const anna = await member("anna");
   const bruno = await member("bruno");

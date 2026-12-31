@@ -744,7 +744,7 @@ fn event(r: Raw) {
                 show("guest", false);
                 show("staff", false);
             } else {
-                chat::signed_in(&me);
+                chat::signed_in(&me, level);
                 show("staff", true);
                 show("tshare", true);
                 show("orlink", true);

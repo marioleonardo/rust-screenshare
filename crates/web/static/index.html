@@ -95,6 +95,10 @@
     </aside>
     <div id="thread" hidden>
       <header id="chead"></header>
+      <form id="newfolder" class="row" hidden>
+        <input id="fname" required maxlength="40" aria-label="Nome della cartella" placeholder="Clienti, Progetti…">
+        <button class="primary">Crea</button> <button id="nofolder" type="button">Lascia stare</button>
+      </form>
       <ol id="log" aria-live="polite"></ol>
       <footer>
         <p id="cstate" class="hint" role="status" aria-live="polite"></p>
@@ -106,6 +110,7 @@
           <div class="tools"><button id="showemoji" class="tool" type="button" aria-label="Emoji"></button>
           <label id="clip" class="tool"><input id="file" type="file" aria-label="Allega file"></label>
           <button id="showpoll" class="tool" type="button" aria-label="Sondaggio"></button>
+          <button id="showtask" class="tool" type="button" aria-label="Attività"></button>
           <button id="showmemo" class="tool" type="button" aria-label="Messaggio vocale"></button>
           <button id="showlater" class="tool" type="button" aria-label="Manda più tardi"></button>
           <button id="send" class="tool" aria-label="Invia"></button></div></form>
@@ -115,6 +120,13 @@
           <div class="chips"><button class="primary">Programma</button> <button id="nowhen" type="button">Lascia stare</button></div>
         </form>
         <div id="emoji" hidden></div>
+        <button id="addtask" type="button" class="primary" hidden>Nuova attività</button>
+        <form id="task" class="stack" hidden>
+          <label>Cosa c'è da fare <input id="twhat" required maxlength="1000"></label>
+          <label>Di chi è <select id="twho"></select></label>
+          <label>Entro <input id="tdue" type="date"></label>
+          <div class="chips"><button class="primary">Aggiungi</button> <button id="notask" type="button">Lascia stare</button></div>
+        </form>
         <form id="poll" class="stack" hidden>
           <label>Domanda <input id="question" required maxlength="200"></label>
           <label>Risposte, una per riga <textarea id="options" rows="3" required></textarea></label>

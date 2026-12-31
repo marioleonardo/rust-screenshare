@@ -5,7 +5,7 @@ use super::kit::{
     u, weak, Item, Shape,
 };
 use super::*;
-use crate::chat::{self, Content, Message};
+use crate::chat::{self, Content, Message, View};
 use crate::team::{Phase, State};
 use crate::voice::{Player, Recorder};
 use gpui_kit::component::{Disableable, Sizable};
@@ -24,14 +24,25 @@ const QUICK: [&str; 3] = ["👍", "❤", "😂"];
 pub struct Talk {
     pub with: Option<String>,
     filter: Filter,
+    /// Al posto dei filtri: una cartella, o i messaggi salvati.
+    pub(super) shelf: Option<super::shelf::Shelf>,
+    /// Il nome della cartella che si sta creando.
+    pub(super) folder: Option<String>,
+    /// Cosa si guarda della conversazione aperta.
+    pub(super) view: View,
+    /// L'attività che si sta scrivendo.
+    pub(super) task: Option<super::shelf::Chore>,
     /// Quello che si cerca nella conversazione aperta.
     find: Option<String>,
-    drafts: HashMap<String, String>,
+    pub(super) drafts: HashMap<String, String>,
+    /// Bozze rilette dal disco, e quando sono cambiate l'ultima volta.
+    pub(super) loaded: bool,
+    pub(super) stale: Option<Instant>,
     shown: usize,
     picking: Option<mpsc::Receiver<Vec<PathBuf>>>,
     error: Option<String>,
     sure: Option<Sure>,
-    answer: Option<Answer>,
+    pub(super) answer: Option<Answer>,
     poll: Option<(String, Vec<String>, bool)>,
     pub(super) group: Option<Group>,
     /// Si guarda la pagina della room invece dei messaggi.
@@ -40,7 +51,7 @@ pub struct Talk {
     pub(super) code: Option<String>,
     digits: bool,
     /// Messaggio da portare sotto gli occhi, e quello appena raggiunto.
-    jump: Option<String>,
+    pub(super) jump: Option<String>,
     lit: Option<(String, Instant)>,
     typed: Option<Instant>,
     /// Quando mandare quello che si sta scrivendo.
@@ -65,8 +76,14 @@ impl Default for Talk {
         Talk {
             with: None,
             filter: Filter::default(),
+            shelf: None,
+            folder: None,
+            view: View::All,
+            task: None,
             find: None,
             drafts: HashMap::new(),
+            loaded: false,
+            stale: None,
             shown: PAGE,
             picking: None,
             error: None,
@@ -103,7 +120,7 @@ enum Sure {
 
 /// Cosa si sta scrivendo: una risposta, o la correzione di un messaggio.
 #[derive(Clone)]
-enum Answer {
+pub(super) enum Answer {
     Reply(String, String),
     Edit(String),
 }
@@ -134,11 +151,19 @@ struct Bit {
     same: bool,
     /// Il messaggio a cui risponde: chi e cosa, se si sa ancora.
     quote: Option<(String, Option<(String, String)>)>,
+    /// Quante risposte ha sotto, e quando è arrivata l'ultima.
+    below: Option<(usize, u64)>,
+    /// Sta sotto un altro messaggio: qui se ne vede solo una traccia.
+    trace: Option<(String, String)>,
 }
 
 /// Quello che serve a tutti i messaggi di una conversazione.
 struct Shared {
     with: String,
+    view: View,
+    /// Il server conosce attività, cartelle e messaggi salvati.
+    new: bool,
+    saved: HashSet<String>,
     me: String,
     names: HashMap<String, String>,
     look: Look,
@@ -238,11 +263,32 @@ impl Talk {
         (self.with, self.shown, self.jump) = (Some(tag), PAGE, message);
         (self.sure, self.answer, self.poll, self.find, self.digits) = (None, None, None, None, false);
         (self.group, self.over, self.room) = (None, None, false);
+        (self.view, self.task, self.folder) = (View::All, None, None);
     }
 
     /// Si passa a un altro server: niente resta in registrazione o in ascolto.
     pub fn pause(&mut self) {
         (self.recorder, self.player, self.picking) = (None, None, None);
+    }
+
+    /// La bozza di quello che si sta guardando.
+    pub(super) fn slot(&self, with: &str) -> String {
+        self.view.slot(with)
+    }
+
+    pub(super) fn drop_draft(&mut self, with: &str) {
+        self.drafts.remove(&self.slot(with));
+        self.stale = Some(Instant::now());
+    }
+
+    pub(super) fn draft(&mut self, with: &str, t: String) {
+        self.drafts.insert(self.slot(with), t);
+        self.stale = Some(Instant::now());
+    }
+
+    /// Un'altra vista della stessa conversazione.
+    pub(super) fn look(&mut self, view: View) {
+        (self.view, self.shown, self.answer, self.task, self.find) = (view, PAGE, None, None, None);
     }
 
     /// Allinea la lista ai messaggi di adesso, senza perdere il punto in cui si era.
@@ -258,7 +304,7 @@ impl Talk {
 
 impl App {
     /// Prova a fare una cosa, e dice perché non è riuscita.
-    fn attempt(&mut self, f: impl FnOnce(&Lobby) -> Result<(), String>) -> bool {
+    pub(super) fn attempt(&mut self, f: impl FnOnce(&Lobby) -> Result<(), String>) -> bool {
         let done = self.with(f).unwrap_or(Ok(()));
         self.talk.error = done.err();
         self.talk.error.is_none()
@@ -269,12 +315,19 @@ impl App {
             return false;
         }
         if let Some(a) = self.talk.answer.take() {
-            if let (Answer::Edit(_), Some(with)) = (a, &self.talk.with) {
-                self.talk.drafts.remove(with);
+            if let (Answer::Edit(_), Some(with)) = (a, self.talk.with.clone()) {
+                self.talk.drop_draft(&with);
             }
             return true;
         }
-        self.talk.find.take().is_some()
+        if self.talk.find.take().is_some() || self.talk.task.take().is_some() {
+            return true;
+        }
+        let back = self.talk.view != View::All;
+        if back {
+            self.talk.look(View::All);
+        }
+        back
     }
 
     pub(super) fn show_chat(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
@@ -291,6 +344,7 @@ impl App {
         let Some(s) = self.with(|l| l.state()) else {
             return page.p_5().child(say("Per scrivere entra prima nel team, dalla sezione Team."));
         };
+        self.keep_drafts();
         if self.talk.player.as_ref().is_some_and(|p| p.1.done()) {
             let e = self.talk.player.take().and_then(|(_, p)| p.error.lock().unwrap().take());
             self.talk.error = e.or(self.talk.error.take());
@@ -346,18 +400,26 @@ impl App {
         let head = head.when(level >= 3, |d| d.child(code)).child(new);
         let mut filters = div().flex().flex_wrap().gap_1().px_3().py_2();
         for f in Filter::ALL {
-            filters = filters.child(
-                pill(f.label(), self.talk.filter == *f, cx, |a, _, _| a.talk.filter = *f).rounded_full().xsmall(),
-            );
+            let on = self.talk.shelf.is_none() && self.talk.filter == *f;
+            let pick = |a: &mut App, _: &mut Window, _: &mut Cx| (a.talk.filter, a.talk.shelf) = (*f, None);
+            filters = filters.child(pill(f.label(), on, cx, pick).rounded_full().xsmall());
         }
+        let shelves = self.shelves(here, cx);
+        filters = filters.children(shelves);
+        let wishes = here.state().office.mine;
         // Quella aperta resta, anche se intanto si è letta.
         let shown = |p: &&&Line| {
             let group = p.tag == EVERYONE || is_group(&p.tag);
-            self.showing(p) || self.talk.filter.keeps(group, p.unread, p.called)
+            match &self.talk.shelf {
+                Some(s) => p.server == here.server && s.holds(&wishes, &p.tag),
+                None => self.showing(p) || self.talk.filter.keeps(group, p.unread, p.called),
+            }
         };
         let shown: Vec<&Line> = all.iter().filter(shown).copied().collect();
         let mut rows = div().id("elenco").flex_1().min_h_0().overflow_y_scroll().px_2().pb_2().flex().flex_col();
-        if shown.is_empty() {
+        if self.talk.shelf == Some(super::shelf::Shelf::Saved) {
+            rows = rows.children(self.saved(here, cx));
+        } else if shown.is_empty() {
             rows = rows.child(weak("Niente da mostrare con questo filtro.", cx).p_2());
         }
         for p in shown {
@@ -511,38 +573,64 @@ impl App {
             self.with(|l| l.latest(with));
         }
         if let Some(j) = self.talk.jump.clone() {
-            // Può essere più indietro di quanto si vede.
+            // Può essere più indietro di quanto si vede, o sotto un altro messaggio.
+            let now = self.talk.view.clone();
             let back = self.with(|l| {
                 l.book(|b| {
                     let t = b.thread(with)?;
-                    Some(t.messages.len() - t.messages.iter().position(|m| m.id == j)?)
+                    let back = t.messages.len() - t.messages.iter().position(|m| m.id == j)?;
+                    Some((back, t.place(&j, &now)))
                 })
             });
-            self.talk.shown = self.talk.shown.max(back.flatten().flatten().unwrap_or(0) + 10);
+            if let Some((back, view)) = back.flatten().flatten() {
+                if view != now {
+                    self.talk.look(view);
+                }
+                self.talk.shown = self.talk.shown.max(back + 10);
+            }
         }
         let find = self.talk.find.as_ref().map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
-        let shown = self.talk.shown;
+        let (shown, view) = (self.talk.shown, self.talk.view.clone());
         let found = self.with(|l| {
             l.book(|b| {
-                let all = b.thread(with).map(|t| t.messages.as_slice()).unwrap_or_default();
-                let pins: Vec<Message> = all.iter().rev().filter(|m| m.pinned).take(20).cloned().collect();
+                let t = b.thread(with);
+                let below = t.map(|t| t.below()).unwrap_or_default();
+                let pins = t.map(|t| t.messages.as_slice()).unwrap_or_default().iter().rev();
+                let pins: Vec<Message> = pins.filter(|m| m.pinned).take(20).cloned().collect();
+                let all: Vec<&Message> = match (&find, t) {
+                    (_, None) => Vec::new(),
+                    // Si cerca dappertutto, anche sotto i messaggi.
+                    (Some(_), Some(t)) if view == View::All => t.messages.iter().collect(),
+                    (_, Some(t)) => t.view(&view),
+                };
                 let (picked, more): (Vec<Message>, bool) = match &find {
                     Some(f) => {
-                        let mut v: Vec<_> = all.iter().rev().filter(|m| m.has(f)).take(100).cloned().collect();
+                        let mut v: Vec<_> =
+                            all.iter().rev().filter(|m| m.has(f)).take(100).map(|m| (*m).clone()).collect();
                         v.reverse();
                         (v, false)
                     }
                     None => {
                         let from = all.len().saturating_sub(shown);
-                        (all[from..].to_vec(), from > 0)
+                        (all[from..].iter().map(|m| (*m).clone()).collect(), from > 0)
                     }
                 };
                 let quote = |m: &Message| {
-                    let r = m.reply.as_ref()?;
+                    // Sotto un messaggio si sa già di cosa si parla.
+                    let r = m.reply.as_ref().filter(|r| view.under() != Some(r))?;
                     let of = b.thread(with).and_then(|t| t.find(r)).map(|m| (m.from.name.clone(), m.preview()));
                     Some((r.clone(), of))
                 };
-                let quotes: Vec<_> = picked.iter().map(quote).collect();
+                let trace = |m: &Message| {
+                    let t = t.filter(|_| find.is_none() && view == View::All)?;
+                    let root = t.root(m)?;
+                    Some((root.to_string(), t.find(root)?.preview()))
+                };
+                let extra = |m: &Message| {
+                    let count = below.get(m.id.as_str()).copied().filter(|_| view.under() != Some(&m.id));
+                    (quote(m), count, trace(m))
+                };
+                let quotes: Vec<_> = picked.iter().map(extra).collect();
                 (picked, quotes, more, pins, b.sealed(with))
             })
         });
@@ -552,14 +640,18 @@ impl App {
         }
 
         let mut bits: Vec<Bit> = Vec::with_capacity(messages.len());
-        for (m, quote) in messages.into_iter().zip(quotes) {
+        for (m, (quote, below, trace)) in messages.into_iter().zip(quotes) {
             let date = local(m.at).date();
             let last = bits.last().map(|b| &b.m);
-            let new = last.is_none_or(|l| local(l.at).date() != date);
-            let same = !new && last.is_some_and(|l| l.from.tag == m.from.tag && m.at.saturating_sub(l.at) < 300_000);
-            bits.push(Bit { day: new.then(|| day(date)), same, quote, m });
+            let new = view != View::Tasks && last.is_none_or(|l| local(l.at).date() != date);
+            let after = bits.last().is_some_and(|b| b.trace.is_some());
+            let same = !new
+                && !after
+                && view != View::Tasks
+                && last.is_some_and(|l| l.from.tag == m.from.tag && m.at.saturating_sub(l.at) < 300_000);
+            bits.push(Bit { day: new.then(|| day(date)), same, quote, below, trace, m });
         }
-        let far = kept && find.is_none() && s.more.get(with) == Some(&true);
+        let far = kept && find.is_none() && view.under().is_none() && s.more.get(with) == Some(&true);
         let me = s.me.as_ref().map(|m| m.tag.clone()).unwrap_or_default();
         let mut names: HashMap<String, String> = s.contacts.iter().map(|c| (c.tag.clone(), c.name.clone())).collect();
         names.insert(me.clone(), "Tu".into());
@@ -567,6 +659,9 @@ impl App {
         let look = look(cx);
         let shared = Shared {
             with: with.into(),
+            view: view.clone(),
+            new: s.level >= 6,
+            saved: s.office.mine.saved.iter().map(|m| m.id.clone()).collect(),
             me,
             names,
             to,
@@ -575,6 +670,8 @@ impl App {
             older: (more || far).then_some(more),
             empty: match (find.is_some(), kept, sealed) {
                 _ if !bits.is_empty() => "",
+                (false, ..) if view == View::Tasks => "Nessuna attività.",
+                (false, ..) if view == View::Files => "Nessun file.",
                 (true, ..) => "Nessun messaggio trovato.",
                 (_, true, _) => "Ancora nessun messaggio. Quello che scrivete viene conservato anche sul server.",
                 (_, _, true) => "Ancora nessun messaggio. Qui passa solo testo cifrato: lo leggete solo voi.",
@@ -585,7 +682,8 @@ impl App {
         // La prima voce è l'inizio della conversazione, le altre i messaggi.
         let ids: Vec<String> = [String::new()].into_iter().chain(bits.iter().map(|b| b.m.id.clone())).collect();
         let target = self.talk.jump.take().and_then(|j| ids.iter().position(|i| *i == j).map(|n| (n, j)));
-        self.talk.sync(with, ids);
+        let key = format!("{with}{view:?}");
+        self.talk.sync(&key, ids);
         if let Some((n, id)) = target {
             self.talk.feed.scroll_to(ListOffset { item_ix: n.saturating_sub(1), offset_in_item: px(0.0) });
             self.talk.lit = Some((id, Instant::now()));
@@ -608,12 +706,15 @@ impl App {
         let mut page = div().id("conversazione").flex_1().min_w_0().h_full().flex().flex_col().bg(colors(cx).back);
         let target: SharedString = with.to_string().into();
         page = page.on_drop(cx.listener(move |a, all: &ExternalPaths, _, cx| {
+            // Sotto un messaggio si scrive e basta: i file vanno tra gli altri messaggi.
+            a.talk.look(View::All);
             a.send_files(&target, all.paths().to_vec());
             cx.notify();
         }));
         page = page.child(self.head(s, with, &name, narrow, sealed, kept, w, cx));
         page = page.children(self.room_bars(s, with, cx));
-        if !pins.is_empty() && find.is_none() {
+        page = page.children(self.view_bar(cx));
+        if !pins.is_empty() && find.is_none() && view == View::All {
             page = page.child(self.pins(&pins, cx));
         }
         page = page.child(div().flex_1().min_h_0().px_4().pb_2().child(feed));
@@ -622,7 +723,12 @@ impl App {
             page = page.child(weak(format!("{} sta scrivendo…", t.0.name), cx).px_4().py_1());
             self.later(1000);
         }
-        let page = page.child(self.compose(s, with, sealed, w, cx));
+        let foot = match view {
+            View::Files => div(),
+            View::Tasks => self.new_task(s, with, w, cx),
+            _ => self.compose(s, with, sealed, w, cx),
+        };
+        let page = page.child(foot);
         div().flex_1().min_w_0().h_full().flex().child(page)
     }
 
@@ -710,6 +816,10 @@ impl App {
         bar = bar.child(tool("search", "Cerca nei messaggi", on, cx).on_click(does(cx, move |a, _, _| {
             a.talk.find = (!on).then(String::new);
         })));
+        let on = matches!(self.talk.view, View::Tasks | View::Files);
+        bar = bar.child(tool("list-checks", "Attività e file", on, cx).on_click(does(cx, move |a, _, _| {
+            a.talk.look(if on { View::All } else { View::Tasks });
+        })));
         let closed = group.and_then(|g| g.door.as_ref()).is_some_and(|d| d.closed);
         if s.level >= 3 && group.is_some() {
             if !closed {
@@ -782,6 +892,7 @@ impl App {
             }
             top = top.child(foot);
         }
+        top = top.children(self.new_folder(with, w, cx));
         let Some(q) = self.talk.sure.clone() else { return top };
         let (text, yes) = match &q {
             Sure::Forget => ("Cancellare la conversazione da questo computer?", "Sì, cancella"),
@@ -836,6 +947,9 @@ impl App {
         };
         let ask = |q: Sure| kit::run(move |a, _, _| a.talk.sure = Some(q.clone()));
         let mut all = vec![flip("Silenziosa", mine.mute.iter().any(|k| k == with), true, |w| &mut w.mute)];
+        if s.level >= 6 {
+            all.push(self.folders(mine, with));
+        }
         if rules.history == Rule::Choice {
             all.push(flip("Conserva sul server", mine.keeps(with), !mine.keep_all, |w| &mut w.keep));
         }
@@ -951,7 +1065,8 @@ impl App {
             }));
             all = all.child(div().flex().items_center().gap_2().child(stop).child(weak(t, cx).truncate()));
         }
-        let draft = self.talk.drafts.get(with).cloned().unwrap_or_default();
+        let slot = self.talk.slot(with);
+        let draft = self.talk.drafts.get(&slot).cloned().unwrap_or_default();
         // Chi si può nominare con quello che si sta scrivendo.
         let word = draft.rfind('@').map(|i| (i, draft[i + 1..].to_lowercase()));
         if let Some((i, q)) = word.filter(|(_, w)| !w.contains(['\n', ' ']) && w.chars().count() < 30) {
@@ -960,16 +1075,17 @@ impl App {
             let found = known.filter(|n| n.to_lowercase().starts_with(&q)).take(5).map(|n| {
                 let (with, text) = (with.to_string(), format!("{}@{n} ", &draft[..i]));
                 button(format!("@{n}")).small().on_click(does(cx, move |a, _, _| {
-                    a.talk.drafts.insert(with.clone(), text.clone());
+                    a.talk.draft(&with, text.clone());
                 }))
             });
             all = all.child(row().gap_1().children(found.collect::<Vec<_>>()));
         }
         let edit = matches!(self.talk.answer, Some(Answer::Edit(_)));
         let ready = !draft.trim().is_empty();
-        let key = format!("messaggio-{with}");
+        let under = self.talk.view.under().is_some();
+        let key = format!("messaggio-{slot}");
         let shape = Shape {
-            hint: "Scrivi un messaggio, @ per nominare".into(),
+            hint: if under { "Rispondi qui sotto" } else { "Scrivi un messaggio, @ per nominare" }.into(),
             most: MAX_MESSAGE_CHARS,
             enter: Some(kit::run(|a, _, cx| a.send_draft(None, cx))),
             focus: true,
@@ -983,7 +1099,10 @@ impl App {
             tool("face-slightly-smiling", "Emoji", false, cx).on_click(does(cx, |a, w, _| a.toggle("emoji", w)));
         let to = with.to_string();
         let smile = self.pop("emoji", smile, 316.0, w, cx, |_, _, cx| {
-            smiles(cx, move |a, e| a.talk.drafts.entry(to.clone()).or_default().push_str(e))
+            smiles(cx, move |a, e| {
+                let old = a.talk.drafts.get(&a.talk.slot(&to)).cloned().unwrap_or_default();
+                a.talk.draft(&to, old + e);
+            })
         });
         let clip = tool("paperclip", "Allega file", false, cx).disabled(self.talk.picking.is_some());
         let clip = clip.on_click(does(cx, |a, _, _| a.pick_files()));
@@ -999,7 +1118,15 @@ impl App {
         let clock = self.pop("quando", clock, 330.0, w, cx, |a, w, cx| a.when_form(w, cx));
         let send = tool("send", if edit { "Correggi" } else { "Invia" }, ready, cx).disabled(!ready);
         let send = send.on_click(does(cx, |a, _, cx| a.send_draft(None, cx)));
-        let tools = div().flex().flex_none().items_center().child(smile).child(clip).child(poll).child(voice);
+        let task = tool("list-todo", "Attività", false, cx);
+        let task = task.on_click(does(cx, |a, _, _| {
+            a.talk.look(View::Tasks);
+            a.talk.task = Some(Default::default());
+        }));
+        let mut tools = div().flex().flex_none().items_center().child(smile);
+        if !under {
+            tools = tools.child(clip).child(poll).when(s.level >= 6, |d| d.child(task)).child(voice);
+        }
         let tools = tools.child(clock).child(send);
         // Un riquadro solo: il testo a sinistra, i comandi a destra.
         let one = div().flex().items_end().gap_1().p_1().rounded_xl().border_1().border_color(edge).bg(c.card);
@@ -1008,7 +1135,7 @@ impl App {
 
     fn typing(&mut self, with: &str, t: String) {
         let some = !t.is_empty();
-        self.talk.drafts.insert(with.into(), t);
+        self.talk.draft(with, t);
         if some && self.talk.typed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.talk.typed = Some(Instant::now());
             self.with(|l| l.ask(Ask::Typing { to: with.into() }));
@@ -1031,15 +1158,15 @@ impl App {
     /// Manda quello che si è scritto, subito o a un'ora scelta.
     pub(super) fn send_draft(&mut self, at: Option<u64>, _: &Gpui) {
         let Some(with) = self.talk.with.clone() else { return };
-        let text = self.talk.drafts.get(&with).map(|d| d.trim().to_string()).unwrap_or_default();
+        let text = self.talk.drafts.get(&self.talk.slot(&with)).map(|d| d.trim().to_string()).unwrap_or_default();
         if text.is_empty() {
             return;
         }
         let mentions = self.with(|l| chat::mentions(&text, &l.state().contacts)).unwrap_or_default();
         let body = match &self.talk.answer {
             Some(Answer::Edit(to)) => Body::Edit { to: to.clone(), text },
-            Some(Answer::Reply(to, _)) => Body::Text { text, reply: Some(to.clone()), mentions },
-            None => Body::Text { text, reply: None, mentions },
+            Some(Answer::Reply(to, _)) => self.talk.view.text(text, Some(to.clone()), mentions),
+            None => self.talk.view.text(text, None, mentions),
         };
         let sent = self.attempt(|l| match at {
             Some(at) => l.say_later(&with, body, at),
@@ -1047,7 +1174,7 @@ impl App {
         });
         // Se non parte, quello che si è scritto resta lì.
         if sent {
-            self.talk.drafts.remove(&with);
+            self.talk.drop_draft(&with);
             (self.talk.answer, self.talk.typed) = (None, None);
             self.talk.feed.scroll_to_end();
         }
@@ -1120,6 +1247,9 @@ impl App {
     }
 
     fn bubble(&mut self, b: &Bit, s: &Rc<Shared>, cx: &mut Cx) -> Div {
+        if let Some(root) = &b.trace {
+            return self.trace(b, &root.0, &root.1, cx);
+        }
         let (m, c) = (&b.m, colors(cx));
         let faces = s.look.shows(Part::Avatars);
         let bubbles = s.look.shape == Drawn::Bubbles;
@@ -1166,6 +1296,23 @@ impl App {
         all.child(line.child(card))
     }
 
+    /// Qualcuno ha risposto sotto un messaggio più in su.
+    fn trace(&mut self, b: &Bit, root: &str, of: &str, cx: &mut Cx) -> Div {
+        let c = colors(cx);
+        let mut all = div().w_full().flex().flex_col().pt(u(8.0));
+        if let Some(d) = &b.day {
+            all = all.child(div().w_full().flex().justify_center().py_2().child(weak(d.clone(), cx)));
+        }
+        let who = if b.m.mine { "Tu" } else { &b.m.from.name };
+        let text = format!("{who} sotto «{of}»: {}", b.m.preview());
+        let (id, root) = (SharedString::from(b.m.id.clone()), root.to_string());
+        let line = div().id(id).role(Role::Button).aria_label(text.clone()).test_support().cursor_pointer();
+        let line = line.flex().items_center().gap_2().px_2().py_1().rounded_md().text_size(u(12.5)).text_color(c.soft);
+        let line = line.hover(move |s| s.bg(c.accent.opacity(0.08))).focusable().tab_stop(true);
+        let line = line.child(icon("messages-square", 14.0, c.accent)).child(div().min_w_0().truncate().child(text));
+        all.child(line.on_click(does(cx, move |a, _, _| a.talk.look(View::Under(root.clone())))))
+    }
+
     /// I comandi compaiono passando sul messaggio, senza spostare niente.
     fn tools(&mut self, m: &Message, s: &Rc<Shared>, cx: &mut Cx) -> Div {
         let c = colors(cx);
@@ -1183,6 +1330,11 @@ impl App {
         let answer = Answer::Reply(m.id.clone(), m.preview());
         let reply = tool("reply", "Rispondi", false, cx).small();
         bar = bar.child(reply.on_click(does(cx, move |a, _, _| a.talk.answer = Some(answer.clone()))));
+        if s.view.under().is_none() && m.under.is_none() {
+            let below = tool("messages-square", "Rispondi qui sotto", false, cx).small();
+            let id = m.id.clone();
+            bar = bar.child(below.on_click(does(cx, move |a, _, _| a.talk.look(View::Under(id.clone())))));
+        }
         let smile = tool("face-slightly-smiling-plus", "Reagisci", false, cx).small();
         let (key, id) = (format!("reagisci-{}", m.id), m.id.clone());
         let smile = smile.on_click(does(cx, move |a, w, _| a.toggle(&format!("reagisci-{id}"), w)));
@@ -1220,6 +1372,12 @@ impl App {
         all.push(go(if on { "Fissa in alto" } else { "Togli dai fissati" }, move |a, _, _| {
             a.attempt(|l| l.say(&with, Body::Pin { to: to.clone(), on }));
         }));
+        if s.new {
+            let (id, with, on) = (id.clone(), s.with.clone(), s.saved.contains(&id));
+            all.push(go(if on { "Togli dai salvati" } else { "Salva" }, move |a, _, _| {
+                a.with(|l| l.prefer(|w| w.mark(&with, &id)));
+            }));
+        }
         if let Content::Text(t) = &m.content {
             let copy = t.clone();
             all.push(go("Copia", move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))));
@@ -1233,7 +1391,7 @@ impl App {
             if m.mine {
                 let (with, id, t) = (s.with.clone(), id.clone(), t.clone());
                 all.push(go("Correggi", move |a, _, _| {
-                    a.talk.drafts.insert(with.clone(), t.clone());
+                    a.talk.draft(&with, t.clone());
                     a.talk.answer = Some(Answer::Edit(id.clone()));
                 }));
             }
@@ -1257,6 +1415,9 @@ impl App {
             let many = s.with == EVERYONE || is_group(&s.with);
             info.push(if many { m.tick.min_sent() } else { m.tick }.label().into());
         }
+        if s.saved.contains(&m.id) {
+            info.push("salvato".into());
+        }
         if s.sealed && !m.sealed && !gone {
             info.push("in chiaro".into());
         }
@@ -1276,6 +1437,13 @@ impl App {
             })));
         }
         card = card.child(self.content(m, s, cx));
+        if let Some((n, at)) = b.below {
+            let n = if n == 1 { "1 risposta".into() } else { format!("{n} risposte") };
+            let id = m.id.clone();
+            let open = button(format!("{n}, ultima {}", hour(at, s.look.clock))).xsmall();
+            let open = open.on_click(does(cx, move |a, _, _| a.talk.look(View::Under(id.clone()))));
+            card = card.child(row().child(open));
+        }
         if let Some(e) = &m.error {
             let (with, id) = (s.with.clone(), m.id.clone());
             let again = button("Riprova").small().on_click(does(cx, move |a, _, _| {
@@ -1305,6 +1473,11 @@ impl App {
             Content::Gone => weak("Messaggio eliminato", cx).into_any_element(),
             Content::New => weak("Aggiorna l'app per vedere questo messaggio", cx).into_any_element(),
             Content::Locked(why) => weak(format!("Messaggio cifrato: {why}"), cx).into_any_element(),
+            Content::Task { text, who, due } => {
+                let to = who.as_ref().map(|w| s.names.get(w).cloned().unwrap_or_else(|| "qualcuno".into()));
+                let done = m.done.as_ref().map(|w| s.names.get(w).cloned().unwrap_or_else(|| "Qualcuno".into()));
+                self.task_row(m, text, to, due.as_deref(), done, &s.with, cx).into_any_element()
+            }
             Content::Poll { question, options, many } => {
                 let mine = m.votes.get(&s.me).cloned().unwrap_or_default();
                 let total = m.votes.values().filter(|v| !v.is_empty()).count();

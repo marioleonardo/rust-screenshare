@@ -13,6 +13,7 @@ mod record;
 mod room;
 mod saved;
 mod setup;
+mod shelf;
 mod shortcuts;
 mod stage;
 mod talk;

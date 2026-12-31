@@ -35,6 +35,7 @@ pub fn setup() {
         ("showemoji", Icon::Emoji, "Emoji"),
         ("clip", Icon::Clip, "Allega file"),
         ("showpoll", Icon::Poll, "Sondaggio"),
+        ("showtask", Icon::Tasks, "Attività"),
         ("showmemo", Icon::Mic, "Messaggio vocale"),
         ("showlater", Icon::Clock, "Manda più tardi"),
         ("send", Icon::Send, "Invia"),
