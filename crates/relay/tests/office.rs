@@ -1662,6 +1662,7 @@ async fn una_room_in_comune_tra_due_aziende() {
 
     // Chi l'ha creata può rimetterlo.
     anna.ask(Ask::Group { group: room.clone() }).await;
+    anna.state(|o| o.groups[0].members.len() == 3).await;
     fabio.state(|o| there(o, &g)).await;
     fabio.ask(ring(&fabio, &room)).await;
     fabio.called().await;
@@ -1673,6 +1674,7 @@ async fn una_room_in_comune_tra_due_aziende() {
     anna.state(|o| o.groups[0].members.len() == 2).await;
     dario.deal(Deal::Allow { allow: Allow::default() }).await;
     anna.ask(Ask::Group { group: room.clone() }).await;
+    anna.state(|o| o.groups[0].members.len() == 3).await;
     fabio.state(|o| there(o, &g)).await;
 
     // Bloccare chi la gestisce è uscirne.
@@ -1681,6 +1683,7 @@ async fn una_room_in_comune_tra_due_aziende() {
     anna.state(|o| o.groups[0].members.len() == 2).await;
     fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
     anna.ask(Ask::Group { group: room.clone() }).await;
+    anna.state(|o| o.groups[0].members.len() == 3).await;
     fabio.state(|o| there(o, &g)).await;
 
     // Se chi l'ha creata la chiude, sparisce anche di là; se le aziende si lasciano, pure.
