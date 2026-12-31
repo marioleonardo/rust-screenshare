@@ -235,7 +235,13 @@ fn passa_da_un_server_remoto_e_si_ricollega() {
     wait("caduta", || matches!(c.status().phase, caster::Phase::Retrying(_)).then_some(()));
     let rt2 = tokio::runtime::Runtime::new().unwrap();
     rt2.spawn(async move {
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        // Quello di prima può metterci un attimo a lasciare la porta.
+        let l = loop {
+            match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(l) => break l,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
         let _ = relay::serve(l, relay::Config::default(), std::future::pending()).await;
     });
     wait("ricollegato", || (c.status().phase == caster::Phase::Live).then_some(()));
