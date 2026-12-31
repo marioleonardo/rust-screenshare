@@ -617,7 +617,14 @@ await test("risposte sotto un messaggio, attività, cartelle, salvati e bozze", 
   await anna.waitForSelector("#log >> text=/entro 31\\/01\\/2020 · scaduta/");
   await bruno.click('#chead [aria-label="Attività e file"]');
   await bruno.waitForSelector("#log >> text=/Per te/");
-  await bruno.click("#log >> text=Mandare il preventivo");
+  // Il clic vale anche se arriva qualcosa mentre si tiene premuto.
+  await anna.click('#chead [aria-label="Torna ai messaggi"]');
+  await bruno.hover("#log >> text=Mandare il preventivo");
+  await bruno.mouse.down();
+  await say(anna, "Guarda qui");
+  await bruno.waitForTimeout(700);
+  await bruno.mouse.up();
+  await anna.click('#chead [aria-label="Attività e file"]');
   await anna.waitForSelector("#log >> text=/fatta, segnata da Bruno Prova/");
   if (shots) await anna.screenshot({ path: `${shots}/attivita.png` });
   await anna.click('#chead >> text="File"');
