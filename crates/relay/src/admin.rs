@@ -387,3 +387,47 @@ impl Admin {
         Ok(Desk { owner, org, companies, people })
     }
 }
+
+/// L'elenco tiene già conto di quello che si è appena fatto.
+pub fn shows(d: &Desk, act: &Act) -> bool {
+    let find = |id: &str| d.people.iter().find(|p| p.id == id);
+    match act {
+        Act::List { .. } | Act::Invite { .. } => true,
+        Act::AddPerson { email, admin, .. } => {
+            let mut all = d.people.iter().filter(|p| p.email.eq_ignore_ascii_case(email.trim()));
+            all.any(|p| p.admin == *admin && p.enters)
+        }
+        Act::SetAdmin { user, on, .. } => find(user).is_some_and(|p| p.admin == *on),
+        Act::Active { user, on, .. } => find(user).is_some_and(|p| p.active == *on),
+        Act::Remove { user, .. } => find(user).is_none(),
+        Act::AddCompany { name } => d.companies.iter().any(|c| c.name == name.trim()),
+        Act::RemoveCompany { org, .. } => !d.companies.iter().any(|c| c.id == *org),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l_elenco_di_prima_non_basta() {
+        let gina = Member {
+            id: "g".into(),
+            name: "Gina".into(),
+            email: "gina@example.com".into(),
+            admin: false,
+            enters: true,
+            active: true,
+            waiting: false,
+            locked: false,
+        };
+        let d = Desk { people: vec![gina], ..Desk::default() };
+        let (org, user) = (String::new, || "g".to_string());
+        assert!(shows(&d, &Act::List { org: org() }));
+        assert!(!shows(&d, &Act::Active { org: org(), user: user(), on: false }));
+        assert!(shows(&d, &Act::Active { org: org(), user: user(), on: true }));
+        assert!(!shows(&d, &Act::SetAdmin { org: org(), user: user(), on: true }));
+        assert!(!shows(&d, &Act::Remove { org: org(), user: user(), confirm: org() }));
+        assert!(!shows(&d, &Act::AddCompany { name: "Terza".into() }));
+    }
+}
