@@ -511,7 +511,7 @@ enum Path {
 struct Pair {
     path: Path,
     attempt: Option<Attempt>,
-    link: Option<(direct::Link, quinn::SendStream)>,
+    link: Option<(direct::Link, direct::Screen)>,
     /// Tentativi andati male di fila.
     failed: u32,
     again: Option<Instant>,
@@ -543,7 +543,7 @@ impl Pair {
     async fn joined(&mut self, shared: &Shared, link: Option<direct::Link>) {
         self.attempt = None;
         let stream = match &link {
-            Some(l) => l.conn.open_uni().await.ok(),
+            Some(l) => l.screen().await,
             None => None,
         };
         let (Some(l), Some(s)) = (link, stream) else {
@@ -574,7 +574,7 @@ impl Pair {
             return Some(v);
         }
         let (_, s) = self.link.as_mut()?;
-        if !matches!(timeout(Duration::from_secs(2), direct::write(s, &v)).await, Ok(Ok(()))) {
+        if !matches!(timeout(Duration::from_secs(2), s.write(&v)).await, Ok(Ok(()))) {
             self.lost(shared);
         }
         None
@@ -590,7 +590,7 @@ impl Pair {
             }
         };
         if let Some((l, _)) = &self.link {
-            l.conn.closed().await;
+            l.closed().await;
             return Step::Lost;
         }
         if let Some(a) = &mut self.attempt {
@@ -633,6 +633,7 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
         pin: cfg.pin.clone(),
         key,
         owner: format!("{:032x}", rand::random::<u128>()),
+        web: false,
     };
     let (mut state, mut shapes) = (State::Live, Vec::new());
     let mut ever = false;
@@ -698,13 +699,11 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
                             shared.update(|s| s.viewers = count);
                             if count != 1 { pair.leave(shared) }
                         }
-                        Ok(Msg::Meet { token, stun, must }) if must || direct::ON.load(Relaxed) => {
+                        Ok(Msg::Meet { token, stun, must, web }) if must || direct::ON.load(Relaxed) => {
                             pair.leave(shared);
-                            pair.attempt = Some(Attempt::start(Side::Send, token, &address, &stun));
+                            pair.attempt = Some(Attempt::start(Side::Send, web, token, &address, &stun));
                         }
-                        Ok(Msg::Peer { token, addrs, cert, nat }) => {
-                            if let Some(a) = &pair.attempt { a.peer(&token, &addrs, cert, nat) }
-                        }
+                        Ok(m @ Msg::Peer { .. }) => if let Some(a) = &pair.attempt { a.hear(m) },
                         _ => {}
                     },
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,

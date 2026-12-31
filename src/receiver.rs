@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver as Rx, Sender, UnboundedSender};
 use tokio::time::timeout;
-use video::proto::{unpack, unpack_sound, Msg, Role, Shape, State};
+use video::proto::{unpack, unpack_sound, Msg, Paths, Role, Shape, State};
 use video::{decoder, Codec, Decoder, Frame};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -165,27 +165,6 @@ async fn stopped(shared: &Shared) {
     }
 }
 
-/// Il video può arrivare dal server o direttamente: si cambia solo su un'immagine completa più nuova.
-#[derive(Default)]
-struct Paths {
-    direct: bool,
-    last: u32,
-}
-
-impl Paths {
-    fn take(&mut self, direct: bool, b: &[u8]) -> bool {
-        let Ok((h, _)) = unpack(b) else { return true };
-        if direct != self.direct {
-            if !h.key || h.seq.wrapping_sub(self.last) > u32::MAX / 2 {
-                return false;
-            }
-            self.direct = direct;
-        }
-        self.last = h.seq;
-        true
-    }
-}
-
 /// Una lettura che non c'è non arriva mai.
 async fn maybe<T>(rx: &mut Option<Rx<T>>) -> Option<T> {
     match rx {
@@ -268,12 +247,10 @@ async fn network(
                                 let _ = frames.send(In::Blank).await;
                             }
                         }
-                        Ok(Msg::Meet { token, stun, must }) if must || direct::ON.load(Relaxed) => {
-                            attempt = Some(Attempt::start(Side::Watch, token, address, &stun));
+                        Ok(Msg::Meet { token, stun, must, web }) if must || direct::ON.load(Relaxed) => {
+                            attempt = Some(Attempt::start(Side::Watch, web, token, address, &stun));
                         }
-                        Ok(Msg::Peer { token, addrs, cert, nat }) => {
-                            if let Some(a) = &attempt { a.peer(&token, &addrs, cert, nat) }
-                        }
+                        Ok(m @ Msg::Peer { .. }) => if let Some(a) = &attempt { a.hear(m) },
                         Ok(Msg::Shapes { shapes }) => shared.update(|s| s.shapes = shapes),
                         _ => {}
                     },
@@ -285,8 +262,7 @@ async fn network(
                     Step::Joined(l) => {
                         attempt = None;
                         if let Some(l) = l {
-                            let (tx, rx) = channel(2);
-                            tokio::spawn(direct::read(l.conn.clone(), tx));
+                            let rx = l.frames();
                             shared.update(|s| s.direct = Some((l.kind(), l.rtt())));
                             (link, near) = (Some(l), Some(rx));
                         }

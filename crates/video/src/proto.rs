@@ -51,6 +51,28 @@ pub fn unpack(b: &[u8]) -> Result<(VideoHeader, &[u8])> {
     Ok((head, &b[HEADER..]))
 }
 
+/// Il video può arrivare dal server o direttamente: si cambia solo su un'immagine completa più nuova.
+#[derive(Default)]
+pub struct Paths {
+    direct: bool,
+    last: u32,
+}
+
+impl Paths {
+    /// Vero se va mostrata.
+    pub fn take(&mut self, direct: bool, b: &[u8]) -> bool {
+        let Ok((h, _)) = unpack(b) else { return true };
+        if direct != self.direct {
+            if !h.key || h.seq.wrapping_sub(self.last) > u32::MAX / 2 {
+                return false;
+            }
+            self.direct = direct;
+        }
+        self.last = h.seq;
+        true
+    }
+}
+
 /// Audio del computer di chi trasmette: Opus stereo.
 pub fn pack_sound(seq: u32, opus: &[u8]) -> Vec<u8> {
     let mut b = vec![SOUND, 0, 0, 0];
@@ -129,6 +151,9 @@ pub enum Msg {
         /// Casuale, scelto da chi trasmette: solo chi lo conosce può riprendere la stanza.
         #[serde(default)]
         owner: String,
+        /// Da un browser: direttamente ci si parla solo con WebRTC.
+        #[serde(default)]
+        web: bool,
     },
     Welcome,
     Error {
@@ -152,6 +177,9 @@ pub enum Msg {
         /// L'ha deciso chi gestisce la room: vale anche per chi l'ha spento nelle sue impostazioni.
         #[serde(default)]
         must: bool,
+        /// Almeno uno dei due è un browser.
+        #[serde(default)]
+        web: bool,
     },
     /// Dove trovarmi, e l'impronta del certificato da pretendere.
     Peer {
@@ -160,6 +188,9 @@ pub enum Msg {
         cert: String,
         #[serde(default)]
         nat: Nat,
+        /// Con WebRTC c'è questo al posto del certificato, e `addrs` sono candidati.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sdp: String,
     },
     /// Chi trasmette ha perso il collegamento diretto e vuole riprovare.
     Again,

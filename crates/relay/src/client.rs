@@ -52,7 +52,7 @@ pub async fn dial(url: &str, max: usize) -> Result<Socket, String> {
 
 pub async fn connect(address: &str, role: Role, room: &str, pin: &str, key: &str) -> Result<Socket, String> {
     let (room, pin, key) = (room.into(), pin.into(), key.into());
-    open(address, &Msg::Hello { version: VERSION, role, room, pin, key, owner: String::new() }).await
+    open(address, &Msg::Hello { version: VERSION, role, room, pin, key, owner: String::new(), web: false }).await
 }
 
 pub async fn open(address: &str, hello: &Msg) -> Result<Socket, String> {

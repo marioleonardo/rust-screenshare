@@ -1,8 +1,9 @@
 use crate::dom::*;
 use crate::home::set_link;
+use crate::near::{Near, News};
 use crate::voice;
 use std::cell::RefCell;
-use video::proto::{unpack, unpack_sound, Msg, Role, Shape, ShapeKind, State, VideoHeader, VERSION};
+use video::proto::{unpack, unpack_sound, Msg, Paths, Role, Shape, ShapeKind, State, VideoHeader, VERSION};
 use video::{decoder, Codec, Decoder, Frame};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::{Clamped, JsCast};
@@ -23,6 +24,9 @@ struct Viewer {
     meter: Meter,
     /// Si sente l'audio del computer di chi trasmette. Lo decide chi guarda.
     sound: bool,
+    /// Il collegamento diretto con chi trasmette, se si è in due.
+    near: Option<(String, Near)>,
+    paths: Paths,
 }
 
 thread_local! {
@@ -57,6 +61,8 @@ pub fn start(room: &str, pin: &str, link: bool) {
         frame: Frame::default(),
         meter: Meter::default(),
         sound: false,
+        near: None,
+        paths: Paths::default(),
     }));
     connect();
 }
@@ -89,6 +95,7 @@ fn connect() {
         if let Some(v) = v {
             v.joined = false;
             v.waiting_key = true;
+            (v.near, v.paths) = (None, Paths::default());
             v.socket = Some(Socket::open(
                 Msg::Hello {
                     version: VERSION,
@@ -97,6 +104,7 @@ fn connect() {
                     pin: v.pin.clone(),
                     key: String::new(),
                     owner: String::new(),
+                    web: true,
                 },
                 event,
             ));
@@ -104,30 +112,49 @@ fn connect() {
     });
 }
 
+/// Dal collegamento diretto.
+fn news(token: &str, n: News) {
+    match n {
+        News::Say(m) => VIEWER.with_borrow(|v| {
+            if let Some(s) = v.as_ref().and_then(|v| v.socket.as_ref()) {
+                s.send(&m);
+            }
+        }),
+        News::Frame(b) => VIEWER.with_borrow_mut(|v| {
+            if let Some(v) = v.as_mut().filter(|v| v.near.as_ref().is_some_and(|n| n.0 == token)) {
+                v.receive(true, &b);
+            }
+        }),
+        News::Closed => {
+            let token = token.to_string();
+            later(0, move || {
+                VIEWER.with_borrow_mut(|v| {
+                    let Some(v) = v else { return };
+                    if v.near.take_if(|n| n.0 == token).is_some() {
+                        if let Some(s) = &v.socket {
+                            s.send(&Msg::NeedKey);
+                        }
+                    }
+                })
+            });
+        }
+        _ => {}
+    }
+}
+
 fn event(e: Event) {
     let leave = VIEWER.with_borrow_mut(|v| {
         let v = v.as_mut()?;
         match e {
-            Event::Binary(b) => {
-                if let Some((seq, opus)) = unpack_sound(&b) {
-                    v.meter.sound(b.len());
-                    show("sound", voice::supported());
-                    if v.sound {
-                        voice::play(voice::COMPUTER, seq, opus);
-                    }
-                    return None;
-                }
-                if let Err(e) = v.video(&b) {
-                    v.waiting_key = true;
-                    v.browser = None;
-                    if let Some(fatal) = e.strip_prefix('!') {
-                        text("message", fatal);
-                    } else if let Some(s) = &v.socket {
-                        s.send(&Msg::NeedKey);
-                    }
-                }
-                if let Some(s) = v.meter.tick() {
-                    text("stats", &format!("{}×{} · {s}", v.frame.width, v.frame.height));
+            Event::Binary(b) => v.receive(false, &b),
+            // Solo se l'ha deciso chi gestisce la room.
+            Event::Msg(Msg::Meet { token, stun, must: true, web: true }) => {
+                let t = token.clone();
+                v.near = Near::start(false, token.clone(), &stun, false, move |n| news(&t, n)).ok().map(|n| (token, n));
+            }
+            Event::Msg(m @ Msg::Peer { .. }) => {
+                if let Some((_, n)) = &v.near {
+                    n.hear(m);
                 }
             }
             Event::Msg(Msg::Welcome) => {
@@ -171,6 +198,34 @@ fn event(e: Event) {
 }
 
 impl Viewer {
+    fn receive(&mut self, direct: bool, b: &[u8]) {
+        if let Some((seq, opus)) = unpack_sound(b) {
+            self.meter.sound(b.len());
+            show("sound", voice::supported());
+            if self.sound {
+                voice::play(voice::COMPUTER, seq, opus);
+            }
+            return;
+        }
+        if !self.paths.take(direct, b) {
+            return;
+        }
+        if let Err(e) = self.video(b) {
+            self.waiting_key = true;
+            self.browser = None;
+            if let Some(fatal) = e.strip_prefix('!') {
+                text("message", fatal);
+            } else if let Some(s) = &self.socket {
+                s.send(&Msg::NeedKey);
+            }
+        }
+        if let Some(s) = self.meter.tick() {
+            let near = self.near.as_ref().filter(|n| direct && n.1.open());
+            let near = near.map_or(String::new(), |n| format!(" · diretto, {:.0} ms", n.1.rtt()));
+            text("stats", &format!("{}×{} · {s}{near}", self.frame.width, self.frame.height));
+        }
+    }
+
     /// Un errore che inizia con '!' è definitivo e va mostrato.
     fn video(&mut self, b: &[u8]) -> Result<(), String> {
         let (h, data) = unpack(b)?;

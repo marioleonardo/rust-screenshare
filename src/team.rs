@@ -3,7 +3,7 @@
 use crate::camera::{Camera, Feed};
 use crate::chat::{self, Book, Content};
 use crate::login::{self, Failure, Tokens};
-use crate::pair::{self, Event, Line, Meet, Pair, Seen};
+use crate::pair::{self, Event, Line, Meet, Pair};
 use crate::recording::{Names, Packet, Source, Tap};
 use crate::voice::{self, Tuning, Voice};
 use crate::Notify;
@@ -897,8 +897,8 @@ async fn connected(
                                 let cards = std::mem::take(&mut shared.state.lock().unwrap().office.cards);
                                 learn(shared, back, Office { cards, ..*office });
                             }
-                            Tell::Meet { share, token, stun, lead, with } => {
-                                meet(shared, back, Meet { share, token, stun, lead, with });
+                            Tell::Meet { share, token, stun, lead, with, web } => {
+                                meet(shared, back, Meet { share, token, stun, lead, with, web });
                             }
                             Tell::Peer { share, token, news } => {
                                 if let Some(p) = shared.pair.lock().unwrap().as_ref().filter(|p| p.share == share) {

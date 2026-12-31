@@ -5,7 +5,7 @@ use crate::dom::*;
 use crate::{
     board, camera, caster, chat,
     home::{read, set_link},
-    people, rooms, viewer, voice,
+    pair, people, rooms, viewer, voice,
 };
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
@@ -192,6 +192,12 @@ pub fn setup() {
     on("ccam", "click", || set_cam(!camera::on()));
     board::setup();
     rooms::setup();
+    on("cdirect", "click", || {
+        let c = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
+        if let Some(c) = c {
+            ask(Ask::Direct { share: c.id, on: !c.direct });
+        }
+    });
     on("hangup", "click", hang_up);
     on("soongo", "click", || {
         if let Some((id, _)) = with(|t| t.next.clone()) {
@@ -344,13 +350,16 @@ fn enter(call: u32) {
     // Microfono e webcam li riapre chi vuole, sapendo chi c'è.
     set_mic(false);
     set_cam(false);
-    with(|t| {
+    let old = with(|t| {
         // In una stanza si va con l'audio com'era; se ci sono già da un altro dispositivo, qui parte spento.
         let inside = t.calls.iter().find(|c| c.id == call);
         let twin = inside.is_some_and(|c| c.people.iter().any(|p| p.person == t.me && !p.is_me(t.me)));
         t.hear = if t.call.is_some() { t.hear } else { !twin };
-        t.call = Some(call);
+        t.call.replace(call)
     });
+    if let Some(old) = old.filter(|o| *o != call) {
+        pair::apart(old);
+    }
     ask(Ask::Join { share: call });
     // L'elenco con questa chiamata arriva subito dopo. Il microfono della trasmissione lascia il posto a quello della chiamata.
     show("mic", false);
@@ -360,6 +369,7 @@ fn hang_up() {
     set_mic(false);
     set_cam(false);
     if let Some(share) = with(|t| t.call.take()) {
+        pair::apart(share);
         ask(Ask::Leave { share });
     }
     voice::silence();
@@ -402,13 +412,13 @@ fn buttons(id: &str, all: Vec<(String, Box<dyn FnOnce()>)>) {
     }
 }
 
-fn calls() {
+pub fn calls() {
     recording();
     // La chiamata è finita: il microfono non può restare aperto.
     if with(|t| t.call.is_some_and(|c| !t.calls.iter().any(|x| x.id == c))) {
         set_mic(false);
         set_cam(false);
-        with(|t| t.call = None);
+        with(|t| t.call.take()).into_iter().for_each(pair::apart);
         voice::silence();
     }
     let me = with(|t| t.me);
@@ -428,6 +438,22 @@ fn calls() {
         let other = if p.seat.device.is_empty() { "un altro dispositivo" } else { &p.seat.device };
         text("twin", &format!("Sei dentro anche da {other}: qui l'audio è spento per non fischiare."));
     }
+    // Chi è in chiamata deve sapere quando mostra all'altro il suo indirizzo.
+    let direct = now.as_ref().filter(|c| c.direct && c.people.len() == 2);
+    show("cnear", direct.is_some());
+    if let Some(c) = direct {
+        text(
+            "cnear",
+            &match pair::near(c.id) {
+                Some(ms) => format!("Collegati direttamente: {ms:.0} ms. Vi mostrate l'indirizzo di rete."),
+                None => "Per ora si passa dal server.".into(),
+            },
+        );
+    }
+    let (rule, on) = now.as_ref().map_or((false, false), |c| (c.rule, c.direct));
+    show("cdirect", rule);
+    crate::look::named("cdirect", Icon::Direct, "Diretta in due");
+    pressed("cdirect", on);
     camera::draw(now.as_ref(), me);
     cam_label();
     let (all, call, guest) = with(|t| (t.calls.clone(), t.call, t.guest.is_some()));
@@ -654,6 +680,30 @@ pub fn ask(a: Ask) {
     });
 }
 
+/// Voce e webcam degli altri, dal server o dirette.
+pub fn media(b: &[u8]) {
+    if let Ok((v, opus)) = unpack_voice(b) {
+        let on = |t: &mut Team| t.listen && t.now == Some(v.share) || t.hear && t.call == Some(v.share);
+        if pair::first(&v, false) && with(on) {
+            voice::play(v.by, v.seq.into(), opus);
+        }
+    } else if let Ok((v, jpeg)) = unpack_camera(b) {
+        if pair::first(&v, true) && with(|t| t.call == Some(v.share)) {
+            camera::receive(v.by, jpeg);
+        }
+    }
+}
+
+/// In chiamata sono collegato direttamente a questa persona.
+pub fn near(tag: &str) -> bool {
+    let Some((share, seat)) = pair::other() else { return false };
+    with(|t| {
+        let call = t.calls.iter().find(|c| c.id == share);
+        let who = call.and_then(|c| c.people.iter().find(|p| p.seat() == seat)).map(|p| p.person);
+        t.people.iter().any(|p| Some(p.id) == who && p.tag == tag)
+    })
+}
+
 fn event(r: Raw) {
     let m = match r {
         Raw::Closed => {
@@ -671,17 +721,7 @@ fn event(r: Raw) {
             });
         }
         Raw::Binary(b) => {
-            if let Ok((v, opus)) = unpack_voice(&b) {
-                let on = |t: &mut Team| t.listen && t.now == Some(v.share) || t.hear && t.call == Some(v.share);
-                if with(on) {
-                    voice::play(v.by, v.seq.into(), opus);
-                }
-            } else if let Ok((v, jpeg)) = unpack_camera(&b) {
-                if with(|t| t.call == Some(v.share)) {
-                    camera::receive(v.by, jpeg);
-                }
-            }
-            return;
+            return media(&b);
         }
         Raw::Text(t) => match parse::<Tell>(&t) {
             Ok(m) => m,
@@ -767,6 +807,14 @@ fn event(r: Raw) {
             if with(|t| t.calls.iter().any(|c| c.id == share)) {
                 calls();
             }
+        }
+        Tell::Meet { share, token, stun, lead, with: other, web: true } if with(|t| t.call == Some(share)) => {
+            pair::meet(share, token, &stun, lead, other, with(|t| t.guest.is_none()));
+        }
+        Tell::Peer { share, token, news } => pair::hear(share, &token, &news),
+        Tell::Apart { share } => {
+            pair::apart(share);
+            calls();
         }
         Tell::Board { share, op } => board::event(share, op),
         Tell::Desk { desk, message, ok } => people::event(desk, &message, ok),
@@ -970,8 +1018,9 @@ fn set_mic(on: bool) {
     let send = move |opus: Vec<u8>| {
         with(|t| {
             t.seq = t.seq.wrapping_add(1);
-            if let (true, Some(s)) = (t.mic, &t.socket) {
-                let _ = s.ws.send_with_u8_array(&pack_voice(Voice { seq: t.seq, share, by: 0 }, &opus));
+            let b = pack_voice(Voice { seq: t.seq, share, by: 0 }, &opus);
+            if let (true, Some(s)) = (t.mic && !pair::send(share, false, &b), &t.socket) {
+                let _ = s.ws.send_with_u8_array(&b);
             }
         })
     };
@@ -1007,9 +1056,13 @@ fn set_cam(on: bool) {
     let send = move |jpeg: Vec<u8>| {
         with(|t| {
             t.seq = t.seq.wrapping_add(1);
+            let b = pack_camera(Voice { seq: t.seq, share, by: 0 }, &jpeg);
+            if pair::send(share, true, &b) {
+                return;
+            }
             // Se la linea non ce la fa si salta: meglio meno immagini che in ritardo.
             if let Some(s) = t.socket.as_ref().filter(|s| s.ws.buffered_amount() < 150_000) {
-                let _ = s.ws.send_with_u8_array(&pack_camera(Voice { seq: t.seq, share, by: 0 }, &jpeg));
+                let _ = s.ws.send_with_u8_array(&b);
             }
         })
     };

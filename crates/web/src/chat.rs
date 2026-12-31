@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use video::chat::*;
 use video::look::{About, Clock, Filter, Icon, Note, Part, Tab};
+use video::team::rtc::Parcel;
 use video::team::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -89,6 +90,8 @@ struct Chat {
     memo: Option<(String, f64)>,
     /// I vocali già scaricati, e quello che si sta ascoltando.
     voices: HashMap<String, String>,
+    /// I file arrivati direttamente, per messaggio.
+    near: HashMap<String, Blob>,
     playing: Option<(String, HtmlAudioElement)>,
 }
 
@@ -249,7 +252,10 @@ fn report(r: Result<(), String>) {
 }
 
 fn send(to: &str, body: Body) -> Result<(), String> {
-    let id = id();
+    send_as(id(), to, body)
+}
+
+fn send_as(id: String, to: &str, body: Body) -> Result<(), String> {
     let body = with(|c| match c.sealed(to) {
         true => c.ring.wrap(&c.office, to, &id, &body),
         false => Ok(body.clone()),
@@ -470,6 +476,11 @@ pub fn setup() {
     on("group", "submit", || {
         if let Some(mut g) = with(|c| c.group.take()) {
             g.name = value("gtopic");
+            // Se non la si tocca resta com'è.
+            let direct = checked("gdirect");
+            if direct != (g.direct == Some(true)) {
+                g.direct = Some(direct);
+            }
             if g.id.is_empty() && get::<HtmlInputElement>("gdoor").checked() {
                 g.door = Some(Door::default());
             }
@@ -541,6 +552,14 @@ fn ogg() -> BlobPropertyBag {
 fn post(to: String, f: Blob, name: String, voice: Option<u32>) {
     spawn_local(async move {
         text("cstate", "Invio del file…");
+        if voice.is_none() && crate::team::near(&to) {
+            let (id, size) = (id(), f.size() as u64);
+            let p = Parcel { id: id.clone(), name: name.clone(), size };
+            // Se non passa di qui si prova dal server.
+            if crate::pair::file(p, f.clone()).await.is_ok() {
+                return report(send_as(id, &to, Body::File { name, size, file: String::new(), key: None, voice }));
+            }
+        }
         let sealed = with(|c| c.sealed(&to));
         let key = sealed.then(seal::new_file_key);
         let r = upload(&f, key.as_deref()).await.and_then(|file| {
@@ -575,8 +594,10 @@ fn play(said: String, file: String, key: Option<String>) {
     let Ok(a) = HtmlAudioElement::new() else { return };
     with(|c| c.playing = Some((said.clone(), a.clone())));
     draw();
+    // Quelli arrivati direttamente non hanno un nome sul server.
+    let known = if file.is_empty() { said.clone() } else { file.clone() };
     spawn_local(async move {
-        let known = with(|c| c.voices.get(&file).cloned());
+        let (name, known) = (known.clone(), with(|c| c.voices.get(&known).cloned()));
         let r = async {
             let url = match known {
                 Some(u) => u,
@@ -584,7 +605,7 @@ fn play(said: String, file: String, key: Option<String>) {
                     let b = take(&said, &file, key).await?;
                     let b = Blob::new_with_blob_sequence_and_options(&js_sys::Array::of1(&b), &ogg());
                     let u = b.and_then(|b| Url::create_object_url_with_blob(&b)).map_err(|e| explain(&e))?;
-                    with(|c| c.voices.insert(file.clone(), u.clone()));
+                    with(|c| c.voices.insert(name, u.clone()));
                     got(&said);
                     u
                 }
@@ -713,6 +734,12 @@ async fn upload(f: &Blob, key: Option<&str>) -> Result<String, String> {
     }
 }
 
+/// Un file arrivato direttamente: resta nella pagina finché non la si chiude.
+pub fn arrived(p: Parcel, f: Blob) {
+    with(|c| c.near.insert(p.id, f));
+    draw();
+}
+
 /// Preso: il server può non tenerlo più.
 fn got(said: &str) {
     if let Some(n) = with(|c| c.files.remove(said)) {
@@ -722,6 +749,9 @@ fn got(said: &str) {
 
 /// Un allegato dal server, aperto se è cifrato.
 async fn take(said: &str, file: &str, key: Option<String>) -> Result<Blob, String> {
+    if file.is_empty() {
+        return with(|c| c.near.get(said).cloned()).ok_or("è arrivato su un altro dispositivo".into());
+    }
     let r = call("GET", &format!("/team/file/{file}"), None).await?;
     if r.status() == 404 {
         got(said);
@@ -985,6 +1015,7 @@ fn edit_group(g: Group) {
     get::<HtmlInputElement>("gdoor").set_checked(g.door.is_some());
     show("lgdoor", g.id.is_empty() && with(|c| c.office.rules.guests));
     show("ghint", g.door.is_none());
+    get::<HtmlInputElement>("gdirect").set_checked(g.direct == Some(true));
     with(|c| c.group = Some(g));
     draw();
 }
@@ -1619,6 +1650,13 @@ fn content(m: &Message, me: &str) -> Vec<Element> {
             vec![b]
         }
         Content::File { name, size: n, .. } if m.mine => vec![el("p", "", &format!("File: {name} ({})", size(*n)))],
+        Content::File { name, file, .. } if file.is_empty() && !with(|c| c.near.contains_key(&m.id)) => {
+            vec![el(
+                "p",
+                "hint",
+                &format!("{name}: arrivato direttamente su un altro dispositivo, o prima di ricaricare la pagina"),
+            )]
+        }
         Content::File { name, size: n, file, key, .. } => {
             let (id, file, name, key) = (m.id.clone(), file.clone(), name.clone(), key.clone());
             let label = format!("Scarica {name} ({})", size(*n));

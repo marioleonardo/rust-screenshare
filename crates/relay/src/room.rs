@@ -26,6 +26,9 @@ pub struct Room {
     secret: String,
     pub tx: broadcast::Sender<Out>,
     pub viewers: AtomicUsize,
+    /// Quanti di loro sono browser, e se lo è chi trasmette.
+    pub web_viewers: AtomicUsize,
+    pub web: AtomicBool,
     /// Cambia a ogni nuovo caster: distingue chi è rientrato da chi se n'è andato.
     pub owner: AtomicU64,
     pub live: AtomicBool,
@@ -51,6 +54,8 @@ impl Room {
             secret,
             tx: broadcast::channel(BACKLOG).0,
             viewers: AtomicUsize::new(0),
+            web_viewers: AtomicUsize::new(0),
+            web: AtomicBool::new(false),
             owner: AtomicU64::new(1),
             live: AtomicBool::new(true),
             changed: Notify::new(),
@@ -74,18 +79,23 @@ impl Room {
         let _ = self.tx.send(Out::Text(json));
     }
 
+    /// Uno dei due è un browser.
+    pub fn mixed(&self) -> bool {
+        self.web.load(Relaxed) || self.web_viewers.load(Relaxed) > 0
+    }
+
     /// Un nuovo incontro, da annunciare a chi trasmette. Chi guarda lo riceve da qui.
     pub fn introduce(&self, stun: &[String], must: bool) -> Utf8Bytes {
         let token = format!("{:032x}", rand::random::<u128>());
         self.meet.lock().unwrap().clone_from(&token);
-        let m = Utf8Bytes::from(Msg::Meet { token, stun: stun.to_vec(), must }.json());
+        let m = Utf8Bytes::from(Msg::Meet { token, stun: stun.to_vec(), must, web: self.mixed() }.json());
         let _ = self.tx.send(Out::Text(m.clone()));
         m
     }
 
     /// Vero se è un indirizzo per l'incontro in corso, e non è spropositato.
     pub fn fits(&self, m: &Msg, len: usize) -> bool {
-        matches!(m, Msg::Peer { token, .. } if len < 2048 && same(token, &self.meet.lock().unwrap()))
+        matches!(m, Msg::Peer { token, .. } if len < 4096 && same(token, &self.meet.lock().unwrap()))
     }
 
     /// Si iscrive e legge lo stato insieme, così nessun messaggio va perso nel mezzo.

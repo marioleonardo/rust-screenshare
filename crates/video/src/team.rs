@@ -520,6 +520,9 @@ pub enum Tell {
         lead: bool,
         /// Il posto dell'altro nella chiamata.
         with: u32,
+        /// Come in `Msg::Meet`.
+        #[serde(default)]
+        web: bool,
     },
     Peer {
         share: u32,
@@ -671,4 +674,89 @@ pub fn ink(person: u32) -> [u8; 4] {
         [255, 130, 190, 255],
     ];
     ALL[person as usize % ALL.len()]
+}
+/// Collegati direttamente, il primo byte di "ti sento da tanti millisecondi": gli altri valori sono voce e webcam.
+pub const HELLO: u8 = 0;
+
+/// Quello che app e browser si dicono quando sono collegati con WebRTC.
+pub mod rtc {
+    use serde::{Deserialize, Serialize};
+
+    /// La testa di un file, prima del contenuto.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct Parcel {
+        /// Il messaggio a cui è allegato.
+        pub id: String,
+        pub name: String,
+        pub size: u64,
+    }
+
+    /// I canali: voce e battiti, webcam, schermo, file.
+    pub const SMALL: u16 = 0;
+    pub const PICTURE: u16 = 1;
+    pub const SCREEN: u16 = 2;
+    pub const FILE: u16 = 3;
+    /// Un'immagine più vecchia di così, in millisecondi, non serve più.
+    pub const PICTURE_LIFE: u16 = 300;
+    /// Schermo e file vanno a pezzi: i browser non accettano messaggi grandi.
+    pub const PIECE: usize = 16 * 1024;
+    /// Il primo byte di un battito, seguito dall'ora di chi lo manda; la risposta la ripete.
+    pub const PING_ASK: u8 = 255;
+    pub const PING_ANSWER: u8 = 254;
+    /// Per i file, in testo: comincia il numero, ne ho avuti tanti byte, preso, non preso.
+    pub const START: &str = "file";
+    pub const MORE: &str = "ancora";
+    pub const YES: &str = "si";
+    pub const NO: &str = "no";
+    /// Quanto se ne può mandare prima di sapere che di là è arrivato.
+    pub const AHEAD: u64 = 4 << 20;
+}
+
+/// Quali pacchetti sono già arrivati: con due strade aperte la stessa voce può arrivare due volte.
+#[derive(Clone, Copy, Default)]
+pub struct Seen {
+    top: u16,
+    bits: u64,
+}
+
+impl Seen {
+    /// Vero se è la prima volta che si vede.
+    pub fn first(&mut self, seq: u16) -> bool {
+        let ahead = seq.wrapping_sub(self.top) as i16;
+        if self.bits == 0 || ahead >= 64 || ahead <= -64 {
+            // Il primo, oppure l'altro ha ricominciato da capo.
+            (self.top, self.bits) = (seq, 1);
+            return true;
+        }
+        if ahead > 0 {
+            (self.top, self.bits) = (seq, self.bits << ahead | 1);
+            return true;
+        }
+        let bit = 1 << -ahead;
+        let new = self.bits & bit == 0;
+        self.bits |= bit;
+        new
+    }
+
+    /// Più nuovo di tutti gli altri: per le immagini, quelle vecchie non servono più.
+    pub fn newest(&mut self, seq: u16) -> bool {
+        let old = (seq.wrapping_sub(self.top) as i16) < 0;
+        self.first(seq) && (self.top == seq || !old)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ogni_pacchetto_una_volta_sola() {
+        let mut s = Seen::default();
+        let got: Vec<bool> = [65534, 65535, 65535, 1, 0, 0, 65534, 2].into_iter().map(|n| s.first(n)).collect();
+        assert_eq!(got, [true, true, false, true, true, false, false, true]);
+        // Chi riapre l'app ricomincia da zero.
+        assert!(s.first(500) && s.first(0) && !s.first(0));
+        let mut s = Seen::default();
+        assert!(s.newest(10) && s.newest(12) && !s.newest(11) && !s.newest(12));
+    }
 }

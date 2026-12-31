@@ -4,7 +4,9 @@
 //! dal router (UPnP o NAT-PMP), hole punching, e se uno dei due router è difficile molte porte a
 //! caso. Vince quella che risponde prima. Sopra c'è QUIC,
 //! e ognuno accetta solo il certificato che l'altro ha annunciato attraverso il server.
+//! Se uno dei due è un browser si usa WebRTC, in `rtc.rs`: da qui in su non cambia nulla.
 
+use crate::rtc;
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use quinn::rustls::{self, crypto::CryptoProvider, DigitallySignedStruct, SignatureScheme};
 use std::collections::HashMap;
@@ -13,12 +15,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncRead;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::time::{interval, sleep, timeout};
 use video::proto::{Msg, Nat, MAX_MESSAGE};
 use video::stun;
+use video::team::MAX_CAMERA;
 
 /// Si spegne dalle impostazioni: chi guarda e chi trasmette si scambiano gli indirizzi di rete.
 pub static ON: AtomicBool = AtomicBool::new(true);
@@ -33,10 +38,11 @@ const PATIENT: Duration = Duration::from_millis(1500);
 const SPREAD: usize = 256;
 const GUESSES: usize = 20;
 
-struct News {
-    addrs: Vec<SocketAddr>,
-    cert: String,
-    nat: Nat,
+pub struct News {
+    pub addrs: Vec<String>,
+    pub cert: String,
+    pub nat: Nat,
+    pub sdp: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,27 +54,163 @@ pub enum Side {
 }
 
 /// Un collegamento riuscito.
-pub struct Link {
-    pub to: SocketAddr,
-    pub conn: quinn::Connection,
-    _endpoint: quinn::Endpoint,
-    _port: Option<Port>,
+pub struct Link(Wire);
+
+enum Wire {
+    Quic { to: SocketAddr, conn: quinn::Connection, _endpoint: quinn::Endpoint, _port: Option<Port> },
+    Rtc(rtc::Wire),
+}
+
+/// Cosa arriva in chiamata.
+pub enum Heard {
+    Small(Vec<u8>),
+    Picture(Vec<u8>),
+    /// Un file che comincia, e dove dire se è stato preso.
+    File(Box<dyn AsyncRead + Send + Unpin>, oneshot::Sender<bool>),
+}
+
+/// Dove scrive chi trasmette lo schermo.
+pub enum Screen {
+    Quic(quinn::SendStream),
+    Rtc(rtc::Screen),
+}
+
+fn say(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }
 
 impl Link {
     /// Da mostrare a chi usa l'app.
     pub fn kind(&self) -> &'static str {
-        kind(self.to.ip())
+        match &self.0 {
+            Wire::Quic { to, .. } => kind(to.ip()),
+            Wire::Rtc(w) => kind(w.to.lock().unwrap().ip()),
+        }
     }
 
     pub fn rtt(&self) -> Duration {
-        self.conn.rtt()
+        match &self.0 {
+            Wire::Quic { conn, .. } => conn.rtt(),
+            Wire::Rtc(w) => w.rtt(),
+        }
+    }
+
+    pub async fn closed(&self) {
+        match &self.0 {
+            Wire::Quic { conn, .. } => drop(conn.closed().await),
+            Wire::Rtc(w) => w.closed().await,
+        }
+    }
+
+    /// Un pacchetto che si può perdere.
+    pub fn small(&self, b: Vec<u8>) -> bool {
+        match &self.0 {
+            Wire::Quic { conn, .. } => conn.send_datagram(b.into()).is_ok(),
+            Wire::Rtc(w) => w.small(b),
+        }
+    }
+
+    pub async fn picture(&self, b: Vec<u8>) -> Result<(), String> {
+        match &self.0 {
+            Wire::Quic { conn, .. } => {
+                let mut s = conn.open_uni().await.map_err(say)?;
+                s.write_all(&b).await.map_err(say)?;
+                s.finish().map_err(say)
+            }
+            Wire::Rtc(w) => w.picture(b).await,
+        }
+    }
+
+    /// Finisce quando l'altro dice di averlo preso.
+    pub async fn file(&self, head: &[u8], f: &mut (impl AsyncRead + Unpin)) -> Result<(), String> {
+        let conn = match &self.0 {
+            Wire::Quic { conn, .. } => conn,
+            Wire::Rtc(w) => return w.file(head, f).await,
+        };
+        let (mut tx, mut rx) = conn.open_bi().await.map_err(say)?;
+        // Prima la webcam, poi il file.
+        let _ = tx.set_priority(-1);
+        tx.write_all(&(head.len() as u32).to_le_bytes()).await.map_err(say)?;
+        tx.write_all(head).await.map_err(say)?;
+        tokio::io::copy(f, &mut tx).await.map_err(say)?;
+        tx.finish().map_err(say)?;
+        rx.read_exact(&mut [0]).await.map_err(say)
+    }
+
+    /// Quello che arriva in chiamata; finisce col collegamento. Si chiede una volta sola.
+    pub fn inbox(&self) -> Receiver<Heard> {
+        let conn = match &self.0 {
+            Wire::Quic { conn, .. } => conn.clone(),
+            Wire::Rtc(w) => return w.inbox().unwrap_or_else(|| channel(1).1),
+        };
+        let (out, inbox) = channel(64);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    b = conn.read_datagram() => {
+                        let Ok(b) = b else { return };
+                        if out.send(Heard::Small(b.into())).await.is_err() { return }
+                    }
+                    s = conn.accept_uni() => {
+                        let Ok(mut s) = s else { return };
+                        let out = out.clone();
+                        tokio::spawn(async move {
+                            if let Ok(b) = s.read_to_end(MAX_CAMERA + 64).await {
+                                let _ = out.send(Heard::Picture(b)).await;
+                            }
+                        });
+                    }
+                    s = conn.accept_bi() => {
+                        let Ok((mut tx, rx)) = s else { return };
+                        let (ok, end) = oneshot::channel();
+                        if out.send(Heard::File(Box::new(rx), ok)).await.is_err() { return }
+                        tokio::spawn(async move {
+                            if end.await == Ok(true) {
+                                let _ = tx.write_all(&[1]).await;
+                                let _ = tx.finish();
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        inbox
+    }
+
+    pub async fn screen(&self) -> Option<Screen> {
+        match &self.0 {
+            Wire::Quic { conn, .. } => conn.open_uni().await.ok().map(Screen::Quic),
+            Wire::Rtc(w) => Some(Screen::Rtc(w.screen())),
+        }
+    }
+
+    /// I fotogrammi dell'altro; finiscono col collegamento. Si chiede una volta sola.
+    pub fn frames(&self) -> Receiver<Vec<u8>> {
+        match &self.0 {
+            Wire::Quic { conn, .. } => {
+                let (out, rx) = channel(2);
+                tokio::spawn(read(conn.clone(), out));
+                rx
+            }
+            Wire::Rtc(w) => w.frames().unwrap_or_else(|| channel(1).1),
+        }
+    }
+}
+
+impl Screen {
+    pub async fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Screen::Quic(s) => write(s, data).await,
+            Screen::Rtc(s) => s.write(data).await,
+        }
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"");
+        if let Wire::Quic { conn, .. } = &self.0 {
+            conn.close(0u32.into(), b"");
+        }
     }
 }
 
@@ -116,7 +258,7 @@ impl Drop for Attempt {
 
 impl Attempt {
     /// `server` è l'indirizzo del relay, `stun` quelli che ha detto lui: `:porta` o `host:porta`.
-    pub fn start(side: Side, token: String, server: &str, stun: &[String]) -> Attempt {
+    pub fn start(side: Side, web: bool, token: String, server: &str, stun: &[String]) -> Attempt {
         let full = |s: &String| match s.strip_prefix(':') {
             Some(port) => format!("{}:{port}", host(server)),
             None => s.clone(),
@@ -127,8 +269,13 @@ impl Attempt {
         let (end, done) = channel(1);
         let t = token.clone();
         let task = tokio::spawn(async move {
-            let link = timeout(TRY, run(side, &t, &stun, news, tx)).await;
-            let link = link.unwrap_or_else(|_| Err("nessuna strada diretta".into()));
+            let link = timeout(TRY, async {
+                match web {
+                    true => rtc::run(side, &t, &stun, news, tx).await.map(|w| Link(Wire::Rtc(w))),
+                    false => run(side, &t, &stun, news, tx).await,
+                }
+            });
+            let link = link.await.unwrap_or_else(|_| Err("nessuna strada diretta".into()));
             match &link {
                 Ok(l) => log::info!("collegamento diretto: {} in {:?}", l.kind(), l.rtt()),
                 Err(e) => log::info!("si resta sul server: {e}"),
@@ -138,10 +285,13 @@ impl Attempt {
         Attempt { token, theirs, say, done, task: task.abort_handle() }
     }
 
-    pub fn peer(&self, token: &str, addrs: &[String], cert: String, nat: Nat) {
-        if token == self.token {
-            let addrs = addrs.iter().take(MAX_ADDRS).filter_map(|a| a.parse().ok()).collect();
-            let _ = self.theirs.send(News { addrs, cert, nat });
+    /// Quello che dice l'altro attraverso il server.
+    pub fn hear(&self, m: Msg) {
+        if let Msg::Peer { token, mut addrs, cert, nat, sdp } = m {
+            addrs.truncate(MAX_ADDRS);
+            if token == self.token {
+                let _ = self.theirs.send(News { addrs, cert, nat, sdp });
+            }
         }
     }
 }
@@ -181,7 +331,7 @@ fn fit(s: &UdpSocket, a: SocketAddr) -> Option<SocketAddr> {
     }
 }
 
-fn ours(port: u16) -> Vec<SocketAddr> {
+pub fn ours(port: u16) -> Vec<SocketAddr> {
     let all = local_ip_address::list_afinet_netifas().unwrap_or_default();
     let good = |ip: &IpAddr| match ip {
         IpAddr::V4(a) => !a.is_link_local() && !a.is_loopback(),
@@ -214,7 +364,7 @@ async fn run(
     let me = me();
     let tell = |addrs: Vec<SocketAddr>, nat: Nat| {
         let addrs = addrs.iter().map(|a| a.to_string()).collect();
-        let _ = say.send(Msg::Peer { token: token.into(), addrs, cert: me.print.clone(), nat });
+        let _ = say.send(Msg::Peer { token: token.into(), addrs, cert: me.print.clone(), nat, sdp: String::new() });
     };
     tell(ours(port), Nat::Unknown);
 
@@ -297,7 +447,7 @@ async fn run(
                 if print.is_empty() { print = m.cert }
                 if m.nat != Nat::Unknown { nat = m.nat }
                 log::debug!("l'altro: {:?} {:?}", m.addrs, m.nat);
-                for a in m.addrs {
+                for a in m.addrs.iter().filter_map(|a| a.parse().ok()) {
                     if let Some(a) = fit(&sock, a).filter(|a| !theirs.contains(a) && a.port() != 0) {
                         if theirs.len() < MAX_ADDRS { theirs.push(a) }
                     }
@@ -359,7 +509,7 @@ async fn run(
     }
     let std = sock.into_std().map_err(|e| e.to_string())?;
     let (endpoint, conn) = quic(side, std, to, &print).await?;
-    Ok(Link { to: conn.remote_address(), conn, _endpoint: endpoint, _port: opened })
+    Ok(Link(Wire::Quic { to: conn.remote_address(), conn, _endpoint: endpoint, _port: opened }))
 }
 
 /// Apre tante porte verso l'altro e restituisce la prima da cui si sente rispondere.
@@ -450,13 +600,13 @@ async fn quic(
 }
 
 /// I fotogrammi uno dietro l'altro, preceduti dalla lunghezza.
-pub async fn write(s: &mut quinn::SendStream, data: &[u8]) -> Result<(), String> {
+async fn write(s: &mut quinn::SendStream, data: &[u8]) -> Result<(), String> {
     s.write_all(&(data.len() as u32).to_le_bytes()).await.map_err(|e| e.to_string())?;
     s.write_all(data).await.map_err(|e| e.to_string())
 }
 
 /// Finisce quando finisce il collegamento.
-pub async fn read(conn: quinn::Connection, out: Sender<Vec<u8>>) {
+async fn read(conn: quinn::Connection, out: Sender<Vec<u8>>) {
     let Ok(mut s) = conn.accept_uni().await else { return };
     let mut len = [0u8; 4];
     while s.read_exact(&mut len).await.is_ok() {
@@ -582,8 +732,8 @@ impl rustls::server::danger::ClientCertVerifier for Only {
 }
 
 /// Porta aperta sul router; si richiude quando il collegamento finisce, o da sola dopo due ore.
-struct Port {
-    outside: u16,
+pub struct Port {
+    pub outside: u16,
     close: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
 }
 
@@ -602,7 +752,7 @@ fn private(ip: &IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
-async fn open_port(port: u16) -> Option<(Port, IpAddr)> {
+pub async fn open_port(port: u16) -> Option<(Port, IpAddr)> {
     let Ok(IpAddr::V4(me)) = local_ip_address::local_ip() else { return None };
     private(&me.into())?;
     let pmp = nat_pmp(me, port, LEASE);
@@ -690,19 +840,26 @@ mod tests {
         assert_eq!(host("http://[::1]:7878"), "[::1]");
     }
 
-    /// Due tentativi che si parlano attraverso `carry`.
-    async fn pair(token: (&str, &str), swap_cert: bool) -> (Option<Link>, Option<Link>) {
-        let mut a = Attempt::start(Side::Send, token.0.into(), "127.0.0.1:1", &[]);
-        let mut b = Attempt::start(Side::Watch, token.1.into(), "127.0.0.1:1", &[]);
+    /// Due tentativi che si parlano attraverso il server.
+    async fn pair(token: (&str, &str), web: bool, swap_cert: bool) -> (Option<Link>, Option<Link>) {
+        let mut a = Attempt::start(Side::Send, web, token.0.into(), "127.0.0.1:1", &[]);
+        let mut b = Attempt::start(Side::Watch, web, token.1.into(), "127.0.0.1:1", &[]);
         let (mut la, mut lb) = (None, None);
         let end = sleep(Duration::from_secs(4));
         tokio::pin!(end);
+        // Un certificato che non è il suo.
+        let swap = |m: Msg| match m {
+            Msg::Peer { token, addrs, nat, sdp, .. } if swap_cert => {
+                let old = sdp.split("a=fingerprint:sha-256 ").nth(1).and_then(|s| s.get(..95)).unwrap_or("-");
+                let sdp = sdp.replace(old, &["00"; 32].join(":"));
+                Msg::Peer { token, addrs, nat, sdp, cert: "00".repeat(32) }
+            }
+            m => m,
+        };
         while la.is_none() || lb.is_none() {
             tokio::select! {
-                Some(Msg::Peer { token, addrs, cert, nat }) = a.say.recv() => {
-                    b.peer(&token, &addrs, if swap_cert { "00".repeat(32) } else { cert }, nat);
-                }
-                Some(Msg::Peer { token, addrs, cert, nat }) = b.say.recv() => a.peer(&token, &addrs, cert, nat),
+                Some(m) = a.say.recv() => b.hear(swap(m)),
+                Some(m) = b.say.recv() => a.hear(m),
                 l = a.done.recv(), if la.is_none() => la = l,
                 l = b.done.recv(), if lb.is_none() => lb = l,
                 _ = &mut end => break,
@@ -713,27 +870,30 @@ mod tests {
 
     #[tokio::test]
     async fn due_computer_si_trovano() {
-        let t = "ab".repeat(16);
-        let (Some(a), Some(b)) = pair((&t, &t), false).await else { panic!("niente collegamento") };
-        let (tx, mut rx) = channel(2);
-        tokio::spawn(read(b.conn.clone(), tx));
-        let mut s = a.conn.open_uni().await.unwrap();
-        let big = vec![7u8; 3_000_000];
-        for data in [&b"uno"[..], &big, b""] {
-            write(&mut s, data).await.unwrap();
-            assert_eq!(rx.recv().await.unwrap(), data);
+        for web in [false, true] {
+            let t = "ab".repeat(16);
+            let (Some(a), Some(b)) = pair((&t, &t), web, false).await else { panic!("niente collegamento: {web}") };
+            let mut rx = b.frames();
+            let mut s = a.screen().await.unwrap();
+            let big = vec![7u8; 3_000_000];
+            for data in [&b"uno"[..], &big, b""] {
+                s.write(data).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), data);
+            }
+            // Chi trasmette chiude: di là si viene a sapere subito.
+            drop(a);
+            assert!(timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_none(), "{web}");
         }
-        // Chi trasmette chiude: di là si viene a sapere subito.
-        drop(a);
-        assert!(timeout(Duration::from_secs(1), rx.recv()).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn un_estraneo_resta_fuori() {
-        let t = "ab".repeat(16);
-        let (a, b) = pair((&t, &"cd".repeat(16)), false).await;
-        assert!(a.is_none() && b.is_none());
-        let (a, b) = pair((&t, &t), true).await;
-        assert!(a.is_none() && b.is_none());
+        for web in [false, true] {
+            let t = "ab".repeat(16);
+            let (a, b) = pair((&t, &"cd".repeat(16)), web, false).await;
+            assert!(a.is_none() && b.is_none());
+            let (a, b) = pair((&t, &t), web, true).await;
+            assert!(a.is_none() && b.is_none());
+        }
     }
 }

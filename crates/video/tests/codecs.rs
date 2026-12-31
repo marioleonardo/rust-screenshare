@@ -221,6 +221,7 @@ fn protocollo_andata_e_ritorno() {
             pin: "1234".into(),
             key: String::new(),
             owner: String::new(),
+            web: false,
         },
         Msg::NeedKey,
         Msg::Shapes {

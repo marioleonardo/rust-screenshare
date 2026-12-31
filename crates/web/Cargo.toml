@@ -26,6 +26,7 @@ features = [
     "EncodedVideoChunkType", "Event", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement", "HtmlAudioElement", "HtmlMediaElement", "ImageBitmap",
     "HtmlInputElement", "HtmlSelectElement", "HtmlVideoElement", "ImageData", "LatencyMode", "Location",
     "MediaDevices", "MediaStream", "MediaStreamConstraints", "MediaStreamTrack", "MouseEvent", "PointerEvent", "MessageEvent", "Navigator", "Performance", "Request", "RequestInit", "Response", "Storage", "SubtleCrypto", "UrlSearchParams", "History", "DomRect", "MediaStreamAudioSourceNode", "AudioWorklet", "AudioWorkletNode", "MessagePort", "KeyboardEvent", "WheelEvent", "Node", "TextMetrics",
+    "RtcConfiguration", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelType", "RtcIceCandidate", "RtcIceCandidateInit", "RtcIceServer", "RtcPeerConnection", "RtcPeerConnectionIceEvent", "RtcPeerConnectionState", "RtcSdpType", "RtcSessionDescriptionInit",
     "BlobEvent", "MediaDeviceInfo", "MediaDeviceKind", "MediaRecorder", "MediaRecorderOptions", "RecordingState", "MediaStreamAudioDestinationNode",
     "Url", "VideoDecoder", "VideoDecoderConfig", "VideoDecoderInit", "VideoEncoder", "VideoEncoderConfig",
     "VideoEncoderEncodeOptions", "VideoEncoderInit", "VideoFrame", "VideoFrameInit", "WebSocket", "Window", "Worker",
