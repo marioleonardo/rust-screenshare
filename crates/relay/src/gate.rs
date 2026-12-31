@@ -24,6 +24,16 @@ pub struct Pass {
     key: (IpAddr, bool),
 }
 
+impl Pass {
+    pub fn locked(&self) -> bool {
+        self.gate.locked(self.key.0)
+    }
+
+    pub fn failed(&self) {
+        self.gate.failed(self.key.0);
+    }
+}
+
 impl Drop for Pass {
     fn drop(&mut self) {
         let mut w = self.gate.waiting.lock().unwrap();

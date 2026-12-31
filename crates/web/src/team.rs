@@ -151,7 +151,7 @@ pub fn setup() {
         text("mstate", "Per vedere le riunioni entra prima nel team.");
         state("Sei uscito dal team.");
     });
-    on("tshare", "click", || ask(Ask::Share { title: "Schermo dal browser".into(), only: Vec::new() }));
+    on("tshare", "click", || ask(Ask::Share { title: "Schermo dal browser".into(), only: Vec::new(), group: None }));
     on("open", "click", || {
         if let Some(share) = with(|t| t.now) {
             ask(Ask::OpenLink { share, on: !with(|t| t.open) });

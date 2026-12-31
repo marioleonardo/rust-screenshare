@@ -361,7 +361,18 @@ async fn riunioni_chiamate_e_ospiti() {
         let (url, meeting) = (format!("{}/team", s.addr.replace("http", "ws")), m.id.clone());
         async move {
             let mut ws = dial(&url, 1 << 20).await.unwrap();
-            say(&mut ws, Ask::Guest { version: TEAM_VERSION, level: LEVEL, name: "Carla".into(), meeting, pin }).await;
+            say(
+                &mut ws,
+                Ask::Guest {
+                    version: TEAM_VERSION,
+                    level: LEVEL,
+                    name: "Carla".into(),
+                    meeting,
+                    pin,
+                    device: String::new(),
+                },
+            )
+            .await;
             ws
         }
     };
@@ -372,7 +383,7 @@ async fn riunioni_chiamate_e_ospiti() {
     let pin = m.link.clone().unwrap();
     assert!(!hear(&mut guest("sbagliato".into()).await, error).await.1);
     assert!(hear(&mut guest(pin.clone()).await, error).await.1);
-    anna.ask(Ask::Share { title: "Privato".into(), only: vec![] });
+    anna.ask(Ask::Share { title: "Privato".into(), only: vec![], group: None });
     wait("schermo fuori dalla riunione", || anna.state().granted.is_some());
     let g = anna.take(|s| &mut s.granted).unwrap();
     let role = video::proto::Role::Publisher;
@@ -423,7 +434,7 @@ async fn riunioni_chiamate_e_ospiti() {
     anna.recording(None);
 
     // Lo schermo mostrato in riunione arriva a chi c'è, non agli altri.
-    anna.ask(Ask::Share { title: "In riunione".into(), only: vec![] });
+    anna.ask(Ask::Share { title: "In riunione".into(), only: vec![], group: None });
     wait("permesso", || anna.state().granted.is_some());
     let g = anna.take(|s| &mut s.granted).unwrap();
     let _second = relay::client::connect(&s.addr, role, &g.room, &g.pin, &g.key).await.unwrap();

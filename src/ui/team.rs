@@ -243,7 +243,7 @@ impl Squad {
         let Some(l) = self.live() else { return };
         let title = c.label.split(" (").next().unwrap_or("Schermo").to_string();
         l.take(|s| &mut s.granted);
-        l.ask(Ask::Share { title, only: self.only.keys().cloned().collect() });
+        l.ask(Ask::Share { title, only: self.only.keys().cloned().collect(), group: None });
         self.asked = Some((c.target, Instant::now(), l));
     }
 

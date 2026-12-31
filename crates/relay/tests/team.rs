@@ -104,7 +104,7 @@ async fn silent(ws: &mut Socket, want: impl Fn(&Message) -> bool) {
 
 /// Chiede di trasmettere e apre davvero la stanza.
 async fn go_live(addr: &str, ws: &mut Socket, only: Vec<String>) -> (u32, Socket) {
-    ask(ws, Ask::Share { title: "Schermo".into(), only }).await;
+    ask(ws, Ask::Share { title: "Schermo".into(), only, group: None }).await;
     let Tell::Granted { share, room, pin, key } = tell(ws, |m| matches!(m, Tell::Granted { .. })).await else {
         unreachable!()
     };
@@ -171,7 +171,7 @@ async fn senza_permesso_non_si_trasmette() {
     let (addr, fake) = start(None).await;
     assert!(connect(&addr, Role::Publisher, "mia", "1", "").await.is_err());
     let (mut anna, _) = window(&addr, &fake, "anna").await;
-    ask(&mut anna, Ask::Share { title: "x".into(), only: vec![] }).await;
+    ask(&mut anna, Ask::Share { title: "x".into(), only: vec![], group: None }).await;
     let Tell::Granted { room, pin, key, .. } = tell(&mut anna, |m| matches!(m, Tell::Granted { .. })).await else {
         unreachable!()
     };
@@ -347,7 +347,7 @@ async fn il_pin_di_uno_non_vale_per_una_stanza_che_non_vede() {
     let (mut dario, _) = window(&addr, &fake, "dario").await;
     let (_, _a) = go_live(&addr, &mut anna, vec![]).await;
     let (_, _d) = go_live(&addr, &mut dario, vec![]).await;
-    ask(&mut anna, Ask::Share { title: "x".into(), only: vec!["nessuno".into()] }).await;
+    ask(&mut anna, Ask::Share { title: "x".into(), only: vec!["nessuno".into()], group: None }).await;
     let Tell::Granted { room, pin, .. } = tell(&mut anna, |m| matches!(m, Tell::Granted { .. })).await else {
         unreachable!()
     };
@@ -462,7 +462,7 @@ async fn versioni_diverse_si_capiscono() {
         assert!(matches!(w, Tell::Welcome { level: LEVEL, .. }));
         // Una richiesta sconosciuta si ignora, quella dopo funziona.
         ws.send(Message::text(r#"{"t":"teletrasporto","dove":1}"#)).await.unwrap();
-        ask(&mut ws, Ask::Share { title: "Schermo".into(), only: vec![] }).await;
+        ask(&mut ws, Ask::Share { title: "Schermo".into(), only: vec![], group: None }).await;
         tell(&mut ws, |m| matches!(m, Tell::Granted { .. })).await;
     }
     for (version, who) in [(TEAM_VERSION - 1, "app è troppo vecchia"), (TEAM_VERSION + 1, "server è troppo vecchio")]

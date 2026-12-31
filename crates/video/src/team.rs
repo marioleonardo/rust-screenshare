@@ -3,7 +3,7 @@
 
 use crate::admin::{Act, Desk};
 use crate::board::Op;
-use crate::chat::{Body, Call, Card, Contact, Group, Meeting, Office, Said, Seat, Status, Wishes};
+use crate::chat::{Body, Call, Card, Contact, Group, Knock, Meeting, Office, Said, Seat, Status, Wishes};
 use crate::proto::Shape;
 use crate::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
 /// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
-pub const LEVEL: u32 = 2;
+pub const LEVEL: u32 = 3;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -82,6 +82,9 @@ pub struct Share {
     /// Chi può usare mouse e tastiera di chi trasmette.
     #[serde(default)]
     pub control: Vec<u32>,
+    /// La room in cui trasmette.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,10 +158,13 @@ pub enum Ask {
         device: String,
     },
     /// Chiede di trasmettere; in `only` i `tag` di chi può vedere, vuoto = tutto il team.
+    /// Con `group`, a chi è in quella room.
     Share {
         title: String,
         #[serde(default)]
         only: Vec<String>,
+        #[serde(default)]
+        group: Option<String>,
     },
     /// Apre o chiude il link per chi non è del team. Solo chi trasmette.
     OpenLink {
@@ -248,8 +254,25 @@ pub enum Ask {
         #[serde(default)]
         level: u32,
         name: String,
+        /// Vuota per una room: basta il codice, in `pin`.
         meeting: String,
         pin: String,
+        /// Casuale: se cade la linea, chi era già stato accettato rientra subito.
+        #[serde(default)]
+        device: String,
+    },
+    /// Entra tra i membri di una room temporanea, col suo codice.
+    Room {
+        code: String,
+    },
+    /// Fa entrare un ospite che aspetta, o lo manda via.
+    Admit {
+        knock: u32,
+        yes: bool,
+    },
+    /// Fa uscire un ospite che è già dentro.
+    Oust {
+        person: u32,
     },
     /// Vuole i messaggi. `keeps`: questo computer li salva, e il server li mette da parte per lui.
     Inbox {
@@ -457,6 +480,18 @@ pub enum Tell {
     },
     Meetings {
         meetings: Vec<Meeting>,
+    },
+    /// Gli ospiti che posso far entrare.
+    Knocks {
+        list: Vec<Knock>,
+    },
+    /// Bisogna aspettare che qualcuno accetti.
+    Waiting {
+        room: String,
+    },
+    /// Sono in questa room.
+    Room {
+        group: String,
     },
     /// Com'è andata con una riunione, inviti compresi.
     Planned {

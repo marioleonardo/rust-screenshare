@@ -122,7 +122,7 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
 
     let mut cast = |title: &str| {
         let (share, room, pin, key) = rt.block_on(async {
-            say(&mut bruno, Ask::Share { title: title.into(), only: vec![] }).await;
+            say(&mut bruno, Ask::Share { title: title.into(), only: vec![], group: None }).await;
             hear(&mut bruno, |t| match t {
                 Tell::Granted { share, room, pin, key } => Some((share, room, pin, key)),
                 _ => None,

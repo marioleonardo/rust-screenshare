@@ -147,7 +147,7 @@ async fn con_zitadel_vero() {
     let dario = lobby(&addr, "dario");
     until(&dario, "dario", |s| s.phase == Phase::Online && s.listed).await;
 
-    anna.ask(Ask::Share { title: "Codice".into(), only: vec![] });
+    anna.ask(Ask::Share { title: "Codice".into(), only: vec![], group: None });
     let g = until(&anna, "permesso", |s| s.granted.is_some()).await.granted.unwrap();
     let _video = connect(&addr, Role::Publisher, &g.room, &g.pin, &g.key).await.unwrap();
     let seen = until(&bruno, "schermo di anna", |s| s.shares.len() == 1).await.shares.remove(0);
