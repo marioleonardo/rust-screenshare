@@ -3,6 +3,7 @@
 use crate::camera::{Camera, Feed};
 use crate::chat::{self, Book, Content};
 use crate::login::{self, Failure, Tokens};
+use crate::pair::{self, Event, Line, Meet, Pair, Seen};
 use crate::recording::{Names, Packet, Source, Tap};
 use crate::voice::{self, Tuning, Voice};
 use crate::Notify;
@@ -208,6 +209,10 @@ struct Shared {
     /// Immagine da mandare. Se la rete è lenta resta solo l'ultima.
     outgoing: Mutex<Option<Vec<u8>>>,
     shots: Mutex<HashMap<(u32, u32), Shot>>,
+    /// La strada diretta con l'altro della chiamata, se si è in due.
+    pair: Mutex<Option<Pair>>,
+    /// Pacchetti già arrivati, di voce e di webcam: trasmissione, persona, webcam.
+    seen: Mutex<HashMap<(u32, u32, bool), Seen>>,
     tuning: Mutex<Tuning>,
     book: Mutex<Option<Book>>,
     /// Chiamate già annunciate.
@@ -236,10 +241,28 @@ impl Shared {
             *self.cam.lock().unwrap() = None;
         }
         self.shots.lock().unwrap().retain(|k, _| k.0 != share);
+        self.seen.lock().unwrap().retain(|k, _| k.0 != share);
+        self.pair.lock().unwrap().take_if(|p| p.share == share);
         s.call = s.call.filter(|c| *c != share);
         if s.board.0 == share {
             s.board = Default::default();
         }
+    }
+
+    /// La strada diretta di questa chiamata, se c'è.
+    fn line(&self, share: u32) -> Option<Arc<Line>> {
+        self.pair.lock().unwrap().as_ref().filter(|p| p.share == share)?.line()
+    }
+
+    /// La strada diretta verso la persona di questa chat, se in chiamata c'è solo lei.
+    fn line_to(&self, tag: &str) -> Option<Arc<Line>> {
+        let (share, with) = self.pair.lock().unwrap().as_ref().map(|p| (p.share, p.with))?;
+        let s = self.state.lock().unwrap();
+        let person = s.people.iter().find(|p| p.tag == tag)?.id;
+        let c = s.calls.iter().find(|c| c.id == share)?;
+        let there = c.people.iter().any(|p| p.seat() == with && p.person == person);
+        drop(s);
+        self.line(share).filter(|l| there && l.good())
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {
@@ -267,6 +290,8 @@ impl Lobby {
             cam: Mutex::default(),
             outgoing: Mutex::default(),
             shots: Mutex::default(),
+            pair: Mutex::default(),
+            seen: Mutex::default(),
             tuning: Mutex::default(),
             book: Mutex::default(),
             rung: Mutex::default(),
@@ -371,6 +396,9 @@ impl Lobby {
                 let Some(s) = weak.upgrade() else { return };
                 seq = seq.wrapping_add(1);
                 let b = pack_camera(video::team::Voice { seq, share, by: 0 }, &jpeg);
+                if s.line(share).is_some_and(|l| l.picture(&b)) {
+                    return (s.notify)();
+                }
                 if s.outgoing.lock().unwrap().replace(b).is_none() {
                     let _ = tx.send(Cmd::Camera);
                 }
@@ -465,7 +493,9 @@ impl Lobby {
         if !size.is_file() {
             return Err("si possono mandare solo file, non cartelle".into());
         }
-        if let Some((_, max, _)) = self.state().post.filter(|p| size.len() > p.1) {
+        let near = self.shared.line_to(to).is_some();
+        let max = self.state().post.map(|p| if near { pair::MAX_FILE } else { p.1 });
+        if let Some(max) = max.filter(|m| size.len() > *m) {
             return Err(format!("il file supera i {} MB", max >> 20));
         }
         let name = name.unwrap_or_else(|| chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy()));
@@ -613,6 +643,11 @@ impl Lobby {
         self.shared.state.lock().unwrap().call.is_some()
     }
 
+    /// In questa chiamata si è collegati direttamente: che strada fa e quanto ci mette.
+    pub fn near(&self, share: u32) -> Option<(&'static str, Duration)> {
+        self.shared.pair.lock().unwrap().as_ref().filter(|p| p.share == share)?.near()
+    }
+
     pub fn listening(&self, share: u32) -> bool {
         !self.shared.muted.lock().unwrap().contains(&share)
     }
@@ -702,8 +737,11 @@ fn with_voice(shared: &Arc<Shared>, tx: &UnboundedSender<Cmd>, f: impl FnOnce(&V
             let share = weak.upgrade().and_then(|s| s.state.lock().unwrap().mic);
             if let (Some(share), Some(s)) = (share, weak.upgrade()) {
                 s.tap.push(share, Source::Me, seq.into(), &opus);
-                let _ = tx.send(Cmd::Voice(pack_voice(video::team::Voice { seq, share, by: 0 }, &opus)));
+                let b = pack_voice(video::team::Voice { seq, share, by: 0 }, &opus);
                 seq = seq.wrapping_add(1);
+                if !s.line(share).is_some_and(|l| l.voice(&b)) {
+                    let _ = tx.send(Cmd::Voice(b));
+                }
             }
         })
     });
@@ -859,31 +897,22 @@ async fn connected(
                                 let cards = std::mem::take(&mut shared.state.lock().unwrap().office.cards);
                                 learn(shared, back, Office { cards, ..*office });
                             }
+                            Tell::Meet { share, token, stun, lead, with } => {
+                                meet(shared, back, Meet { share, token, stun, lead, with });
+                            }
+                            Tell::Peer { share, token, news } => {
+                                if let Some(p) = shared.pair.lock().unwrap().as_ref().filter(|p| p.share == share) {
+                                    p.hear(&token, &news);
+                                }
+                            }
+                            Tell::Apart { share } => {
+                                shared.pair.lock().unwrap().take_if(|p| p.share == share);
+                                (shared.notify)();
+                            }
                             m => tell(shared, m),
                         }
                     }
-                    Some(Ok(Message::Binary(b))) => if let Ok((v, jpeg)) = unpack_camera(&b) {
-                        if shared.state.lock().unwrap().call == Some(v.share) {
-                            let shot = Shot { jpeg: Arc::new(jpeg.to_vec()), seq: v.seq, at: Instant::now() };
-                            shared.shots.lock().unwrap().insert((v.share, v.by), shot);
-                            (shared.notify)();
-                        }
-                    } else if let Ok((v, opus)) = unpack_voice(&b) {
-                        shared.tap.push(v.share, Source::Person(v.by), v.seq.into(), opus);
-                        let listen = shared.joined.lock().unwrap().contains(&v.share)
-                            && !shared.muted.lock().unwrap().contains(&v.share);
-                        if listen {
-                            with_voice(shared, back, |s| s.play(v.share, v.by, v.seq, opus));
-                        }
-                        let new = {
-                            let mut s = shared.state.lock().unwrap();
-                            let old = s.talking.insert((v.share, v.by), Instant::now());
-                            old.is_none_or(|t| t.elapsed() > Duration::from_millis(400))
-                        };
-                        if new {
-                            (shared.notify)();
-                        }
-                    }
+                    Some(Ok(Message::Binary(b))) => media(shared, back, &b),
                     Some(Ok(Message::Close(_)) | Err(_)) | None => return offline("connessione persa".into()),
                     Some(Ok(_)) => {}
                 }
@@ -920,6 +949,81 @@ async fn connected(
     }
 }
 
+/// Voce e webcam degli altri, dal server o dirette.
+fn media(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, b: &[u8]) {
+    let first = |v: &video::team::Voice, camera| {
+        let mut seen = shared.seen.lock().unwrap();
+        let s = seen.entry((v.share, v.by, camera)).or_default();
+        if camera {
+            s.newest(v.seq)
+        } else {
+            s.first(v.seq)
+        }
+    };
+    if let Ok((v, jpeg)) = unpack_camera(b) {
+        if shared.state.lock().unwrap().call == Some(v.share) && first(&v, true) {
+            let shot = Shot { jpeg: Arc::new(jpeg.to_vec()), seq: v.seq, at: Instant::now() };
+            shared.shots.lock().unwrap().insert((v.share, v.by), shot);
+            (shared.notify)();
+        }
+    } else if let Ok((v, opus)) = unpack_voice(b) {
+        if !first(&v, false) {
+            return;
+        }
+        shared.tap.push(v.share, Source::Person(v.by), v.seq.into(), opus);
+        let listen =
+            shared.joined.lock().unwrap().contains(&v.share) && !shared.muted.lock().unwrap().contains(&v.share);
+        if listen {
+            with_voice(shared, back, |s| s.play(v.share, v.by, v.seq, opus));
+        }
+        let new = {
+            let mut s = shared.state.lock().unwrap();
+            let old = s.talking.insert((v.share, v.by), Instant::now());
+            old.is_none_or(|t| t.elapsed() > Duration::from_millis(400))
+        };
+        if new {
+            (shared.notify)();
+        }
+    }
+}
+
+/// Il server dice che si è in due: si prova a fare a meno di lui.
+fn meet(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, m: Meet) {
+    if shared.state.lock().unwrap().call != Some(m.share) {
+        return;
+    }
+    let (share, with, token) = (m.share, m.with, m.token.clone());
+    let (weak, back) = (Arc::downgrade(shared), back.clone());
+    let tell = move |e| {
+        let Some(s) = weak.upgrade() else { return };
+        match e {
+            Event::Media(b) => {
+                // Chi è e di che chiamata lo dice il server, non lui.
+                let v = |v: video::team::Voice| video::team::Voice { share, by: with, ..v };
+                match (unpack_camera(&b), unpack_voice(&b)) {
+                    (Ok((c, jpeg)), _) if camera_fits(jpeg) => media(&s, &back, &pack_camera(v(c), jpeg)),
+                    (_, Ok((o, opus))) => media(&s, &back, &pack_voice(v(o), opus)),
+                    _ => {}
+                }
+            }
+            Event::Say(m) => {
+                let _ = back.send(Cmd::Ask(Ask::Peer { share, token: token.clone(), news: m.json() }));
+            }
+            Event::Again => drop(back.send(Cmd::Ask(Ask::Again { share }))),
+            Event::Changed => (s.notify)(),
+        }
+    };
+    let weak = Arc::downgrade(shared);
+    let place = move |id: &str, name: &str| {
+        let s = weak.upgrade()?;
+        let b = s.book.lock().unwrap();
+        b.as_ref().map(|b| b.place_for(id, name))
+    };
+    // Prima si lascia andare quello vecchio.
+    shared.pair.lock().unwrap().take();
+    *shared.pair.lock().unwrap() = Some(Pair::start(m, &shared.server, Arc::new(place), tell));
+}
+
 fn learn(shared: &Shared, back: &UnboundedSender<Cmd>, office: Office) {
     if let Some(b) = shared.book.lock().unwrap().as_mut() {
         if let Some(a) = b.learn(office.clone()) {
@@ -943,6 +1047,13 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
         Ok(Body::File { name, file, key, .. }) => Some((b.place_for(&said.id, name), file.clone(), key.clone())),
         _ => None,
     };
+    // È già arrivato direttamente, o è andato a un altro mio computer.
+    let place = place.filter(|(path, file, _)| {
+        if file.is_empty() && path.is_file() {
+            b.saved(&with, &said.id, path.clone());
+        }
+        !file.is_empty()
+    });
     let me = b.me.tag.clone();
     let group = b.office.groups.iter().find(|g| g.id == with).map(|g| g.name.clone());
     drop(book);
@@ -1029,6 +1140,19 @@ async fn send_file(shared: Arc<Shared>, back: UnboundedSender<Cmd>, to: String, 
     let known = shared.book.lock().unwrap().as_ref().and_then(note);
     let (name, voice) =
         known.unwrap_or_else(|| (chat::file_name(&path.file_name().unwrap_or_default().to_string_lossy()), None));
+    if let Some(l) = shared.line_to(&to) {
+        match l.file(&id, &name, &path).await {
+            Ok(()) => {
+                let body = Body::File { name, size, file: String::new(), key: None, voice };
+                let body = shared.book.lock().unwrap().as_ref().map(|b| b.dress(&to, &id, &body));
+                if let Some(Ok(body)) = body {
+                    drop(back.send(Cmd::Ask(Ask::Say { id, to, body })));
+                }
+                return;
+            }
+            Err(e) => log::warn!("il file non è passato direttamente, provo dal server: {e}"),
+        }
+    }
     let sealed = shared.book.lock().unwrap().as_ref().is_some_and(|b| b.sealed(&to));
     let key = sealed.then(seal::new_file_key);
     let r = chat::upload(&shared.server, &pass, path, key.clone()).await.and_then(|file| {
@@ -1123,6 +1247,8 @@ fn news(shared: &Shared, m: Tell) {
             s.more.insert(with, more);
         }
         Tell::Later { list } => s.later = list,
+        // Qui arrivano già gestiti.
+        Tell::Meet { .. } | Tell::Peer { .. } | Tell::Apart { .. } => {}
         Tell::Knocks { list } => {
             for k in list.iter().filter(|k| !s.knocks.iter().any(|o| o.id == k.id)) {
                 let text = format!("Vuole entrare in {}", s.title(&k.group).unwrap_or_default());

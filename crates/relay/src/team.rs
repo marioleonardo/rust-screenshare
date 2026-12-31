@@ -68,6 +68,8 @@ const MAX_LATER: usize = 100;
 const CAMERA_QUEUE: usize = 10;
 const MAX_MEMBERS: usize = 300;
 const MAX_BELLS: usize = 5000;
+/// Quanto possono dirsi due che si cercano.
+const MAX_NEWS: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Default)]
 struct Here {
@@ -97,6 +99,8 @@ struct Session {
     rank: Rank,
     /// Qualcuno la sta guardando.
     front: bool,
+    /// Sa collegarsi da solo a chi è in chiamata con lui.
+    direct: bool,
     /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
     shot: Instant,
 }
@@ -224,6 +228,9 @@ struct Live {
     /// È una stanza di questa chiamata.
     of: Option<u32>,
     board: Board,
+    /// In una chiamata senza room: ci si può collegare direttamente.
+    direct: bool,
+    pair: Option<Pair>,
     /// Da quando in chiamata non c'è nessuno.
     empty: Option<Instant>,
     /// Chi riceve il video, con quanti collegamenti.
@@ -231,6 +238,15 @@ struct Live {
     live: bool,
     since: Instant,
     share: Share,
+}
+
+/// I due di una chiamata, mentre si cercano e poi collegati.
+struct Pair {
+    token: String,
+    two: [u64; 2],
+    since: Instant,
+    /// Quanto si sono già detti attraverso il server.
+    said: usize,
 }
 
 /// Un ospite fermo alla porta. Non ha ancora una sessione: non riceve e non può chiedere nulla.
@@ -248,6 +264,8 @@ enum Way {
 
 #[derive(Default)]
 struct Inner {
+    /// Dove si scopre il proprio indirizzo; `None` se il collegamento diretto è spento.
+    stun: Option<Vec<String>>,
     next: u64,
     ids: HashMap<(String, String), u32>,
     sessions: HashMap<u64, Session>,
@@ -367,7 +385,7 @@ fn proper(said: &String, body: &Body) -> Result<(), String> {
             long(text) && reply.iter().all(id_ok) && mentions.len() <= 50 && mentions.iter().all(|m| m.len() <= 64)
         }
         Body::File { name, file, key, .. } => {
-            !name.is_empty() && name.len() <= 255 && file.len() == 32 && key.is_none()
+            !name.is_empty() && name.len() <= 255 && (file.len() == 32 || file.is_empty()) && key.is_none()
         }
         Body::React { to, emoji } => id_ok(to) && emoji.len() <= 32,
         Body::Seen { ids, .. } => ids.len() <= 200 && ids.iter().all(id_ok),
@@ -414,6 +432,8 @@ impl Live {
             within: None,
             of: None,
             board: Board::default(),
+            direct: false,
+            pair: None,
             empty: None,
             watching: HashMap::new(),
             live: true,
@@ -1060,7 +1080,7 @@ impl Inner {
             }
             let since = members.iter().map(|m| (m.clone(), at)).collect();
             let door = g.door.map(|d| Door { code: new_code(), closed: false, used: at / 1000, ..d });
-            let group = Group { id: format!("g{}", secret()), name, by: me, members, door };
+            let group = Group { id: format!("g{}", secret()), name, by: me, members, door, direct: g.direct };
             let new = Tell::Room { group: group.id.clone() };
             self.circles.push(Circle { org, group, since });
             self.dirty = true;
@@ -1091,6 +1111,7 @@ impl Inner {
             c.since.retain(|t, _| members.contains(t));
             members.iter().for_each(|m| _ = c.since.entry(m.clone()).or_insert(at));
             (c.group.name, c.group.members) = (name, members);
+            c.group.direct = g.direct.or(c.group.direct);
             if out {
                 self.close_room(&g.id);
             }
@@ -1362,6 +1383,7 @@ impl Inner {
             l.empty = if g.is_empty() { l.empty.or(Some(Instant::now())) } else { None };
             l.share.guests = g;
         }
+        self.introduce();
         let mut dead = Vec::new();
         let mut people: HashMap<&str, String> = HashMap::new();
         for s in self.sessions.values() {
@@ -1435,6 +1457,8 @@ impl Inner {
                             ring: l.of.is_none() && l.meeting.is_none() && !l.only.is_empty(),
                             of: l.of,
                             people: people.collect(),
+                            direct: self.direct(l),
+                            rule: self.rules_direct(s, l),
                         }
                     })
                     .collect();
@@ -1520,6 +1544,7 @@ impl Inner {
                 | Ask::OpenLink { on: false, .. }
                 | Ask::Point { .. }
                 | Ask::Input { .. }
+                | Ask::Peer { .. }
         );
         free |= matches!(&ask, Ask::LetControl { people, .. } if people.is_empty());
         if !free && !self.afford(id, 1.0) {
@@ -1533,6 +1558,8 @@ impl Inner {
                 | Ask::Mic { .. }
                 | Ask::Hand { .. }
                 | Ask::Camera { .. }
+                | Ask::Peer { .. }
+                | Ask::Again { .. }
                 | Ask::Board { op: Op::Add { .. } | Op::Undo { .. }, .. }
                 | Ask::Point { .. }
                 | Ask::Draw { .. }
@@ -1607,6 +1634,8 @@ impl Inner {
                     within,
                     of: None,
                     board: Board::default(),
+                    direct: false,
+                    pair: None,
                     empty: None,
                     watching: HashMap::new(),
                     live: false,
@@ -1659,6 +1688,21 @@ impl Inner {
             }
             Ask::Rooms { share, rooms } => self.rooms(id, share, rooms),
             Ask::Reunite { share } => self.reunite(id, share),
+            Ask::Direct { share, on } => self.set_direct(id, share, on),
+            Ask::Peer { share, token, news } => {
+                let Some(p) = self.shares.get_mut(&share).and_then(|l| l.pair.as_mut()) else { return };
+                p.said += news.len();
+                if p.two.contains(&id) && crate::room::same(&p.token, &token) && p.said <= MAX_NEWS {
+                    let other = p.two[(p.two[0] == id) as usize];
+                    self.send(other, &Tell::Peer { share, token, news });
+                }
+            }
+            Ask::Again { share } => {
+                let old = |p: &Pair| p.two.contains(&id) && p.since.elapsed() > Duration::from_secs(3);
+                let Some(l) = self.shares.get_mut(&share).filter(|l| l.pair.as_ref().is_some_and(old)) else { return };
+                l.pair = None;
+                self.introduce();
+            }
             Ask::Board { share, op } if joined(&share) => {
                 let Some(l) = self.shares.get_mut(&share).filter(|l| l.call) else { return };
                 match l.board.accept(op, me.id) {
@@ -1755,6 +1799,75 @@ impl Inner {
         }
     }
 
+    /// In questa chiamata, o davanti a questo schermo, in due si può fare a meno del server.
+    fn direct(&self, l: &Live) -> bool {
+        let main = l.of.or(l.within).and_then(|m| self.shares.get(&m)).unwrap_or(l);
+        self.stun.is_some() && self.room_of(main).map_or(main.direct, |c| c.group.direct == Some(true))
+    }
+
+    fn room_of(&self, l: &Live) -> Option<&Circle> {
+        self.circles.iter().find(|c| c.org == l.org && Some(&c.group.id) == l.meeting.as_ref())
+    }
+
+    /// Lo decide chi gestisce la room, chi organizza la riunione o chi ha chiamato.
+    fn rules_direct(&self, s: &Session, l: &Live) -> bool {
+        let main = l.of.and_then(|m| self.shares.get(&m)).unwrap_or(l);
+        let planned = |m: &String| self.meetings.iter().find(|p| p.org == main.org && p.meeting.id == *m);
+        let by = match (self.room_of(main), main.meeting.as_ref().and_then(planned)) {
+            (Some(c), _) => &c.group.by,
+            (_, Some(p)) => &p.meeting.by.tag,
+            _ => &main.share.by.tag,
+        };
+        self.stun.is_some() && main.org == s.org && *by == s.me.tag
+    }
+
+    fn set_direct(&mut self, id: u64, share: u32, on: bool) {
+        let (Some(s), Some(l)) = (self.sessions.get(&id), self.shares.get(&share).filter(|l| l.call)) else { return };
+        if !self.rules_direct(s, l) {
+            return self.notice(id, "lo decide chi gestisce la room o la chiamata");
+        }
+        let main = l.of.unwrap_or(share);
+        match self.shares.get(&main).and_then(|l| self.room_of(l)).map(|c| c.group.id.clone()) {
+            Some(g) => {
+                self.circles.iter_mut().filter(|c| c.group.id == g).for_each(|c| c.group.direct = Some(on));
+                self.dirty = true;
+            }
+            None => self.shares.get_mut(&main).unwrap().direct = on,
+        }
+        self.refresh();
+    }
+
+    /// Fa incontrare chi in una chiamata è rimasto in due, e separa chi non lo è più.
+    fn introduce(&mut self) {
+        let mut here: HashMap<u32, Vec<u64>> = HashMap::new();
+        for (id, s) in &self.sessions {
+            s.joined.keys().for_each(|j| here.entry(*j).or_default().push(*id));
+        }
+        let able = |id: &u64| self.sessions[id].direct;
+        let mut changed = Vec::new();
+        for (share, l) in self.shares.iter().filter(|(_, l)| l.call) {
+            let mut two = here.remove(share).unwrap_or_default();
+            two.sort_unstable();
+            let two = <[u64; 2]>::try_from(two).ok().filter(|t| t.iter().all(able) && self.direct(l));
+            if two != l.pair.as_ref().map(|p| p.two) {
+                changed.push((*share, two));
+            }
+        }
+        for (share, two) in changed {
+            let pair = two.map(|two| Pair { token: secret(), two, since: Instant::now(), said: 0 });
+            let old = std::mem::replace(&mut self.shares.get_mut(&share).unwrap().pair, pair);
+            for id in old.iter().flat_map(|p| p.two).filter(|_| two.is_none()) {
+                self.send(id, &Tell::Apart { share });
+            }
+            let (Some([a, b]), Some(stun)) = (two, self.stun.clone()) else { continue };
+            let token = self.shares[&share].pair.as_ref().unwrap().token.clone();
+            for (me, other, lead) in [(a, b, true), (b, a, false)] {
+                let with = self.sessions[&other].joined[&share].seat;
+                self.send(me, &Tell::Meet { share, token: token.clone(), stun: stun.clone(), lead, with });
+            }
+        }
+    }
+
     fn camera(&mut self, id: u64, v: Voice, jpeg: &[u8]) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         if s.shot.elapsed() < Duration::from_millis(25) || !s.joined.get(&v.share).is_some_and(|h| h.cam) {
@@ -1834,6 +1947,7 @@ impl Team {
                 circles: saved.circles,
                 later: saved.later,
                 rules,
+                stun: cfg.direct.then(|| cfg.stun.clone()),
                 minute: cfg.minute,
                 desk: admin.is_some(),
                 ..Inner::default()
@@ -2357,6 +2471,13 @@ impl Team {
         i.shares.values().find(|l| l.share.room == room && l.visible(&t.org, &t.me)).map(|_| t.me.id)
     }
 
+    /// Se la room o la chiamata di questo schermo permette il collegamento diretto. `None`: lo sceglie chi trasmette.
+    pub fn direct(&self, room: &str) -> Option<bool> {
+        let i = self.inner.lock().unwrap();
+        let l = i.shares.values().find(|l| l.share.room == room)?;
+        (l.within.is_some() || i.room_of(l).is_some()).then(|| i.direct(l))
+    }
+
     /// Vero finché questo è il PIN del link aperto a tutti.
     pub fn welcomes(&self, room: &str, pin: &str) -> bool {
         let i = self.inner.lock().unwrap();
@@ -2490,7 +2611,7 @@ impl Team {
         if u.expires != 0 {
             i.plug(&u, &tag, &gadget);
         }
-        let device = gadget.code;
+        let (device, direct) = (gadget.code, gadget.direct);
         let person = *i.ids.entry((u.org.clone(), u.sub)).or_insert(n);
         let me = Person { id: person, tag, name: u.name };
         let mut same: Vec<u64> =
@@ -2527,6 +2648,7 @@ impl Team {
             email: u.email,
             rank: u.rank,
             front: false,
+            direct,
             shot: Instant::now(),
         };
         i.sessions.insert(id, s);
@@ -2553,6 +2675,7 @@ struct Gadget {
     code: String,
     name: String,
     web: bool,
+    direct: bool,
 }
 
 /// Chi è entrato, e come si controlla che possa ancora restare.
@@ -2576,7 +2699,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
         _ => Some("questo server è troppo vecchio per la tua app: va aggiornato"),
     };
     let (id, access) = match hello {
-        Ok(Ask::Hello { version, level: _, id_token, access_token, device, kind, name, web }) => {
+        Ok(Ask::Hello { version, level, id_token, access_token, device, kind, name, web }) => {
             if let Some(m) = differs(version).or((device.len() > 64).then_some("primo messaggio non valido")) {
                 return refuse(ws, m.into(), false).await;
             }
@@ -2592,7 +2715,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                 let _ = ws.send(text(&Tell::Error { message, again: false, cut: true })).await;
                 return;
             }
-            let gadget = Gadget { code: device, name, web };
+            let gadget = Gadget { code: device, name, web, direct: level >= 5 && !web };
             (team.enter(User { expires: access.expires, ..user }, gadget, kind, tx), Some(access))
         }
         Ok(Ask::Guest { version, level: _, name, meeting, pin, device }) => {
@@ -2929,7 +3052,7 @@ mod tests {
     fn room(id: &str, by: &str, members: &[&str], door: Option<Door>) -> Circle {
         let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
         let since = members.iter().zip(1..).map(|(m, n)| (m.clone(), n)).collect();
-        let group = Group { id: id.into(), name: id.into(), by: by.into(), members, door };
+        let group = Group { id: id.into(), name: id.into(), by: by.into(), members, door, direct: None };
         Circle { org: "o".into(), group, since }
     }
 

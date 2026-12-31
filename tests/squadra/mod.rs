@@ -162,6 +162,7 @@ pub fn team() -> Team {
             apps: Some(apps),
             oidc: Some(oidc),
             guests: true,
+            direct: true,
             history: Rule::Choice,
             encryption: Rule::Choice,
             zitadel: Some(relay::admin::Zitadel {

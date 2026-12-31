@@ -574,6 +574,17 @@ impl App {
             top = top.child(weak(format!("Sei dentro anche da {other}: qui l'audio è spento per non fischiare."), cx));
         }
 
+        if c.direct && people.len() == 1 {
+            let t = match l.near(c.id) {
+                Some((k, rtt)) => {
+                    self.later(1000);
+                    format!("Collegati direttamente: {k}, {} ms. Vi mostrate l'indirizzo di rete.", rtt.as_millis())
+                }
+                None => "Per ora si passa dal server.".into(),
+            };
+            top = top.child(weak(t, cx));
+        }
+
         let up = c.people.iter().any(|p| p.is_me(me) && p.hand);
         let mut tools = row().children(self.mic_button(c.id, w, cx));
         let (hear, call) = (l.listening(c.id), c.id);
@@ -596,6 +607,12 @@ impl App {
             tools = tools.child(self.record_bar(super::record::From::Call(c.id), w, cx));
         }
         tools = tools.children(self.stage_tools(c, w, cx));
+        if c.rule {
+            let on = c.direct;
+            tools = tools.child(big("cable", "Diretta in due", on, false, cx, move |a, _, _| {
+                a.live(|l| l.ask(Ask::Direct { share: call, on: !on }));
+            }));
+        }
         // Lontano dal microfono: così non si esce per sbaglio.
         tools = tools.child(div().w(u(12.0)));
         tools = tools.child(big("phone-off", "Esci dalla chiamata", false, true, cx, |a, _, _| {

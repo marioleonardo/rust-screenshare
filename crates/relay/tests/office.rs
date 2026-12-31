@@ -984,3 +984,72 @@ async fn avvisi_a_pagina_chiusa() {
     sleep(Duration::from_millis(1500)).await;
     assert!(calls.try_recv().is_err());
 }
+
+async fn meet(o: &mut One) -> (u32, String, bool, u32) {
+    o.hear(|t| match t {
+        Tell::Meet { share, token, lead, with, stun } if !stun.is_empty() => Some((share, token, lead, with)),
+        _ => None,
+    })
+    .await
+}
+
+async fn calls(o: &mut One, f: impl Fn(&Call) -> bool) -> Call {
+    o.hear(|t| if let Tell::Calls { calls } = t { calls.into_iter().find(|c| f(c)) } else { None }).await
+}
+
+async fn apart(o: &mut One) {
+    o.hear(|t| matches!(t, Tell::Apart { .. }).then_some(())).await
+}
+
+#[tokio::test]
+async fn in_due_ci_si_collega_solo_se_chi_gestisce_vuole() {
+    let s = server(Config { direct: true, ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut carla = One::enter(&s, "carla", true).await;
+    let group = Group { name: "Lancio".into(), ..Group::default() };
+    anna.ask(Ask::Group { group }).await;
+    let group = anna.office(|o| !o.groups.is_empty()).await.groups.remove(0);
+    let id = call(&mut anna, Some(group.id.clone())).await;
+    bruno.ask(Ask::Join { share: id }).await;
+    let c = calls(&mut bruno, |c| c.people.len() == 2).await;
+    assert!(!c.direct && !c.rule, "parte spenta, e non la decide chi è solo dentro");
+
+    // Chi non gestisce la room non può.
+    bruno.ask(Ask::Direct { share: id, on: true }).await;
+    assert!(bruno.notice().await.contains("chi gestisce"));
+    anna.ask(Ask::Direct { share: id, on: true }).await;
+    let (a, b) = (meet(&mut anna).await, meet(&mut bruno).await);
+    assert!(a.0 == id && a.1 == b.1 && a.2 != b.2 && a.3 != b.3, "{a:?} {b:?}");
+    assert!(calls(&mut bruno, |c| c.direct).await.id == id, "si vede che si può essere diretti");
+
+    // Quello che si dicono arriva solo all'altro, e solo col gettone giusto.
+    anna.ask(Ask::Peer { share: id, token: "x".into(), news: "no".into() }).await;
+    carla.ask(Ask::Peer { share: id, token: a.1.clone(), news: "no".into() }).await;
+    anna.ask(Ask::Peer { share: id, token: a.1.clone(), news: "sono qui".into() }).await;
+    let news = |t| if let Tell::Peer { news, .. } = t { Some(news) } else { None };
+    assert_eq!(bruno.hear(news).await, "sono qui");
+
+    // Entra un terzo: si torna dal server. Esce: ci si riprova con un gettone nuovo.
+    carla.ask(Ask::Join { share: id }).await;
+    apart(&mut anna).await;
+    apart(&mut bruno).await;
+    carla.ask(Ask::Leave { share: id }).await;
+    let again = meet(&mut anna).await;
+    assert_ne!(again.1, a.1);
+
+    // Un'app di prima che cambia il nome non spegne la scelta; chi gestisce sì.
+    let old = Group { name: "Lancio due".into(), direct: None, ..group };
+    anna.ask(Ask::Group { group: old }).await;
+    let g = anna.office(|o| o.groups[0].name == "Lancio due").await.groups.remove(0);
+    assert_eq!(g.direct, Some(true));
+    anna.ask(Ask::Direct { share: id, on: false }).await;
+    apart(&mut bruno).await;
+
+    // In una chiamata senza room decide chi chiama.
+    let id = call(&mut bruno, None).await;
+    anna.ask(Ask::Join { share: id }).await;
+    assert!(calls(&mut bruno, |c| c.id == id && c.people.len() == 2).await.rule);
+    bruno.ask(Ask::Direct { share: id, on: true }).await;
+    assert_eq!(meet(&mut bruno).await.0, id);
+}

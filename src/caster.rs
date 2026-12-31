@@ -698,7 +698,7 @@ async fn network(shared: &Shared, cfg: &Config, mut out: UnboundedReceiver<Out>)
                             shared.update(|s| s.viewers = count);
                             if count != 1 { pair.leave(shared) }
                         }
-                        Ok(Msg::Meet { token, stun }) if direct::ON.load(Relaxed) => {
+                        Ok(Msg::Meet { token, stun, must }) if must || direct::ON.load(Relaxed) => {
                             pair.leave(shared);
                             pair.attempt = Some(Attempt::start(Side::Send, token, &address, &stun));
                         }

@@ -75,10 +75,10 @@ impl Room {
     }
 
     /// Un nuovo incontro, da annunciare a chi trasmette. Chi guarda lo riceve da qui.
-    pub fn introduce(&self, stun: &[String]) -> Utf8Bytes {
+    pub fn introduce(&self, stun: &[String], must: bool) -> Utf8Bytes {
         let token = format!("{:032x}", rand::random::<u128>());
         self.meet.lock().unwrap().clone_from(&token);
-        let m = Utf8Bytes::from(Msg::Meet { token, stun: stun.to_vec() }.json());
+        let m = Utf8Bytes::from(Msg::Meet { token, stun: stun.to_vec(), must }.json());
         let _ = self.tx.send(Out::Text(m.clone()));
         m
     }

@@ -405,8 +405,8 @@ async fn quic(
         .initial_rtt(Duration::from_millis(100))
         // Poco in viaggio: se la rete rallenta si saltano fotogrammi invece di accumularli.
         .send_window(1024 * 1024)
-        .max_concurrent_bidi_streams(0u32.into())
-        .max_concurrent_uni_streams(1u32.into());
+        .max_concurrent_bidi_streams(2u32.into())
+        .max_concurrent_uni_streams(4u32.into());
     let transport = Arc::new(transport);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let only = Arc::new(Only { print: print.into(), provider: provider.clone() });

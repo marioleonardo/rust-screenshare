@@ -51,7 +51,8 @@ fn webcam_lavagna_e_stanze(h: &mut Hand, rt: &tokio::runtime::Runtime, bruno: &m
     let at = |x: f32, y: f32| {
         [(paper.left() + paper.size.width * x).as_f32(), (paper.top() + paper.size.height * y).as_f32()]
     };
-    h.drag(at(0.2, 0.8), at(0.7, 0.6));
+    // Vicino al centro: con la finestra bassa il foglio non arriva ai lati.
+    h.drag(at(0.4, 0.8), at(0.6, 0.6));
     let mine = rt.block_on(hear(bruno, |t| match t {
         Tell::Board { op: Op::Add { stroke }, .. } if stroke.color == 0 => Some(stroke),
         _ => None,
@@ -247,6 +248,13 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     }));
     rt.block_on(say(&mut bruno, Ask::Join { share: call }));
     h.sees("Bruno Prova (muto)");
+    // In due senza server: la accende chi ha chiamato, e l'altro lo viene a sapere.
+    h.click("Diretta in due");
+    h.sees("Per ora si passa dal server.");
+    rt.block_on(hear(&mut bruno, |t| matches!(t, Tell::Meet { .. }).then_some(())));
+    h.shot("diretta");
+    h.click("Diretta in due");
+    h.gone("Per ora si passa dal server.");
     webcam_lavagna_e_stanze(&mut h, &rt, &mut bruno, call);
     h.click("Registra");
     h.click("Trascrizione");

@@ -245,11 +245,12 @@ mod tests {
         let (mut a, mut b) = (person("a"), person("b"));
         let o = office(&[&a, &b]);
         assert!(a.learn(&o) && b.learn(&o) && !a.learn(&o));
-        let w = a.wrap(&o, "b", "1", &Body::text("ciao")).unwrap();
-        assert!(!video::team::json(&w).contains("ciao"));
+        let w = a.wrap(&o, "b", "1", &Body::text("ciao Bruno")).unwrap();
+        // Con uno spazio: "ciao" da solo può uscire per caso tra le lettere cifrate.
+        assert!(!video::team::json(&w).contains("ciao Bruno"));
         let s = said("a", "b", "1", w);
-        assert_eq!(b.unwrap(&s), Ok(Body::text("ciao")));
-        assert_eq!(a.unwrap(&s), Ok(Body::text("ciao")), "chi scrive si rilegge");
+        assert_eq!(b.unwrap(&s), Ok(Body::text("ciao Bruno")));
+        assert_eq!(a.unwrap(&s), Ok(Body::text("ciao Bruno")), "chi scrive si rilegge");
         assert_eq!(a.digits("b"), b.digits("a"));
         // Il server non può farlo passare per un altro messaggio o un altro mittente.
         assert!(b.unwrap(&Said { id: "2".into(), ..s.clone() }).is_err());

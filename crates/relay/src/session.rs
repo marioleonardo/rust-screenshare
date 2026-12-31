@@ -131,13 +131,18 @@ pub async fn run(app: Arc<App>, mut ws: WebSocket, ip: IpAddr, publishing: bool,
     }
 }
 
+/// Chi trasmette e l'unico che guarda possono collegarsi senza passare da qui.
+fn direct(app: &App, room: &str) -> bool {
+    app.cfg.direct && app.team.direct(room).unwrap_or(true)
+}
+
 async fn publisher(app: &App, ws: WebSocket, name: &str, room: Arc<Room>, owner: u64, team: bool) {
     let (mut tx, mut rx) = ws.split();
     let mut ended = false;
     let mut ping = interval(PING);
     let mut access = interval(ACCESS);
     let mut inbox = room.to_publisher.subscribe();
-    let mut met = Instant::now();
+    let (mut met, mut near) = (Instant::now(), direct(app, name));
     let mut heard = Instant::now();
     if tx.send(Message::text(Msg::Welcome.json())).await.is_ok() {
         room.text(&Msg::Status { state: State::Live });
@@ -155,10 +160,10 @@ async fn publisher(app: &App, ws: WebSocket, name: &str, room: Arc<Room>, owner:
                                 Ok(Msg::Status { state: State::Ended }) => { ended = true; break }
                                 Ok(m @ (Msg::Status { .. } | Msg::Shapes { .. })) => room.text(&m),
                                 Ok(m) if room.fits(&m, t.len()) => { let _ = room.tx.send(Out::Text(t)); }
-                                Ok(Msg::Again) if app.cfg.direct && met.elapsed() > Duration::from_secs(3)
+                                Ok(Msg::Again) if direct(app, name) && met.elapsed() > Duration::from_secs(3)
                                     && room.viewers.load(Relaxed) == 1 => {
                                     met = Instant::now();
-                                    let m = Message::Text(room.introduce(app.stun()));
+                                    let m = Message::Text(room.introduce(app.stun(), app.team.direct(name).is_some()));
                                     if tx.send(m).await.is_err() { break }
                                 }
                                 _ => {}
@@ -175,19 +180,31 @@ async fn publisher(app: &App, ws: WebSocket, name: &str, room: Arc<Room>, owner:
                     Message::text(Msg::NeedKey.json())
                 }
                 _ = access.tick(), if team => {
-                    if app.team.allowed(name) { continue }
-                    ended = true;
-                    break
+                    if !app.team.allowed(name) {
+                        ended = true;
+                        break
+                    }
+                    // Chi gestisce la room può aver cambiato idea.
+                    if direct(app, name) != near {
+                        near = !near;
+                        room.changed.notify_one();
+                    }
+                    continue
                 }
                 _ = room.changed.notified() => {
                     let count = room.viewers.load(Relaxed);
                     let m = Message::text(Msg::Viewers { count }.json());
-                    if count != 1 || !app.cfg.direct {
+                    if count != 1 {
+                        m
+                    } else if !direct(app, name) {
+                        // Per chi trasmette, due conti di fila chiudono il collegamento diretto che c'era.
+                        let zero = Message::text(Msg::Viewers { count: 0 }.json());
+                        if !matches!(timeout(SILENCE, tx.send(zero)).await, Ok(Ok(()))) { break }
                         m
                     } else {
                         if !matches!(timeout(SILENCE, tx.send(m)).await, Ok(Ok(()))) { break }
                         met = Instant::now();
-                        Message::Text(room.introduce(app.stun()))
+                        Message::Text(room.introduce(app.stun(), app.team.direct(name).is_some()))
                     }
                 }
                 Ok(m) = inbox.recv() => Message::Text(m),
