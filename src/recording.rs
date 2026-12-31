@@ -135,6 +135,89 @@ impl Recording {
     }
 }
 
+/// I sottotitoli mentre si parla: niente file, solo le frasi appena dette.
+pub struct Live {
+    error: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Live {
+    /// `say` riceve ogni frase, con chi l'ha detta.
+    pub fn start(
+        model: PathBuf,
+        language: String,
+        say: impl Fn(Source, String) + Send + 'static,
+        notify: Notify,
+    ) -> (Live, Sender<Packet>) {
+        let (tx, rx) = channel();
+        let live = Live { error: Arc::default(), stop: Arc::default() };
+        let (error, stop) = (live.error.clone(), live.stop.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = live_loop(&rx, Scribe::start(model, language), &say, &stop) {
+                *error.lock().unwrap() = Some(e);
+                notify();
+            }
+        });
+        (live, tx)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+fn live_loop(rx: &Receiver<Packet>, mut scribe: Scribe, say: &dyn Fn(Source, String), stop: &AtomicBool) -> Result<()> {
+    let start = Instant::now();
+    let mut ears: HashMap<Source, Ear> = HashMap::new();
+    // Chi ha detto ogni frase mandata a trascrivere, per numero.
+    let mut said: Vec<Source> = Vec::new();
+    while !stop.load(Relaxed) {
+        // Se nessuno parla non c'è fretta.
+        let calm = !scribe.busy() && ears.values().all(|e| e.sentence.is_empty());
+        let mut next = rx.recv_timeout(Duration::from_millis(if calm { 1000 } else { 50 }));
+        loop {
+            match next {
+                Ok(p) => {
+                    let now = samples_at(start, p.at);
+                    let ear = match ears.entry(p.from) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(Ear::new(p.from)?),
+                    };
+                    ear.hear(&p, now, None);
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(_) => break,
+            }
+            next = rx.recv_timeout(Duration::ZERO);
+        }
+        for (from, ear) in &mut ears {
+            let Some((at, pcm)) = ear.sentence(samples(start), false, LIVE) else { continue };
+            // Un computer lento salta qualche frase, invece di restare indietro.
+            if scribe.behind() < 4 {
+                scribe.write(said.len().to_string(), at, pcm);
+                said.push(*from);
+            }
+        }
+        let (mut lines, mut error) = (Vec::new(), None);
+        scribe.collect(&mut lines, &mut error);
+        if let Some(e) = error {
+            return Err(e);
+        }
+        for l in lines {
+            if let Some(who) = l.who.parse().ok().and_then(|n: usize| said.get(n)) {
+                say(*who, l.text);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Recording {
     /// Aspetta che i file siano completi, trascrizione compresa.
     fn drop(&mut self) {
@@ -183,7 +266,7 @@ fn run(
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::hash_map::Entry::Vacant(e) => e.insert(Ear::new(p.from)?),
                     };
-                    ear.hear(&p, now, &mut tape);
+                    ear.hear(&p, now, Some(&mut tape));
                 }
                 Err(e) => {
                     end |= e == RecvTimeoutError::Disconnected;
@@ -212,7 +295,7 @@ fn run(
         }
         if let Some(s) = &mut scribe {
             for (from, ear) in &mut ears {
-                let Some((at, pcm)) = ear.sentence(heard, end) else { continue };
+                let Some((at, pcm)) = ear.sentence(heard, end, LONGEST) else { continue };
                 let who = match from {
                     Source::Me => "Io".into(),
                     Source::Person(p) => names(*p),
@@ -375,6 +458,8 @@ impl Tape {
 /// Una frase finisce dopo questa pausa, o quando è troppo lunga.
 const PAUSE: u64 = RATE as u64 * 7 / 10;
 const LONGEST: usize = crate::speech::RATE as usize * 25;
+/// Dal vivo non si può aspettare tanto.
+const LIVE: usize = crate::speech::RATE as usize * 6;
 
 /// Una voce: la decodifica, sa a che punto è, e la divide in frasi.
 struct Ear {
@@ -402,7 +487,7 @@ impl Ear {
         })
     }
 
-    fn hear(&mut self, p: &Packet, now: u64, tape: &mut Tape) {
+    fn hear(&mut self, p: &Packet, now: u64, mut tape: Option<&mut Tape>) {
         // Le voci contano fino a 65535, l'audio condiviso molto di più.
         let mask = if self.channels == 1 { 0xffff } else { u32::MAX };
         let gap = self.next.map_or(0, |n| p.seq.wrapping_sub(n) & mask);
@@ -415,18 +500,20 @@ impl Ear {
             self.at = now;
         } else {
             for _ in 0..gap.min(3) {
-                self.packet(&[], tape);
+                self.packet(&[], tape.as_deref_mut());
             }
         }
         self.packet(&p.opus, tape);
     }
 
-    fn packet(&mut self, opus: &[u8], tape: &mut Tape) {
+    fn packet(&mut self, opus: &[u8], tape: Option<&mut Tape>) {
         let mut pcm = vec![0.0; SAMPLES * self.channels];
         if self.dec.decode_float(opus, &mut pcm, false).is_err() {
             return;
         }
-        tape.add(self.at, &pcm, self.channels);
+        if let Some(t) = tape {
+            t.add(self.at, &pcm, self.channels);
+        }
         if self.sentence.is_empty() {
             self.began = self.at;
         }
@@ -440,8 +527,8 @@ impl Ear {
     }
 
     /// La frase appena finita, con il momento in cui è iniziata.
-    fn sentence(&mut self, now: u64, end: bool) -> Option<(Duration, Vec<f32>)> {
-        let over = end || now > self.at + PAUSE || self.sentence.len() > LONGEST;
+    fn sentence(&mut self, now: u64, end: bool, longest: usize) -> Option<(Duration, Vec<f32>)> {
+        let over = end || now > self.at + PAUSE || self.sentence.len() > longest;
         if self.sentence.is_empty() || !over {
             return None;
         }

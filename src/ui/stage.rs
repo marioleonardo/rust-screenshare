@@ -42,18 +42,22 @@ impl App {
             self.stage.error = Some(e);
         }
         let name = if on { "Spegni webcam" } else { "Webcam" };
-        let b = big(if on { "video" } else { "video-off" }, name, on, false, cx, move |a, _, _| {
-            a.stage.error = None;
-            let known = |id: &&String| a.cameras.iter().any(|c| c.0 == **id);
-            let id = a.squad.prefs.camera.as_ref().filter(known).or(a.cameras.first().map(|c| &c.0));
-            match (&a.squad.live(), id) {
-                (Some(l), _) if on => l.camera(None),
-                (Some(l), Some(id)) => l.camera(Some(id)),
-                _ => a.stage.error = Some("Non trovo nessuna webcam collegata.".into()),
-            }
-        });
+        let b = big(if on { "video" } else { "video-off" }, name, on, false, cx, |a, _, _| a.flip_camera());
         let error = self.stage.error.clone().map(|e| say(e).into_any_element());
         std::iter::once(b.into_any_element()).chain(error).collect()
+    }
+
+    pub(super) fn flip_camera(&mut self) {
+        self.stage.error = None;
+        let Some(l) = self.squad.live() else { return };
+        let s = l.state();
+        let known = |id: &&String| self.cameras.iter().any(|c| c.0 == **id);
+        let id = self.squad.prefs.camera.as_ref().filter(known).or(self.cameras.first().map(|c| &c.0));
+        match id {
+            _ if s.cam.is_some() && s.cam == s.call => l.camera(None),
+            Some(id) => l.camera(Some(id)),
+            None => self.stage.error = Some("Non trovo nessuna webcam collegata.".into()),
+        }
     }
 
     pub(super) fn stage_tools(&mut self, c: &Call, w: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
@@ -214,10 +218,14 @@ impl App {
         let name = SharedString::from(if mine { "Tu".to_string() } else { name });
         let tag = div().absolute().left(px(8.0)).bottom(px(8.0)).px_2().py(px(1.0)).rounded_md().text_color(white());
         let tag = tag.bg(black().opacity(0.65)).text_size(u(12.5)).child(name);
+        let cheer = s.cheer(share, who).map(|e| {
+            let d = div().absolute().right(px(10.0)).bottom(px(6.0)).text_size(px((tall * 0.3).clamp(26.0, 80.0)));
+            d.child(e.to_string())
+        });
         let edge = if talks { colors(cx).ok } else { transparent_black() };
         let d = div().id(("volto", who as usize)).role(Role::Image).aria_label(label).test_support().relative();
         let d = d.size_full().rounded_xl().overflow_hidden().bg(rgb(0x26262e)).border_2().border_color(edge);
-        d.flex().items_center().justify_center().child(inside).child(tag)
+        d.flex().items_center().justify_center().child(inside).child(tag).children(cheer)
     }
 
     /// La lavagna è aperta.

@@ -23,8 +23,24 @@ pub fn setup() {
     });
     let c = Closure::<dyn FnMut(KeyboardEvent)>::new(|e: KeyboardEvent| {
         let rail = !get::<HtmlElement>("rail").hidden() && !get::<HtmlElement>("home").hidden();
+        let ctrl = e.ctrl_key() || e.meta_key();
+        if ctrl && !e.shift_key() && crate::team::key(&e.code(), e.alt_key()) {
+            return e.prevent_default();
+        }
+        // Su certi Mac Alt e un numero scrivono un simbolo: conta il tasto, non la lettera.
+        let number = e.code().strip_prefix("Digit").and_then(|n| n.parse::<usize>().ok());
+        if let Some(n) = number.filter(|_| e.alt_key() && !ctrl && !e.shift_key() && rail) {
+            let l = look();
+            let Some(t) = Tab::ALL.into_iter().filter(|t| t.shown(&l)).nth(n.wrapping_sub(1)) else { return };
+            go(t);
+            return e.prevent_default();
+        }
         match e.key().as_str() {
-            "k" | "K" if (e.ctrl_key() || e.meta_key()) && rail => open(),
+            "k" | "K" if ctrl && rail => open(),
+            "/" if ctrl && rail => {
+                crate::setup::show_keys();
+                go(Tab::Settings);
+            }
             "ArrowDown" if e.alt_key() && rail => chat::next_unread(),
             _ => return,
         }

@@ -110,8 +110,14 @@ impl Shortcuts {
 
 impl App {
     pub(super) fn shortcuts_form(&mut self, cx: &mut Cx) -> Div {
-        let mut all =
-            kit::column().child(kit::weak("Mentre trasmetti funzionano anche se stai usando un'altra app.", cx));
+        let mut all = kit::column();
+        for (keys, what) in video::look::KEYS {
+            let keys = if cfg!(target_os = "macos") { keys.replace("Ctrl", "Cmd") } else { keys.into() };
+            let keys = kit::say(keys).w(kit::u(140.0)).font_weight(FontWeight::SEMIBOLD);
+            all = all.child(kit::row().child(keys).child(kit::say(what)));
+        }
+        all = all.child(kit::strong("Quando trasmetti").pt_3());
+        all = all.child(kit::weak("Mentre trasmetti funzionano anche se stai usando un'altra app.", cx));
         for (a, name) in Action::ALL {
             let now = self.editing == Some(a);
             let keys = if now { "premi i tasti…".into() } else { self.settings.shortcuts.text(a) };

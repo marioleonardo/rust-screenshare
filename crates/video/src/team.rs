@@ -23,6 +23,14 @@ const HEADER: usize = 12;
 /// Un'immagine di webcam. Sono foto intere: se una si perde non importa, e la voce passa prima.
 pub const MAX_CAMERA: usize = 48 * 1024;
 /// Quante webcam insieme in una chiamata.
+/// Le faccine che si mandano in chiamata.
+pub const CHEERS: [&str; 6] = ["👍", "👏", "❤", "😂", "😮", "🎉"];
+/// Per quanti millisecondi si vedono.
+pub const CHEER_MS: u64 = 4000;
+/// Quanto resta un sottotitolo.
+pub const CAPTION_MS: u64 = 7000;
+/// Quanto può essere lunga una frase dei sottotitoli.
+pub const MAX_CAPTION: usize = 600;
 pub const MAX_CAMERAS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +62,8 @@ pub struct Guest {
     pub hand: bool,
     #[serde(default)]
     pub cam: bool,
+    #[serde(default)]
+    pub captions: bool,
     #[serde(flatten)]
     pub seat: Seat,
 }
@@ -201,6 +211,30 @@ pub enum Ask {
     Hand {
         share: u32,
         on: bool,
+    },
+    /// Una faccina che tutti vedono per qualche secondo.
+    Cheer {
+        share: u32,
+        emoji: String,
+    },
+    /// Questo computer scrive i sottotitoli per tutta la chiamata, o smette.
+    Captions {
+        share: u32,
+        on: bool,
+    },
+    /// Una frase appena detta; `who` è il posto di chi l'ha detta, 0 se sono io.
+    Caption {
+        share: u32,
+        who: u32,
+        text: String,
+    },
+    /// Quando sono occupate queste persone, in secondi dal 1970. `except`: la riunione che si sta spostando.
+    Busy {
+        people: Vec<String>,
+        from: u64,
+        to: u64,
+        #[serde(default)]
+        except: String,
     },
     /// Accende o spegne la webcam in una chiamata.
     Camera {
@@ -559,6 +593,21 @@ pub enum Tell {
     /// Smetti di trasmettere: l'ho chiesto io da un'altra parte.
     Stop {
         share: u32,
+    },
+    /// `by` è il posto di chi l'ha mandata, che la riceve anche lui.
+    Cheered {
+        share: u32,
+        by: u32,
+        emoji: String,
+    },
+    Caption {
+        share: u32,
+        who: u32,
+        text: String,
+    },
+    /// In ordine e senza sovrapposizioni. Non dice chi è occupato né con cosa.
+    Busy {
+        busy: Vec<(u64, u64)>,
     },
     /// Com'è andata con una riunione, inviti compresi.
     Planned {

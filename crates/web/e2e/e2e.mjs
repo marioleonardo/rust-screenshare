@@ -295,6 +295,13 @@ const member = async (who, from = loud, at = tbase) => {
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.type() === "error" && complain(m));
   // Conta i pacchetti voce, per vedere davvero chi parla e quando.
+  await ctx.addInitScript(() => {
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (b) {
+      if (this.url.endsWith("/team")) window.team = this;
+      return send.call(this, b);
+    };
+  });
   page.voice = { out: 0, in: 0 };
   page.cam = { out: 0, in: 0 };
   page.screen = 0;
@@ -1162,6 +1169,75 @@ await test("webcam, lavagna e stanze separate", async () => {
   await anna.click("#hangup");
   await anna.close();
   await bruno.close();
+});
+
+await test("faccine, sottotitoli, tasti veloci e un orario per tutti", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.click("#tab-calendar");
+  const plan = async (title) => {
+    await anna.click("#newmeeting");
+    await anna.fill("#mtitle", title);
+    await anna.click('#mwho >> text="Bruno Prova"');
+    await anna.click("#mfind");
+    await anna.waitForSelector("text=Liberi tutti:");
+    return anna.locator("#mslots button").allTextContents();
+  };
+  const first = await plan("Con Bruno");
+  assert.equal(first.length, 6, first.join());
+  const morning = first.filter((t) => t.endsWith("09:00")).pop();
+  await anna.click(`#mslots >> text="${morning}"`);
+  assert.match(await anna.inputValue("#mwhen"), /T09:00$/);
+  if (shots) await anna.screenshot({ path: `${shots}/orari.png`, fullPage: true });
+  await anna.click("text=Crea riunione");
+  await anna.waitForSelector('#meetings >> text="Annulla riunione"');
+  const now = await plan("Un'altra");
+  assert.ok(!now.includes(morning) && now.includes(morning.replace("09:00", "09:30")), now.join());
+  await anna.click("#noplan");
+
+  await anna.keyboard.press("Alt+2");
+  await anna.click('#talks button:has-text("Bruno Prova")');
+  await anna.click("#ring");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  await bruno.waitForSelector("#callbar:not([hidden])");
+  await anna.click("#ccam");
+  await bruno.waitForSelector('#faces .tile[aria-label="Webcam di Anna Prova"] canvas:not(.wait)');
+  await anna.click("#ccheer");
+  await anna.click('#cheers >> text="👏"');
+  await bruno.waitForSelector('#faces .cheer:text("👏")');
+  await bruno.waitForSelector("#cpeople >> text=/👏 Anna/");
+  await anna.waitForSelector("#cpeople >> text=Tu 👏");
+  if (shots) await bruno.screenshot({ path: `${shots}/faccine.png` });
+  await bruno.waitForSelector("#faces .cheer", { state: "detached" });
+
+  // Li scrive l'app di un collega: qui basta accenderli.
+  assert.ok(!(await anna.isVisible("#ccaptions")));
+  const share = await bruno.evaluate(() => new Promise((done) => {
+    window.team.addEventListener("message", (m) => {
+      const t = typeof m.data === "string" && JSON.parse(m.data);
+      if (t.t === "calls") done(t.calls[0].id);
+    });
+    document.getElementById("hand").click();
+  }));
+  const tell = (m) => bruno.evaluate((m) => window.team.send(JSON.stringify(m)), { share, ...m });
+  await tell({ t: "captions", on: true });
+  await anna.click("#ccaptions");
+  await anna.waitForSelector("text=I sottotitoli li scrive il computer di Bruno Prova.");
+  await tell({ t: "caption", who: 0, text: "Cominciamo dal preventivo" });
+  await anna.waitForSelector('#subs >> text="Bruno Prova: Cominciamo dal preventivo"');
+  if (shots) await anna.screenshot({ path: `${shots}/sottotitoli.png` });
+
+  await anna.keyboard.press("Control+e");
+  await bruno.waitForSelector("#faces", { state: "hidden" });
+  await anna.keyboard.press("Control+Alt+h");
+  await bruno.waitForSelector("#cpeople >> text=/✋ Anna/");
+  await anna.keyboard.press("Control+d");
+  await anna.waitForSelector('#cmic[aria-pressed="true"]');
+  await anna.keyboard.press("Control+/");
+  await anna.waitForSelector("text=In chiamata: microfono");
+  if (shots) await anna.screenshot({ path: `${shots}/scorciatoie.png` });
+  for (const p of [anna, bruno]) await p.click("#hangup");
+  for (const p of [anna, bruno]) await p.close();
 });
 
 await test("organizzazione: persone e aziende", async () => {

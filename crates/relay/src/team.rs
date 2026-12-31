@@ -77,6 +77,7 @@ struct Here {
     recording: bool,
     hand: bool,
     cam: bool,
+    captions: bool,
     /// Il suo posto, per distinguere due dispositivi della stessa persona.
     seat: u32,
 }
@@ -1381,9 +1382,10 @@ impl Inner {
         for s in self.sessions.values() {
             names.insert(s.me.id, s.me.name.clone());
             for (share, here) in &s.joined {
-                let Here { mic, recording, hand, cam, seat } = *here;
+                let Here { mic, recording, hand, cam, captions, seat } = *here;
                 let seat = Seat { id: seat, device: self.device(s), ..Seat::default() };
-                guests.entry(*share).or_default().push(Guest { person: s.me.id, mic, recording, hand, cam, seat });
+                let g = Guest { person: s.me.id, mic, recording, hand, cam, captions, seat };
+                guests.entry(*share).or_default().push(g);
             }
         }
         for (id, l) in &mut self.shares {
@@ -1394,7 +1396,15 @@ impl Inner {
             for p in l.watching.keys() {
                 if !g.iter().any(|g| g.person == *p) {
                     let seat = Seat { id: *p, ..Seat::default() };
-                    g.push(Guest { person: *p, mic: false, recording: false, hand: false, cam: false, seat });
+                    g.push(Guest {
+                        person: *p,
+                        mic: false,
+                        recording: false,
+                        hand: false,
+                        cam: false,
+                        captions: false,
+                        seat,
+                    });
                 }
             }
             g.sort_by_key(|g| (g.person, g.seat.id));
@@ -1468,6 +1478,7 @@ impl Inner {
                             recording: g.recording,
                             hand: g.hand,
                             cam: g.cam,
+                            captions: g.captions,
                             seat: Seat { mine: Some(g.seat.id) == seat, ..g.seat.clone() },
                         });
                         Call {
@@ -1562,6 +1573,7 @@ impl Inner {
                 | Ask::Recording { .. }
                 | Ask::Hand { on: false, .. }
                 | Ask::Camera { on: false, .. }
+                | Ask::Captions { on: false, .. }
                 | Ask::OpenLink { on: false, .. }
                 | Ask::Point { .. }
                 | Ask::Input { .. }
@@ -1578,6 +1590,7 @@ impl Inner {
                 | Ask::Leave { .. }
                 | Ask::Mic { .. }
                 | Ask::Hand { .. }
+                | Ask::Cheer { .. }
                 | Ask::Camera { .. }
                 | Ask::Peer { .. }
                 | Ask::Again { .. }
@@ -1707,6 +1720,34 @@ impl Inner {
                 self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().cam = on;
                 self.refresh();
             }
+            Ask::Captions { share, on } if s.joined.get(&share).is_some_and(|h| h.captions != on) => {
+                self.sessions.get_mut(&id).unwrap().joined.get_mut(&share).unwrap().captions = on;
+                self.refresh();
+            }
+            Ask::Caption { share, who, text } if s.joined.get(&share).is_some_and(|h| h.captions) => {
+                let who = if who == 0 { s.joined[&share].seat } else { who };
+                let text = clean(&text, MAX_CAPTION);
+                // In due senza server, qui non deve passare niente di quello che si dice.
+                let fine = |l: &&Live| l.pair.is_none() && l.share.guests.iter().any(|g| g.seat.id == who);
+                if text.is_empty() || self.shares.get(&share).filter(fine).is_none() {
+                    return;
+                }
+                for to in self.members(share).into_iter().filter(|t| *t != id) {
+                    self.send(to, &Tell::Caption { share, who, text: text.clone() });
+                }
+            }
+            Ask::Cheer { share, emoji } if joined(&share) && CHEERS.contains(&&*emoji) => {
+                let by = s.joined[&share].seat;
+                for to in self.members(share) {
+                    self.send(to, &Tell::Cheered { share, by, emoji: emoji.clone() });
+                }
+            }
+            Ask::Busy { people, from, to, except }
+                if people.len() <= 100 && to <= from.saturating_add(62 * DAY) && to < now() / 1000 + 400 * DAY =>
+            {
+                let busy = self.busy(&s.org, &people, from, to, &except);
+                self.send(id, &Tell::Busy { busy });
+            }
             Ask::Rooms { share, rooms } => self.rooms(id, share, rooms),
             Ask::Reunite { share } => self.reunite(id, share),
             Ask::Direct { share, on } => self.set_direct(id, share, on),
@@ -1831,6 +1872,25 @@ impl Inner {
     }
 
     /// Lo decide chi gestisce la room, chi organizza la riunione o chi ha chiamato.
+    fn busy(&self, org: &str, people: &[String], from: u64, to: u64, except: &str) -> Vec<(u64, u64)> {
+        let inside = |b: &(u64, u64)| b.0 < to && from < b.1;
+        let mut all = Vec::new();
+        for p in self.meetings.iter().filter(|p| p.meeting.id != except && people.iter().any(|t| p.visible(org, t))) {
+            let mut m = p.meeting.clone();
+            while m.start < to {
+                all.push((m.start, m.end()));
+                if again(&mut m).is_none() {
+                    break;
+                }
+            }
+        }
+        let rooms = self.circles.iter().filter(|c| c.org == org && c.group.members.iter().any(|m| people.contains(m)));
+        let events = rooms.filter_map(|c| c.group.door.as_ref()).filter(|d| !d.closed && d.start > 0);
+        all.extend(events.map(|d| (d.start, d.end())));
+        all.retain(inside);
+        merge(all)
+    }
+
     fn rules_direct(&self, s: &Session, l: &Live) -> bool {
         let main = l.of.and_then(|m| self.shares.get(&m)).unwrap_or(l);
         let planned = |m: &String| self.meetings.iter().find(|p| p.org == main.org && p.meeting.id == *m);

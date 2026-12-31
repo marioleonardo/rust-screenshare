@@ -18,6 +18,7 @@ mod shortcuts;
 mod stage;
 mod talk;
 mod team;
+mod together;
 mod wall;
 mod watch;
 
@@ -103,6 +104,7 @@ pub struct App {
     squad: team::Squad,
     wall: wall::Wall,
     record: record::Panel,
+    together: together::Together,
     /// Schermi annunciati e non ancora aperti.
     offers: Vec<room::Offer>,
     /// Si deve trasmettere come l'ultima volta, appena si può.
@@ -201,6 +203,7 @@ impl App {
             squad: team::Squad::new(prefs, waker.all()),
             wall: Default::default(),
             record: Default::default(),
+            together: Default::default(),
             offers: Vec::new(),
             recast: None,
             talk: Default::default(),
@@ -553,6 +556,9 @@ impl App {
         if (!main || self.wall.here() && matches!(self.page, Page::Home)) && self.wall_key(k, w) {
             return true;
         }
+        if self.call_key(k) {
+            return true;
+        }
         if !main {
             return false;
         }
@@ -582,6 +588,19 @@ impl App {
         if ctrl && k.key == "k" {
             self.jump.open();
             return true;
+        }
+        if ctrl && k.key == "/" {
+            self.setup.show_keys();
+            self.tab = Tab::Settings;
+            return true;
+        }
+        let number = k.key.parse::<usize>().ok().filter(|_| k.modifiers.alt && k.modifiers.number_of_modifiers() == 1);
+        if let Some(n) = number {
+            let look = kit::look(cx);
+            if let Some(t) = Tab::ALL.into_iter().filter(|t| t.shown(&look)).nth(n.wrapping_sub(1)) {
+                self.tab = t;
+                return true;
+            }
         }
         if k.modifiers.alt && !k.modifiers.shift && k.key == "down" && self.next_unread() {
             self.tab = Tab::Chat;

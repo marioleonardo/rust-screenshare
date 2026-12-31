@@ -262,6 +262,17 @@ pub fn tint(tag: &str) -> Rgb {
     ALL[n as usize % ALL.len()]
 }
 
+/// I tasti veloci uguali in app e web. Sul Mac "Ctrl" è Cmd.
+pub const KEYS: [(&str, &str); 7] = [
+    ("Ctrl+K", "Cerca o vai a…"),
+    ("Alt+↓", "Prossima chat da leggere"),
+    ("Alt+1, 2, 3…", "Cambia sezione"),
+    ("Ctrl+/", "Questo elenco"),
+    ("Ctrl+D", "In chiamata: microfono"),
+    ("Ctrl+E", "In chiamata: webcam"),
+    ("Ctrl+Alt+H", "In chiamata: alza la mano"),
+];
+
 /// "Anna Prova" → "AP".
 pub fn initials(name: &str) -> String {
     let mut w = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
@@ -369,6 +380,7 @@ pub enum Icon {
     Deaf,
     Hand,
     Emoji,
+    Captions,
     Clip,
     Poll,
     Send,
@@ -484,6 +496,13 @@ impl Icon {
                 Ring(9.0, 9.8, 0.7),
                 Ring(15.0, 9.8, 0.7),
                 Line(&[(7.8, 14.0), (9.5, 16.0), (12.0, 16.8), (14.5, 16.0), (16.2, 14.0)]),
+            ],
+            Icon::Captions => &[
+                Line(&[(3.0, 5.0), (21.0, 5.0), (21.0, 19.0), (3.0, 19.0), (3.0, 5.0)]),
+                Line(&[(6.5, 11.5), (10.0, 11.5)]),
+                Line(&[(13.0, 11.5), (17.5, 11.5)]),
+                Line(&[(6.5, 15.0), (12.5, 15.0)]),
+                Line(&[(15.5, 15.0), (17.5, 15.0)]),
             ],
             Icon::Clip => &[Line(&[
                 (19.5, 11.0),

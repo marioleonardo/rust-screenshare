@@ -539,6 +539,9 @@ pub struct Caller {
     /// Ha la webcam accesa.
     #[serde(default)]
     pub cam: bool,
+    /// Il suo computer scrive i sottotitoli per tutti.
+    #[serde(default)]
+    pub captions: bool,
     #[serde(flatten)]
     pub seat: Seat,
 }
@@ -642,6 +645,44 @@ impl Every {
             Every::TwoWeeks => "FREQ=WEEKLY;INTERVAL=2",
             Every::Month => "FREQ=MONTHLY",
         })
+    }
+}
+
+/// Unisce i periodi che si toccano, in ordine.
+pub fn merge(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    all.sort();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in all {
+        match out.last_mut().filter(|l| from <= l.1) {
+            Some(l) => l.1 = l.1.max(to),
+            None => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// I primi orari liberi, uno per mezza giornata: `open` sono le ore di lavoro, in ordine.
+pub fn free(busy: &[(u64, u64)], open: &[(u64, u64)], minutes: u32, now: u64) -> Vec<u64> {
+    let long = minutes as u64 * 60;
+    let first = |(from, to): &(u64, u64)| {
+        let step = |t: u64| t.div_ceil(900) * 900;
+        let mut t = step(*from.max(&now));
+        for (b, e) in busy {
+            if *b < t + long && t < *e {
+                t = step(*e);
+            }
+        }
+        (t + long <= *to).then_some(t)
+    };
+    open.iter().filter_map(first).take(6).collect()
+}
+
+/// Le ore di lavoro di un giorno, come (dalle, alle). Una riunione lunga non bada al pranzo.
+pub fn work_hours(minutes: u32) -> &'static [(u32, u32)] {
+    if minutes > 4 * 60 {
+        &[(9, 18)]
+    } else {
+        &[(9, 13), (14, 18)]
     }
 }
 
@@ -769,6 +810,17 @@ mod tests {
         for s in ["", "abc-defg-hi", "abc-defg-hi1", "https://x.example/#s=abc", "àbc-defg-hij"] {
             assert_eq!(room_code(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn il_primo_orario_libero() {
+        let h = |h: f64| (h * 3600.0) as u64;
+        let busy = merge(vec![(h(10.0), h(11.0)), (h(9.0), h(10.0)), (h(10.5), h(11.2)), (h(14.5), h(15.0))]);
+        assert_eq!(busy, [(h(9.0), h(11.2)), (h(14.5), h(15.0))]);
+        let open: Vec<_> = work_hours(60).iter().map(|(a, b)| (h(*a as f64), h(*b as f64))).collect();
+        assert_eq!(free(&busy, &open, 60, 0), [h(11.25), h(15.0)]);
+        assert_eq!(free(&busy, &open, 30, h(12.55)), [h(14.0)], "di mattina non c'è più tempo");
+        assert!(free(&[], &open, 300, 0).is_empty());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::team::{Phase, State};
 use gpui_kit::component::{Disableable, Sizable};
 use jiff::civil::Date;
 use jiff::{ToSpan, ZonedDateTime};
-use video::chat::{Every, Meeting};
+use video::chat::{free, work_hours, Every, Meeting};
 use video::team::Ask;
 
 const MONTHS: [&str; 12] = [
@@ -36,6 +36,27 @@ pub struct Agenda {
     note: Option<(String, bool)>,
     /// Riunione che si sta per annullare.
     cancel: Option<String>,
+    /// Orari liberi per tutti: None finché il server non risponde. Con durata e invitati per cui valgono.
+    slots: Option<Slots>,
+}
+
+struct Slots {
+    minutes: u32,
+    invited: Vec<String>,
+    open: Vec<(u64, u64)>,
+    found: Option<Vec<u64>>,
+}
+
+/// Le ore di lavoro dei prossimi giorni, sabato e domenica esclusi.
+fn working(from: Date, days: usize, minutes: u32) -> Vec<(u64, u64)> {
+    let zone = ZonedDateTime::now().time_zone().clone();
+    let at = |d: Date, h: u32| {
+        Some(d.at(h as i8, 0, 0, 0).to_zoned_datetime(zone.clone()).ok()?.timestamp().as_second() as u64)
+    };
+    let all = from.series(1.day()).filter(|d| d.weekday().to_monday_zero_offset() < 5).take(days);
+    all.flat_map(|d| work_hours(minutes).iter().map(move |(a, b)| (d, *a, *b)))
+        .filter_map(|(d, a, b)| Some((at(d, a)?, at(d, b)?)))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -69,7 +90,7 @@ fn weeks(month: Date) -> Vec<[Date; 7]> {
 impl Default for Agenda {
     fn default() -> Self {
         let day = ZonedDateTime::now().date();
-        Agenda { day, month: day, form: None, note: None, cancel: None }
+        Agenda { day, month: day, form: None, note: None, cancel: None, slots: None }
     }
 }
 
@@ -260,8 +281,11 @@ impl App {
                 })
             }));
         }
-        let mut form = kit::column().gap_4().child(title).child(when);
-        form = form.child(named("Si ripete", every, cx)).child(named("Chi del team", who, cx));
+        let mut form = kit::column().gap_4().child(title).child(named("Chi del team", who, cx)).child(when);
+        if s.level >= 6 {
+            form = form.child(self.slots(s, &f, cx));
+        }
+        form = form.child(named("Si ripete", every, cx));
         if s.office.rules.guests {
             let name = "Link per chi non ha un account";
             form = form.child(kit::check(name, f.link, cx, |a, on, _, _| a.form(|f| f.link = on)));
@@ -277,6 +301,55 @@ impl App {
         let save = save.disabled(f.m.title.trim().is_empty()).on_click(does(cx, |a, _, _| a.plan()));
         let close = button("Lascia stare").on_click(does(cx, |a, _, _| (a.agenda.form, a.agenda.note) = (None, None)));
         form.child(row().child(save).child(close))
+    }
+
+    /// Quando sono liberi tutti: si cerca a richiesta, e un clic sceglie.
+    fn slots(&mut self, s: &State, f: &Form, cx: &mut Cx) -> Div {
+        // Se intanto cambiano invitati o durata, gli orari di prima non valgono più.
+        self.agenda.slots.take_if(|x| x.minutes != f.m.minutes || x.invited != f.m.invited);
+        if self.agenda.slots.as_ref().is_some_and(|x| x.found.is_none()) {
+            let busy = self.with(|l| l.take(|s| &mut s.busy)).flatten();
+            if let Some((x, busy)) = self.agenda.slots.as_mut().zip(busy) {
+                let now = ZonedDateTime::now().timestamp().as_second() as u64;
+                x.found = Some(free(&busy, &x.open, x.minutes, now));
+            }
+        }
+        let Some(x) = &self.agenda.slots else {
+            let mut people = f.m.invited.clone();
+            if people.is_empty() {
+                people = s.contacts.iter().map(|c| c.tag.clone()).take(100).collect();
+            }
+            people.extend(s.me.as_ref().map(|m| m.tag.clone()).filter(|t| !people.contains(t)));
+            people.truncate(100);
+            let (except, minutes, invited) = (f.m.id.clone(), f.m.minutes, f.m.invited.clone());
+            let find = button("Trova un orario libero per tutti").on_click(does(cx, move |a, _, _| {
+                let open = working(a.agenda.day.max(ZonedDateTime::now().date()), 10, minutes);
+                let (Some(first), Some(last)) = (open.first(), open.last()) else { return };
+                let ask = Ask::Busy { people: people.clone(), from: first.0, to: last.1, except: except.clone() };
+                a.with(|l| {
+                    l.take(|s| &mut s.busy);
+                    l.ask(ask);
+                });
+                a.agenda.slots = Some(Slots { minutes, invited: invited.clone(), open, found: None });
+            }));
+            return row().child(find);
+        };
+        let Some(found) = &x.found else { return row().child(weak("Guardo i calendari…", cx)) };
+        if found.is_empty() {
+            return row().child(say("Nei prossimi dieci giorni di lavoro non c'è un orario libero per tutti."));
+        }
+        let mut all = row();
+        for t in found {
+            let z = local(t * 1000);
+            let on = z.date() == self.agenda.day && (z.hour(), z.minute()) == (f.hour, f.minute);
+            let day = DAYS[z.weekday().to_monday_zero_offset() as usize];
+            let name = format!("{day} {} alle {}", z.day(), z.strftime("%H:%M"));
+            all = all.child(pill(name, on, cx, move |a, _, _| {
+                a.agenda.day = z.date();
+                a.form(|f| (f.hour, f.minute) = (z.hour(), z.minute()));
+            }));
+        }
+        named("Liberi tutti", all, cx)
     }
 
     fn plan(&mut self) {

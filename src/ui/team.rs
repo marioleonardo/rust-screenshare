@@ -392,6 +392,7 @@ impl App {
         self.tidy_offers();
         self.arrived();
         self.record.tidy(self.squad.live().as_deref());
+        self.tend_captions();
         let sharing = self.sharing();
         if front {
             w.activate_window();
@@ -558,9 +559,15 @@ impl App {
             let tag = s.people.iter().find(|x| x.id == p.person).map_or(p.name.as_str(), |x| &x.tag);
             let ring = if talks { colors(cx).ok } else { transparent_black() };
             let hand = if p.hand { "✋ " } else { "" };
-            let name = say(format!("{hand}{}{}", p.label(), if p.mic { "" } else { " (muto)" }));
+            let cheer = s.cheer(c.id, p.seat()).map(|e| format!("{e} ")).unwrap_or_default();
+            let name = say(format!("{cheer}{hand}{}{}", p.label(), if p.mic { "" } else { " (muto)" }));
             let seat = div().rounded_full().border_2().border_color(ring).child(face(tag, &p.name, 24.0));
             top = top.child(div().flex().items_center().gap_1().child(seat).child(name));
+        }
+        let mine = c.people.iter().find(|p| p.is_me(me)).and_then(|p| s.cheer(c.id, p.seat()));
+        top = top.children(mine.map(|e| say(format!("Tu {e}"))));
+        if s.cheers.keys().any(|k| k.0 == c.id && s.cheer(k.0, k.1).is_some()) {
+            self.later(500);
         }
         if people.is_empty() {
             top = top.child(weak("Per ora ci sei solo tu.", cx));
@@ -598,6 +605,13 @@ impl App {
         tools = tools.child(big("hand", hand, up, false, cx, move |a, _, _| {
             a.live(|l| l.ask(Ask::Hand { share: id, on: !up }));
         }));
+        let known = s.level >= 6;
+        if known {
+            tools = tools.child(self.cheer_button(c.id, w, cx));
+        }
+        if known || s.private() {
+            tools = tools.child(self.captions_button(&s, c, w, cx));
+        }
         if side {
             let name = if unread > 0 { format!("Chat ({unread})") } else { "Chat".into() };
             let on = self.talk.side;
@@ -623,6 +637,7 @@ impl App {
             all.extend(self.captions(w, cx).map(|c| c.into_any_element()));
         }
         all.extend(self.faces(&s, c, side, w, cx).map(|f| f.into_any_element()));
+        all.extend(self.subtitles(&s, c, cx).map(|f| f.into_any_element()));
         all
     }
 

@@ -259,6 +259,12 @@ pub fn draw(call: Option<&Call>, me: u32) {
         let _ = tile.set_attribute("role", "img");
         let _ = tile.set_attribute("aria-label", &label);
         tile.query_selector("span").ok().flatten().unwrap().set_text_content(Some(&name));
+        let old = tile.query_selector(".cheer").ok().flatten();
+        let cheer = crate::together::cheer(p.seat());
+        if old.as_ref().and_then(|o| o.text_content()) != cheer {
+            old.into_iter().for_each(|o| o.remove());
+            cheer.iter().for_each(|e| drop(tile.append_child(&el("b", "cheer", e))));
+        }
         let video = with(|c| c.mine.as_ref().filter(|_| mine).map(|m| m.face()));
         let has = tile.query_selector("video, canvas").ok().flatten();
         let stale = video.as_ref().is_some_and(|v| has.as_ref().is_none_or(|h| !v.is_same_node(Some(h))));

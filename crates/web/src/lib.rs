@@ -20,6 +20,7 @@ mod rooms;
 mod setup;
 mod tape;
 mod team;
+mod together;
 mod viewer;
 mod voice;
 
