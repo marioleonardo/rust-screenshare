@@ -62,6 +62,8 @@ Misurato su 4 core, senza scheda video, con 200 frasi lette da persone in italia
 
 Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si provano insieme rete locale, Tailscale, IPv6, porta aperta dal router (UPnP o NAT-PMP) e hole punching, e vince la strada più veloce. È cifrato tra i due computer. Se nessuna strada passa, o arriva una terza persona, si usa il server senza interruzioni.
 
+Anche una **chiamata in due** può fare a meno del server: vanno diretti voce, webcam, schermo e file, che così non hanno il limite del server (fino a 2 GB). Parte spenta. La accende chi gestisce la room, o chi ha chiamato, anche a chiamata iniziata e anche con un ospite; gli altri lo vedono scritto, perché in quel caso i due si mostrano l'indirizzo di rete. Se la strada diretta tace per un terzo di secondo si parla anche dal server. Per ora solo tra due app; un file mandato così arriva sul computer che è in chiamata, non sugli altri tuoi dispositivi.
+
 | Provato con reti simulate | Esito |
 |---|---|
 | Due router normali | diretto in 0,5 s |

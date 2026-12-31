@@ -247,6 +247,13 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     }));
     rt.block_on(say(&mut bruno, Ask::Join { share: call }));
     h.sees("Bruno Prova (muto)");
+    // In due senza server: la accende chi ha chiamato, e l'altro lo viene a sapere.
+    h.click("Diretta in due");
+    h.sees("Per ora si passa dal server.");
+    rt.block_on(hear(&mut bruno, |t| matches!(t, Tell::Meet { .. }).then_some(())));
+    h.shot("diretta");
+    h.click("Diretta in due");
+    h.gone("Per ora si passa dal server.");
     webcam_lavagna_e_stanze(&mut h, &rt, &mut bruno, call);
     h.click("Registra");
     h.click("Trascrizione");
