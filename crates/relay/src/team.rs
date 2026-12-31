@@ -99,8 +99,8 @@ struct Session {
     rank: Rank,
     /// Qualcuno la sta guardando.
     front: bool,
-    /// Sa collegarsi da solo a chi è in chiamata con lui; da un browser solo con WebRTC.
-    direct: bool,
+    /// Cosa sa fare. Dal 5 si collega da solo a chi è in chiamata con lui; da un browser solo con WebRTC.
+    level: u32,
     web: bool,
     /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
     shot: Instant,
@@ -382,8 +382,11 @@ fn proper(said: &String, body: &Body) -> Result<(), String> {
     let id_ok = |i: &String| !i.is_empty() && i.len() <= 64;
     let long = |t: &String| !t.trim().is_empty() && t.chars().count() <= MAX_MESSAGE_CHARS;
     let fine = match body {
-        Body::Text { text, reply, mentions } => {
-            long(text) && reply.iter().all(id_ok) && mentions.len() <= 50 && mentions.iter().all(|m| m.len() <= 64)
+        Body::Text { text, reply, mentions, under } => {
+            long(text)
+                && reply.iter().chain(under).all(id_ok)
+                && mentions.len() <= 50
+                && mentions.iter().all(|m| m.len() <= 64)
         }
         Body::File { name, file, key, .. } => {
             !name.is_empty() && name.len() <= 255 && (file.len() == 32 || file.is_empty()) && key.is_none()
@@ -395,6 +398,10 @@ fn proper(said: &String, body: &Body) -> Result<(), String> {
         Body::Poll { question, options, .. } => {
             let short = |o: &String| !o.trim().is_empty() && o.chars().count() <= 200;
             short(question) && (2..=10).contains(&options.len()) && options.iter().all(short)
+        }
+        Body::Task { text, who, due } => {
+            let day = |d: &String| d.len() == 10 && d.parse::<jiff::civil::Date>().is_ok();
+            long(text) && who.iter().all(id_ok) && due.iter().all(day)
         }
         Body::New => false,
         Body::Vote { to, picks } => id_ok(to) && picks.len() <= 10,
@@ -1176,12 +1183,25 @@ impl Inner {
     /// Le mie preferenze, la mia chiave, il mio stato, fin dove ho letto.
     fn mine(&mut self, id: u64, a: Ask) {
         let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
-        let (org, me, email) = (s.org.clone(), s.me.tag.clone(), s.email.clone());
+        let (org, me, email, level) = (s.org.clone(), s.me.tag.clone(), s.email.clone(), s.level);
         let mail = self.rules.mail;
         let short = |v: &[String]| v.len() <= 1000 && v.iter().all(|k| k.len() <= 64);
         let h = self.home(&org, &me);
         match a {
             Ask::Prefer { mut wishes } if [&wishes.keep, &wishes.seal, &wishes.mute].into_iter().all(|v| short(v)) => {
+                if level < 6 {
+                    // Chi non le conosce non le deve cancellare.
+                    (wishes.folders, wishes.saved) = (h.wishes.folders.clone(), h.wishes.saved.clone());
+                }
+                let tidy = |f: &Folder| short(&f.chats) && !f.name.trim().is_empty() && f.name.chars().count() <= 40;
+                let known = |m: &Mark| m.with.len() <= 64 && m.id.len() <= 64;
+                if wishes.folders.len() > MAX_FOLDERS
+                    || wishes.saved.len() > MAX_SAVED
+                    || !wishes.folders.iter().all(tidy)
+                    || !wishes.saved.iter().all(known)
+                {
+                    return;
+                }
                 wishes.mail = wishes.mail.filter(|_| mail && email.is_some()).map(|m| m.clamp(1, 24 * 60));
                 h.email = email.filter(|_| wishes.mail.is_some());
                 h.wishes = wishes;
@@ -1844,7 +1864,7 @@ impl Inner {
         for (id, s) in &self.sessions {
             s.joined.keys().for_each(|j| here.entry(*j).or_default().push(*id));
         }
-        let able = |id: &u64| self.sessions[id].direct;
+        let able = |id: &u64| self.sessions[id].level >= 5;
         let mut changed = Vec::new();
         for (share, l) in self.shares.iter().filter(|(_, l)| l.call) {
             let mut two = here.remove(share).unwrap_or_default();
@@ -2340,7 +2360,7 @@ impl Team {
     /// Fa entrare chi ha il link di una riunione già iniziata.
     fn guest(
         &self,
-        (name, device, direct): (&str, &str, bool),
+        (name, device, level): (&str, &str, u32),
         meeting: &str,
         pin: &str,
         tx: Sender<Message>,
@@ -2409,7 +2429,7 @@ impl Team {
             since: 0,
             rank: Rank::Member,
         };
-        let id = self.enter(u, Gadget { code: device, name: String::new(), web: true, direct }, Kind::Window, tx);
+        let id = self.enter(u, Gadget { code: device, name: String::new(), web: true, level }, Kind::Window, tx);
         self.inner.lock().unwrap().call(id, String::new(), Vec::new(), Some(meeting));
         Ok(Way::In(id))
     }
@@ -2613,7 +2633,7 @@ impl Team {
         if u.expires != 0 {
             i.plug(&u, &tag, &gadget);
         }
-        let (device, direct, web) = (gadget.code, gadget.direct, gadget.web);
+        let (device, level, web) = (gadget.code, gadget.level, gadget.web);
         let person = *i.ids.entry((u.org.clone(), u.sub)).or_insert(n);
         let me = Person { id: person, tag, name: u.name };
         let mut same: Vec<u64> =
@@ -2650,7 +2670,7 @@ impl Team {
             email: u.email,
             rank: u.rank,
             front: false,
-            direct,
+            level,
             web,
             shot: Instant::now(),
         };
@@ -2678,7 +2698,7 @@ struct Gadget {
     code: String,
     name: String,
     web: bool,
-    direct: bool,
+    level: u32,
 }
 
 /// Chi è entrato, e come si controlla che possa ancora restare.
@@ -2718,7 +2738,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                 let _ = ws.send(text(&Tell::Error { message, again: false, cut: true })).await;
                 return;
             }
-            let gadget = Gadget { code: device, name, web, direct: level >= 5 };
+            let gadget = Gadget { code: device, name, web, level };
             (team.enter(User { expires: access.expires, ..user }, gadget, kind, tx), Some(access))
         }
         Ok(Ask::Guest { version, level, name, meeting, pin, device }) => {
@@ -2729,7 +2749,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                 return refuse(ws, "troppi tentativi: aspetta un minuto".into(), true).await;
             }
             let device = if device.is_empty() { secret() } else { device };
-            let mut way = team.guest((&name, &device, level >= 5), &meeting, &pin, tx.clone());
+            let mut way = team.guest((&name, &device, level), &meeting, &pin, tx.clone());
             if let Ok(Way::Wait(n, room, answer)) = way {
                 // Alla porta non conta più tra chi non si è presentato: ne aspettano pochi per room.
                 drop(pass.take());
@@ -2738,7 +2758,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                     return refuse(ws, "non ti hanno fatto entrare".into(), false).await;
                 }
                 team.inner.lock().unwrap().met.insert((room.1, device.clone()), true);
-                way = team.guest((&name, &device, level >= 5), &meeting, &pin, tx.clone());
+                way = team.guest((&name, &device, level), &meeting, &pin, tx.clone());
             }
             // Ne resta una sola copia, nella sessione: chi viene mandato via si scollega subito.
             drop(tx);

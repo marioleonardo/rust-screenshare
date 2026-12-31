@@ -36,6 +36,9 @@ enum Answer {
     Edit(String),
 }
 
+/// Un messaggio, quante risposte ha sotto e l'ultima, e sotto quale sta.
+type Row = (Message, Option<(usize, u64)>, Option<String>);
+
 /// Quello che chiede una conferma.
 #[derive(Clone, PartialEq)]
 enum Sure {
@@ -64,6 +67,13 @@ struct Chat {
     ring: Ring,
     with: Option<String>,
     filter: Filter,
+    /// Al posto dei filtri: il nome di una cartella, o i messaggi salvati.
+    folder: Option<String>,
+    marked: bool,
+    /// Cosa si guarda della conversazione aperta.
+    view: View,
+    /// Il server conosce attività, cartelle e messaggi salvati.
+    level: u32,
     pass: String,
     /// Il file più grande che il server accetta.
     max_file: u64,
@@ -71,6 +81,8 @@ struct Chat {
     files: HashMap<String, u64>,
     typing: HashMap<String, (String, f64)>,
     typed: f64,
+    /// Quante volte si è toccato quello che si scrive: si salva quando ci si ferma.
+    stale: u32,
     /// Conversazioni di cui si è chiesta la cronologia, e se ce n'è ancora.
     more: HashMap<String, bool>,
     shown: usize,
@@ -126,6 +138,47 @@ fn session() -> Option<Storage> {
     window().session_storage().ok().flatten()
 }
 
+/// Le bozze restano anche ricaricando. Dove si scrive cifrato no: resterebbero in chiaro.
+fn save_drafts() {
+    let k = mark("chat-bozze");
+    with(|c| {
+        let open = |slot: &str| !c.sealed(slot.split('/').next().unwrap_or(slot));
+        let mut all: BTreeMap<String, String> = c.drafts.clone().into_iter().collect();
+        if let Some(w) = c.with.as_ref().filter(|_| !matches!(c.answer, Some(Answer::Edit(_)))) {
+            all.insert(c.view.slot(w), get::<HtmlTextAreaElement>("msg").value());
+        }
+        all.retain(|s, t| !t.trim().is_empty() && open(s));
+        keep(&k, &all);
+    });
+}
+
+/// Mette da parte quello che si stava scrivendo e passa a un'altra conversazione, o a un'altra vista.
+fn turn(to: Option<String>, view: View) {
+    let msg: HtmlTextAreaElement = get("msg");
+    let draft = with(|c| {
+        if let Some(old) = &c.with {
+            if !matches!(c.answer, Some(Answer::Edit(_))) {
+                c.drafts.insert(c.view.slot(old), msg.value());
+            }
+        }
+        (c.shown, c.menu, c.head, c.find, c.answer, c.sure) = (PAGE, None, false, None, None, None);
+        (c.with, c.view) = (to, view);
+        c.with.as_ref().and_then(|w| c.drafts.remove(&c.view.slot(w))).unwrap_or_default()
+    });
+    msg.set_value(&draft);
+    let under = with(|c| c.view.under().is_some());
+    let hint = if under { "Rispondi qui sotto" } else { "Scrivi un messaggio, @ per nominare" };
+    msg.set_placeholder(hint);
+    ["poll", "when", "emoji", "task", "newfolder"].iter().for_each(|f| show(f, false));
+    fill(&get("names"), []);
+    save_drafts();
+}
+
+fn look_at(view: View) {
+    turn(with(|c| c.with.clone()), view);
+    draw();
+}
+
 pub fn code() -> Option<String> {
     let k = mark("chat-codice");
     session().and_then(|s| s.get_item(&k).ok().flatten()).or_else(|| kept(&k))
@@ -167,6 +220,17 @@ impl Chat {
         p.or_else(old).unwrap_or_else(|| "Conversazione di prima".into())
     }
 
+    /// Chi c'è in questa conversazione, io per primo.
+    fn team_here(&self) -> Vec<(String, String)> {
+        let Some(w) = &self.with else { return Vec::new() };
+        let group = self.office.groups.iter().find(|g| g.id == *w).filter(|g| !g.members.is_empty());
+        let open = *w == EVERYONE || is_group(w) && group.is_none();
+        let there = |t: &String| open || t == w || group.is_some_and(|g| g.members.contains(t));
+        let others = self.contacts.iter().filter(|p| p.tag != self.me.tag && there(&p.tag));
+        let me = [(self.me.tag.clone(), "Me".to_string())].into_iter();
+        me.chain(others.map(|p| (p.tag.clone(), p.name.clone()))).collect()
+    }
+
     fn card(&self, tag: &str) -> Card {
         self.office.cards.iter().find(|c| c.tag == tag).cloned().unwrap_or_default()
     }
@@ -187,14 +251,16 @@ fn reload() {
     draw();
 }
 
-pub fn signed_in(me: &Person) {
+pub fn signed_in(me: &Person, level: u32) {
     let new = with(|c| c.me.tag != me.tag);
     if new {
         with(|c| {
             *c = Chat { me: Contact { tag: me.tag.clone(), name: me.name.clone() }, shown: PAGE, ..Chat::default() }
         });
         let (old, ring) = (kept(&mark("chat")), kept(&mark("chat-chiavi")));
+        let drafts = kept(&mark("chat-bozze"));
         with(|c| {
+            c.drafts = drafts.unwrap_or_default();
             c.kept = old.unwrap_or_default();
             c.ring = ring.unwrap_or_else(|| Ring::new(&me.tag));
         });
@@ -203,13 +269,16 @@ pub fn signed_in(me: &Person) {
         }
         reload();
     }
-    with(|c| c.more.clear());
+    with(|c| {
+        c.more.clear();
+        c.level = level;
+    });
     ask(Ask::Inbox { keeps: false });
 }
 
 /// Uscendo dal team non resta niente nel browser.
 pub fn forget() {
-    for k in ["chat", "chat-chiavi", "chat-codice"].map(mark) {
+    for k in ["chat", "chat-chiavi", "chat-codice", "chat-bozze"].map(mark) {
         for s in [window().local_storage().ok().flatten(), session()].into_iter().flatten() {
             let _ = s.remove_item(&k);
         }
@@ -328,15 +397,8 @@ fn here(body: Body) {
 }
 
 pub fn open(tag: &str) {
-    with(|c| {
-        if let Some(old) = c.with.replace(tag.into()) {
-            c.drafts.insert(old, get::<HtmlTextAreaElement>("msg").value());
-        }
-        (c.shown, c.menu, c.head, c.find, c.answer, c.sure, c.group) = (PAGE, None, false, None, None, None, None);
-        c.digits = false;
-    });
-    let draft = with(|c| c.drafts.remove(tag)).unwrap_or_default();
-    get::<HtmlTextAreaElement>("msg").set_value(&draft);
+    turn(Some(tag.into()), View::All);
+    with(|c| (c.group, c.digits) = (None, false));
     report(Ok(()));
     go(Tab::Chat);
 }
@@ -461,6 +523,33 @@ pub fn setup() {
         set_value("question", "");
         show("poll", false);
     });
+    on("showtask", "click", || {
+        look_at(View::Tasks);
+        new_task();
+    });
+    on("addtask", "click", new_task);
+    on("notask", "click", || {
+        show("task", false);
+        show("addtask", true);
+    });
+    on("task", "submit", || {
+        let due = Some(value("tdue")).filter(|d| !d.is_empty());
+        let who = with(|c| c.team_here()).into_iter().nth(selected("twho").wrapping_sub(1)).map(|p| p.0);
+        here(Body::Task { text: value("twhat").trim().into(), who, due });
+        show("task", false);
+    });
+    on("newfolder", "submit", || {
+        let name = value("fname").trim().to_string();
+        let Some(w) = with(|c| c.with.clone()).filter(|_| !name.is_empty()) else { return };
+        prefer(|x| {
+            if !x.folders.iter().any(|f| f.name == name && f.chats.contains(&w)) {
+                x.file(&name, &w);
+            }
+        });
+        show("newfolder", false);
+        draw();
+    });
+    on("nofolder", "click", || show("newfolder", false));
     on("nocontext", "click", || {
         if let Some(Answer::Edit(_)) = with(|c| c.answer.take()) {
             get::<HtmlTextAreaElement>("msg").set_value("");
@@ -647,8 +736,8 @@ fn submit(at: Option<u64>) {
     let mentions = with(|c| mentions(&t, &c.contacts));
     let body = match with(|c| c.answer.clone()) {
         Some(Answer::Edit(to)) => Body::Edit { to, text: t },
-        Some(Answer::Reply(to, _)) => Body::Text { text: t, reply: Some(to), mentions },
-        None => Body::Text { text: t, reply: None, mentions },
+        Some(Answer::Reply(to, _)) => with(|c| c.view.text(t, Some(to), mentions)),
+        None => with(|c| c.view.text(t, None, mentions)),
     };
     let r = match at {
         Some(_) if matches!(body, Body::Edit { .. }) => Err("una correzione parte subito".into()),
@@ -670,6 +759,15 @@ fn submit(at: Option<u64>) {
 fn typing() {
     let m: HtmlTextAreaElement = get("msg");
     let t = m.value();
+    let turn = with(|c| {
+        c.stale += 1;
+        c.stale
+    });
+    later(800, move || {
+        if with(|c| c.stale) == turn {
+            save_drafts();
+        }
+    });
     if let Some(to) = with(|c| {
         let due = !t.is_empty() && now() - c.typed > 3000.0;
         c.with.clone().filter(|_| due).inspect(|_| c.typed = now())
@@ -1009,6 +1107,22 @@ pub fn person(p: &Person) -> Element {
     li
 }
 
+fn new_task() {
+    let names = [("Di chi la prende".to_string())].into_iter().chain(with(|c| c.team_here()).into_iter().map(|p| p.1));
+    fill(&get("twho"), names.map(|n| el("option", "", &n)));
+    set_value("twhat", "");
+    set_value("tdue", "");
+    show("task", true);
+    show("addtask", false);
+    let _ = get::<HtmlElement>("twhat").focus();
+}
+
+/// Il giorno di oggi, come nelle scadenze.
+fn today() -> String {
+    let d = js_sys::Date::new_0();
+    format!("{}-{:02}-{:02}", d.get_full_year(), d.get_month() + 1, d.get_date())
+}
+
 fn edit_group(g: Group) {
     text("gtitle", if g.id.is_empty() { "Nuova room" } else { "Modifica room" });
     set_value("gtopic", &g.name);
@@ -1099,9 +1213,29 @@ fn read(w: &str) {
 
 fn talks() {
     let l = look();
-    let now_filter = with(|c| c.filter);
-    let pills = Filter::ALL.iter().map(|f| toggle(f.label(), *f == now_filter, |_| set(|c| c.filter = *f)));
-    fill(&get("filters"), pills);
+    let (now_filter, folder, marked, folders, some) = with(|c| {
+        let mine = &c.office.mine;
+        // Una cartella svuotata sparisce, e con lei la scelta.
+        c.folder.take_if(|n| !mine.folders.iter().any(|f| f.name == *n));
+        c.marked &= !mine.saved.is_empty();
+        (c.filter, c.folder.clone(), c.marked, mine.folders.clone(), !mine.saved.is_empty())
+    });
+    let plain = folder.is_none() && !marked;
+    let pills = Filter::ALL.iter().map(|f| {
+        toggle(f.label(), plain && *f == now_filter, |_| set(|c| (c.filter, c.folder, c.marked) = (*f, None, false)))
+    });
+    let shelves = folders.iter().map(|f| {
+        let n = f.name.clone();
+        toggle(&f.name, folder.as_ref() == Some(&f.name), move |on| {
+            set(|c| (c.folder, c.marked) = (on.then(|| n.clone()), false));
+        })
+    });
+    let saved = some.then(|| toggle("Salvati", marked, |on| set(|c| (c.folder, c.marked) = (None, on))));
+    fill(&get("filters"), pills.chain(shelves).chain(saved));
+    if marked {
+        return bookmarks();
+    }
+    let within = folder.and_then(|n| folders.into_iter().find(|f| f.name == n)).map(|f| f.chats);
     let all = with(|c| {
         let mut tags: HashSet<String> = c.contacts.iter().map(|p| p.tag.clone()).collect();
         tags.extend(c.office.groups.iter().map(|g| g.id.clone()));
@@ -1137,7 +1271,8 @@ fn talks() {
                 )
             })
             // Quella aperta resta, anche se intanto si è letta.
-            .filter(|t| t.7 || now_filter.keeps(t.8.is_empty() || is_group(&t.8), t.3, t.4))
+            .filter(|t| within.as_ref().is_none_or(|all| all.contains(&t.8)))
+            .filter(|t| within.is_some() || t.7 || now_filter.keeps(t.8.is_empty() || is_group(&t.8), t.3, t.4))
             .collect();
         all.sort_by(|a, b| (!a.8.is_empty(), b.0, &a.1).cmp(&(!b.8.is_empty(), a.0, &b.1)));
         all
@@ -1184,6 +1319,31 @@ fn talks() {
     }
 }
 
+/// I messaggi salvati, dall'ultimo.
+fn bookmarks() {
+    let all = with(|c| {
+        let one = |k: &Mark| {
+            let m = c.threads.get(&k.with).and_then(|t| t.find(&k.id));
+            let who = m.map_or("", |m| if m.mine { "Tu" } else { &m.from.name });
+            let text = m.map_or("Messaggio che qui non c'è".into(), |m| m.preview());
+            (k.clone(), format!("{who} · {}", c.name(&k.with)), text)
+        };
+        c.office.mine.saved.iter().rev().map(one).collect::<Vec<_>>()
+    });
+    let rows = all.into_iter().map(|(k, who, text)| {
+        let li = el("li", "", "");
+        let b = el("button", "", "");
+        let one = el("span", "who", "");
+        let _ = one.append_child(&el("small", "", &who));
+        let _ = one.append_child(&el("span", "name", &text));
+        let _ = b.append_child(&one);
+        click(&b, move || show_message(&k.with, &k.id));
+        let _ = li.append_child(&b);
+        li
+    });
+    fill(&get("talks"), rows);
+}
+
 /// Una scelta che si accende e si spegne.
 fn toggle(name: &str, on: bool, mut f: impl FnMut(bool) + 'static) -> Element {
     let b = button("small", name, move || f(!on));
@@ -1209,7 +1369,10 @@ fn header(w: &str) {
     let person = w != EVERYONE && !is_group(w);
     let (card, on) = with(|c| (c.card(w), c.online(w)));
     let myself = w == me;
-    let back = tool(Icon::Back, "Indietro", || set(|c| c.with = None));
+    let back = tool(Icon::Back, "Indietro", || {
+        turn(None, View::All);
+        draw();
+    });
     back.set_class_name("tool back");
     let mut all = vec![back, face(w, &name, person.then(|| color(on, card.status))), el("strong", "", &name)];
     if myself {
@@ -1234,6 +1397,12 @@ fn header(w: &str) {
     }
     all.push(el("span", "gap", ""));
     all.push(tool(Icon::Search, "Cerca nei messaggi", || set(|c| c.find = Some(String::new()))));
+    let gathered = with(|c| matches!(c.view, View::Tasks | View::Files));
+    let pile = tool(Icon::Tasks, "Attività e file", move || {
+        look_at(if gathered { View::All } else { View::Tasks });
+    });
+    let _ = pile.set_attribute("aria-pressed", if gathered { "true" } else { "false" });
+    all.push(pile);
     // In una room temporanea si entra e basta: non squilla a nessuno.
     let room = group.as_ref().and_then(|g| Some((g.id.clone(), g.door.as_ref()?.closed)));
     let shut = room.as_ref().is_some_and(|r| r.1);
@@ -1286,6 +1455,23 @@ fn header(w: &str) {
             }));
         }
         let (rules, mine) = (&office.rules, &office.mine);
+        if with(|c| c.level >= 6) {
+            for f in &mine.folders {
+                let (name, w) = (f.name.clone(), w.to_string());
+                add(toggle(&format!("Cartella {}", f.name), f.chats.contains(&w), move |_| {
+                    prefer(|x| x.file(&name, &w));
+                    draw();
+                }));
+            }
+            if mine.folders.len() < MAX_FOLDERS {
+                add(button("small", "Nuova cartella", || {
+                    set_value("fname", "");
+                    set(|c| c.head = false);
+                    show("newfolder", true);
+                    let _ = get::<HtmlElement>("fname").focus();
+                }));
+            }
+        }
         add(toggle("Silenziosa", mine.mute.iter().any(|k| k == w), flip(|x| &mut x.mute)));
         if rules.history == Rule::Choice && !mine.keep_all {
             add(toggle("Conserva sul server", mine.keeps(w), flip(|x| &mut x.keep)));
@@ -1381,6 +1567,21 @@ fn header(w: &str) {
         let _ = row.append_child(&button("", "No", || set(|c| c.sure = None)));
         all.push(row);
     }
+    match with(|c| c.view.clone()) {
+        View::All => {}
+        v => {
+            let row = el("div", "row all", "");
+            let _ = row.append_child(&tool(Icon::Back, "Torna ai messaggi", || look_at(View::All)));
+            if v.under().is_some() {
+                let _ = row.append_child(&el("span", "", "Risposte sotto un messaggio"));
+            } else {
+                for (n, x) in [("Attività", View::Tasks), ("File", View::Files)] {
+                    let _ = row.append_child(&toggle(n, v == x, move |_| look_at(x.clone())));
+                }
+            }
+            all.push(row);
+        }
+    }
     // Il campo di ricerca non si rifà mentre ci si scrive.
     let old = document().get_element_by_id("find");
     if let Some(f) = with(|c| c.find.clone()) {
@@ -1448,27 +1649,57 @@ fn thread(w: &str) {
         Some(Answer::Edit(_)) => text("about", "Stai correggendo un messaggio"),
         None => {}
     }
+    let goal = with(|c| {
+        let t = c.threads.get(w)?;
+        Some(t.place(c.jump.as_ref().filter(|j| t.find(j).is_some())?, &c.view))
+    });
+    if let Some(v) = goal.filter(|v| with(|c| c.view != *v)) {
+        turn(Some(w.into()), v);
+        return thread(w);
+    }
+    let view = with(|c| c.view.clone());
+    let (whole, new) = with(|c| (view == View::All, c.level >= 6));
+    show("say", !matches!(view, View::Tasks | View::Files));
+    show("clip", view.under().is_none());
+    show("showpoll", view.under().is_none());
+    show("showmemo", view.under().is_none());
+    show("showtask", view.under().is_none() && new);
+    show("addtask", view == View::Tasks && new && get::<HtmlElement>("task").hidden());
     let find = with(|c| c.find.clone()).map(|f| f.to_lowercase()).filter(|f| !f.is_empty());
     let (all, hidden, pins, names, me) = with(|c| {
-        let all = c.threads.get(w).map(|t| t.messages.as_slice()).unwrap_or_default();
+        let t = c.threads.get(w);
+        let below = t.map(|t| t.below()).unwrap_or_default();
+        let pins = t.map(|t| t.messages.as_slice()).unwrap_or_default().iter().rev();
+        let all: Vec<&Message> = match t {
+            None => Vec::new(),
+            // Si cerca dappertutto, anche sotto i messaggi.
+            Some(t) if whole && find.is_some() => t.messages.iter().collect(),
+            Some(t) => t.view(&view),
+        };
         if let Some(i) = c.jump.as_ref().and_then(|j| all.iter().position(|m| m.id == *j)) {
             c.shown = c.shown.max(all.len() - i + 10);
         }
-        let pins: Vec<Message> = all.iter().rev().filter(|m| m.pinned).take(20).cloned().collect();
+        let pins: Vec<Message> = pins.filter(|m| m.pinned).take(20).cloned().collect();
         let mut names: HashMap<String, String> = c.contacts.iter().map(|p| (p.tag.clone(), p.name.clone())).collect();
         names.insert(c.me.tag.clone(), "Tu".into());
         let from = if find.is_some() { 0 } else { all.len().saturating_sub(c.shown) };
-        let shown: Vec<Message> =
-            all[from..].iter().filter(|m| find.as_ref().is_none_or(|f| m.has(f))).cloned().collect();
+        let shown = all[from..].iter().filter(|m| find.as_ref().is_none_or(|f| m.has(f)));
+        let extra = |m: &&Message| {
+            let root = t.and_then(|t| t.root(m)).filter(|_| whole && find.is_none()).map(String::from);
+            let count = below.get(m.id.as_str()).copied().filter(|_| view.under() != Some(&m.id));
+            ((*m).clone(), count, root)
+        };
+        let shown: Vec<Row> = shown.map(extra).collect();
         (shown, from > 0, pins, names, c.me.tag.clone())
     });
     let log: HtmlElement = get("log");
     let low = log.scroll_height() - log.scroll_top() as i32 - log.client_height() < 60;
     let before = log.scroll_top();
-    let other = log.get_attribute("data-with").as_deref() != Some(w);
-    let _ = log.set_attribute("data-with", w);
+    let place = format!("{w}{view:?}");
+    let other = log.get_attribute("data-with").as_ref() != Some(&place);
+    let _ = log.set_attribute("data-with", &place);
     let mut out = Vec::new();
-    if find.is_none() && !pins.is_empty() {
+    if find.is_none() && whole && !pins.is_empty() {
         let li = el("li", "day", if pins.len() == 1 { "Fissato: " } else { "Fissati: " });
         for p in pins {
             let id = p.id.clone();
@@ -1476,10 +1707,10 @@ fn thread(w: &str) {
         }
         out.push(li);
     }
-    let far = find.is_none() && with(|c| c.more.get(w) == Some(&true));
+    let far = find.is_none() && view.under().is_none() && with(|c| c.more.get(w) == Some(&true));
     if hidden || far {
         let w = w.to_string();
-        let first = all.first().map_or(u64::MAX, |m| m.at);
+        let first = with(|c| c.threads.get(&w).and_then(|t| t.messages.first().map(|m| m.at))).unwrap_or(u64::MAX);
         out.push(button("", "Messaggi precedenti", move || {
             with(|c| c.shown += PAGE);
             if !hidden {
@@ -1492,20 +1723,33 @@ fn thread(w: &str) {
         out.push(el(
             "li",
             "day",
-            if find.is_some() { "Nessun messaggio trovato." } else { "Ancora nessun messaggio." },
+            match view {
+                _ if find.is_some() => "Nessun messaggio trovato.",
+                View::Tasks => "Nessuna attività.",
+                View::Files => "Nessun file.",
+                _ => "Ancora nessun messaggio.",
+            },
         ));
     }
     let mut last: Option<&Message> = None;
+    let mut after = String::new();
     let jump = with(|c| c.jump.take());
     let mut aim = None;
-    for m in &all {
+    for (m, below, root) in &all {
         let date = day(m.at);
-        if last.is_none_or(|l| day(l.at) != date) {
+        if view != View::Tasks && after != date {
             out.push(el("li", "day", &date));
+            after.clone_from(&date);
         }
-        let same =
-            last.is_some_and(|l| l.from.tag == m.from.tag && m.at.saturating_sub(l.at) < 300_000 && day(l.at) == date);
-        let li = bubble(m, w, &me, &names, same, sealed);
+        let same = view != View::Tasks
+            && last
+                .is_some_and(|l| l.from.tag == m.from.tag && m.at.saturating_sub(l.at) < 300_000 && day(l.at) == date);
+        if let Some(root) = root {
+            out.push(trace(m, w, root));
+            last = None;
+            continue;
+        }
+        let li = bubble(m, w, &me, &names, same, sealed, *below);
         if jump.as_ref() == Some(&m.id) {
             aim = Some(li.clone());
         }
@@ -1526,7 +1770,26 @@ fn thread(w: &str) {
     }
 }
 
-fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same: bool, sealed: bool) -> Element {
+/// Qualcuno ha risposto sotto un messaggio più in su.
+fn trace(m: &Message, w: &str, root: &str) -> Element {
+    let of = with(|c| c.threads.get(w)?.find(root).map(|m| m.preview())).unwrap_or_default();
+    let who = if m.mine { "Tu" } else { &m.from.name };
+    let li = el("li", "trace", "");
+    let root = root.to_string();
+    let text = format!("{who} sotto «{of}»: {}", m.preview());
+    let _ = li.append_child(&button("quote", &text, move || look_at(View::Under(root.clone()))));
+    li
+}
+
+fn bubble(
+    m: &Message,
+    w: &str,
+    me: &str,
+    names: &HashMap<String, String>,
+    same: bool,
+    sealed: bool,
+    below: Option<(usize, u64)>,
+) -> Element {
     let l = look();
     let mut class = String::from("m");
     for (on, name) in [(m.mine, " mine"), (same, " same"), (m.names_me(me), " called")] {
@@ -1550,6 +1813,9 @@ fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same:
     if m.mine && !gone && l.shows(Part::Ticks) {
         let many = w == EVERYONE || is_group(w);
         info.push(if many { m.tick.min_sent() } else { m.tick }.label().into());
+    }
+    if with(|c| c.office.mine.saves(&m.id)) {
+        info.push("salvato".into());
     }
     if sealed && !m.sealed && !gone {
         info.push("in chiaro".into());
@@ -1580,14 +1846,22 @@ fn bubble(m: &Message, w: &str, me: &str, names: &HashMap<String, String>, same:
         b.unchecked_ref::<HtmlElement>().set_ondblclick(Some(c.unchecked_ref()));
     }
     let _ = b.append_child(&head);
-    if let Some(r) = &m.reply {
+    if let Some(r) = m.reply.as_ref().filter(|r| with(|c| c.view.under() != Some(r))) {
         let of = with(|c| c.threads.get(w)?.find(r).map(|m| format!("{}: {}", m.from.name, m.preview())));
         let r = r.clone();
         let t = of.unwrap_or_else(|| "messaggio che qui non c'è".into());
         let _ = b.append_child(&button("quote", &t, move || set(|c| (c.jump, c.find) = (Some(r.clone()), None))));
     }
-    for e in content(m, me) {
+    for e in content(m, me, names) {
         let _ = b.append_child(&e);
+    }
+    if let Some((n, at)) = below {
+        let n = if n == 1 { "1 risposta".into() } else { format!("{n} risposte") };
+        let id = m.id.clone();
+        let open = button("small", &format!("{n}, ultima {}", hour(at)), move || look_at(View::Under(id.clone())));
+        let row = el("div", "chips", "");
+        let _ = row.append_child(&open);
+        let _ = b.append_child(&row);
     }
     if let Some(e) = &m.error {
         let row = el("div", "chips", &format!("Non inviato: {e} "));
@@ -1635,7 +1909,7 @@ fn again(w: &str, id: &str) {
     draw();
 }
 
-fn content(m: &Message, me: &str) -> Vec<Element> {
+fn content(m: &Message, me: &str, names: &HashMap<String, String>) -> Vec<Element> {
     match &m.content {
         Content::Text(t) => vec![words(t)],
         Content::Gone => vec![el("p", "hint", "Messaggio eliminato")],
@@ -1667,6 +1941,31 @@ fn content(m: &Message, me: &str) -> Vec<Element> {
                     report(r.map_err(|e| format!("File non scaricato: {e}")));
                 });
             })]
+        }
+        Content::Task { text, who, due } => {
+            let label = el("label", "check", "");
+            let tick: HtmlInputElement = el("input", "", "").unchecked_into();
+            tick.set_type("checkbox");
+            tick.set_checked(m.done.is_some());
+            let id = m.id.clone();
+            let c = Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
+                let on = e.target().is_some_and(|t| t.unchecked_into::<HtmlInputElement>().checked());
+                here(Body::Vote { to: id.clone(), picks: if on { vec![0] } else { vec![] } });
+            });
+            tick.set_onchange(Some(c.into_js_value().unchecked_ref()));
+            let _ = label.append_child(&tick);
+            let _ = label.append_child(&el("span", "", text));
+            let name =
+                |t: &String| if t == me { "te".into() } else { names.get(t).cloned().unwrap_or("qualcuno".into()) };
+            let mut notes: Vec<String> = who.iter().map(|w| format!("Per {}", name(w))).collect();
+            notes.extend(due.as_ref().map(|d| format!("entro {}", d.split('-').rev().collect::<Vec<_>>().join("/"))));
+            notes.extend(m.done.as_ref().map(|w| format!("fatta, segnata da {}", name(w))));
+            let late = m.done.is_none() && due.as_ref().is_some_and(|d| *d < today());
+            if late {
+                notes.push("scaduta".into());
+            }
+            let notes = el("small", if late { "late" } else { "" }, &notes.join(" · "));
+            vec![label, notes]
         }
         Content::Poll { question, options, many } => {
             let mut out = vec![el("strong", "", question)];
@@ -1732,7 +2031,7 @@ fn actions(m: &Message, menu: Menu) -> Element {
                     c.menu = None;
                     c.me.tag.clone()
                 });
-                let r = say_later(&me, Body::Text { text: what.clone(), reply: None, mentions: Vec::new() }, at);
+                let r = say_later(&me, Body::text(what.clone()), at);
                 let ok = r.is_ok();
                 report(r);
                 if ok {
@@ -1762,6 +2061,24 @@ fn actions(m: &Message, menu: Menu) -> Element {
         })
     };
     add(answer("Rispondi", Answer::Reply(m.id.clone(), m.preview()), None));
+    if m.under.is_none() && with(|c| c.view.under().is_none()) {
+        let id = m.id.clone();
+        add(button("small", "Rispondi qui sotto", move || {
+            look_at(View::Under(id.clone()));
+            let _ = get::<HtmlElement>("msg").focus();
+        }));
+    }
+    if with(|c| c.level >= 6) {
+        let (id, on) = (m.id.clone(), with(|c| c.office.mine.saves(&m.id)));
+        add(button("small", if on { "Togli dai salvati" } else { "Salva" }, move || {
+            let w = with(|c| {
+                c.menu = None;
+                c.with.clone().unwrap_or_default()
+            });
+            prefer(|x| x.mark(&w, &id));
+            draw();
+        }));
+    }
     let id = m.id.clone();
     add(button("small", "Ricordamelo", move || set(|c| c.menu = Some((id.clone(), Menu::Remind)))));
     let (to, on) = (m.id.clone(), !m.pinned);

@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
 /// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
-pub const LEVEL: u32 = 5;
+pub const LEVEL: u32 = 6;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -33,7 +33,7 @@ pub enum Kind {
     Window,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Person {
     /// Vale finché il server resta acceso.
     pub id: u32,

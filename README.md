@@ -25,7 +25,8 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 
 ## Chat, chiamate e riunioni
 
-- **Chat** con una persona, una room o tutto il team: risposte, menzioni, reazioni, correzioni, messaggi fissati, sondaggi, file fino a 100 MB. Di base i messaggi restano solo sui vostri computer; il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni, e i file al massimo 7.
+- **Chat** con una persona, una room o tutto il team: risposte, menzioni, reazioni, correzioni, messaggi fissati, sondaggi, file fino a 100 MB. Sotto un messaggio si può aprire una conversazione a parte, che non si mescola alle altre. Di base i messaggi restano solo sui vostri computer; il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni, e i file al massimo 7.
+- **In ordine**: in ogni chat le attività, con chi le fa ed entro quando, e i file raccolti insieme. Le chat si mettono in cartelle, i messaggi si salvano per ritrovarli, le bozze restano. Nell'app le chat si vedono subito, anche se il server non risponde.
 - **Cronologia sul server**, se chi lo gestisce la permette: ognuno la accende per tutte le chat o solo per alcune, e la ritrova dal browser o da un altro computer.
 - **Cifratura completa**, allo stesso modo: basta che la accenda uno e quella chat è cifrata per tutti e due. Per leggerla altrove serve il codice di recupero, che conosci solo tu.
 - **Chiamate** a una persona, che squillano, o a tutto il team, con la mano alzata. Lo schermo mostrato in chiamata lo vede solo chi c'è. Rumore, eco e volume del microfono si regolano nelle impostazioni.
