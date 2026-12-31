@@ -971,6 +971,9 @@ async fn avvisi_a_pagina_chiusa() {
     let mut bruno = One::enter(&s, "bruno", false).await;
     let (_, p) = subscribe("chiuso");
     bruno.ask(Ask::Push { push: Some(p) }).await;
+    // Chiudendo subito l'iscrizione potrebbe non arrivare: si aspetta una risposta.
+    bruno.ask(Ask::Prefer { wishes: Wishes::default() }).await;
+    bruno.office(|o| o.mine.mute.is_empty()).await;
     drop(bruno.ws);
     sleep(Duration::from_millis(200)).await;
     anna.ask(Ask::Call { title: String::new(), only: vec![bruno.tag.clone()], meeting: None }).await;

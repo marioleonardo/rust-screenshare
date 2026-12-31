@@ -244,9 +244,9 @@ impl App {
         }
         let s = self.with(|l| l.state()).unwrap_or_default();
         let room = last.room.as_ref().is_none_or(|r| s.office.groups.iter().any(|g| g.id == *r));
-        // Se quello schermo è già in elenco non serve aspettare la nuova ricerca, che su certi computer è lenta.
-        let found = self.scan.is_none() || self.choices.iter().any(|c| c.label == last.screen);
-        let ready = found && self.squad.online() && s.listed && room;
+        // La trasmissione di prima può essere ancora in chiusura: chiedere adesso andrebbe perso.
+        let free = matches!(self.page, Page::Home) && self.scan.is_none();
+        let ready = free && self.squad.online() && s.listed && room;
         if !ready && since.elapsed() < Duration::from_secs(15) {
             return;
         }
