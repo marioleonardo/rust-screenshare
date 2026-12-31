@@ -149,8 +149,10 @@
       <h2 id="gtitle">Nuova room</h2>
       <label>Nome <input id="gtopic" required maxlength="60"></label>
       <label id="lgdoor" class="check"><input id="gdoor" type="checkbox"> Temporanea: ha un codice e un link, anche per chi non ha un account</label>
-      <label class="check"><input id="gdirect" type="checkbox"> In due, collegatevi direttamente senza passare dal server</label>
-      <p class="hint">Più veloce, ma vi mostrate l'indirizzo di rete.</p>
+      <div id="lgdirect" class="stack">
+        <label class="check"><input id="gdirect" type="checkbox"> In due, collegatevi direttamente senza passare dal server</label>
+        <p class="hint">Più veloce, ma vi mostrate l'indirizzo di rete.</p>
+      </div>
       <p id="ghint" class="hint">Senza scegliere nessuno è aperta a tutto il team.</p>
       <div id="members" class="chips"></div>
       <div class="chips"><button class="primary">Salva</button> <button id="nogroup" type="button">Lascia stare</button></div>

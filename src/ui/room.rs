@@ -211,7 +211,16 @@ impl App {
         } else {
             row().child(weak("È la regola generale, che si cambia nelle impostazioni.", cx))
         });
-        page = page.child(named("Quando qualcuno trasmette qui", rule, cx));
+        // Con un'altra azienda lo schermo si mostra in chiamata.
+        if s.office.partner(g).is_none() {
+            page = page.child(named("Quando qualcuno trasmette qui", rule, cx));
+        }
+
+        if !g.members.is_empty() {
+            let mut names: Vec<String> = g.members.iter().filter_map(|m| s.title(m)).collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            page = page.child(named("Chi c'è", say(names.join(", ")), cx));
+        }
 
         let Some(d) = &g.door else { return page };
         if d.closed {
@@ -340,7 +349,9 @@ impl App {
     /// Le room in cui si può trasmettere.
     pub(super) fn room_pills(&self, s: &State, cx: &mut Cx) -> Vec<gpui_kit::component::button::Button> {
         let open = |g: &&Group| g.door.as_ref().is_none_or(|d| !d.closed);
-        let all = s.office.groups.iter().filter(open).filter(|_| s.level >= 3);
+        // Con un'altra azienda lo schermo si mostra in chiamata.
+        let ours = |g: &&Group| s.office.partner(g).is_none();
+        let all = s.office.groups.iter().filter(open).filter(ours).filter(|_| s.level >= 3);
         all.map(|g| {
             let (on, id) = (self.squad.room.as_ref() == Some(&g.id), g.id.clone());
             pill(g.name.clone(), on, cx, move |a, _, _| {

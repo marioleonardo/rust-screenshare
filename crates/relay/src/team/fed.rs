@@ -28,6 +28,8 @@ const MAX_BONDS: usize = 500;
 /// Quante persone può cercare un'altra azienda, al minuto.
 const MAX_FINDS: usize = 30;
 const MAX_ITEMS: usize = 200;
+/// Quante room alla volta: una può pesare centomila byte.
+const ROOMS: usize = 10;
 const LOST: &str = "l'altra azienda non risponde: riprova più tardi";
 const NOBODY: &str = "a questo indirizzo non c'è nessuno con cui puoi parlare";
 
@@ -40,6 +42,7 @@ pub struct Fed {
     far: Vec<Far>,
     bonds: Vec<Pair>,
     pub(super) allow: Allow,
+    pub(super) left: Vec<shared::Left>,
     /// Chiamate in arrivo da altre aziende.
     #[serde(skip)]
     pub(super) away: Vec<away::Away>,
@@ -68,7 +71,7 @@ pub(super) struct Ally {
     max: u64,
     /// Anche loro ci hanno aggiunto. Se adesso non rispondono, i messaggi aspettano.
     #[serde(default)]
-    both: bool,
+    pub(super) both: bool,
     /// Diverso a ogni collegamento: chi serviva quello di prima smette.
     #[serde(skip)]
     turn: u64,
@@ -112,7 +115,7 @@ struct Pair {
 /// Quello che un server dice all'altro.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
-enum Item {
+pub(super) enum Item {
     Say {
         said: Said,
         key: String,
@@ -139,6 +142,18 @@ enum Item {
     Rings {
         list: Vec<away::Ring>,
     },
+    /// Una nostra room con dentro qualcuno di voi.
+    Room {
+        room: shared::Shared,
+    },
+    /// Tutte le nostre room dove siete.
+    Rooms {
+        ids: Vec<String>,
+    },
+    /// Chi di noi è in una vostra room.
+    Seats {
+        seats: shared::Seats,
+    },
     /// Non siamo più collegati.
     Bye,
     #[serde(other)]
@@ -157,11 +172,11 @@ struct Reply {
     refused: Vec<(String, String)>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Found {
-    who: Contact,
-    key: String,
-    handle: String,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Found {
+    pub(super) who: Contact,
+    pub(super) key: String,
+    pub(super) handle: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -403,17 +418,50 @@ impl Fed {
 
     /// Una persona di fuori con cui non ci si parla ancora, o non più.
     pub(super) fn shy(&self, org: &str, me: &str, to: &str) -> bool {
-        self.far(to).is_some_and(|f| {
-            let on = self.ally(&f.host).is_some_and(|a| a.both) && self.may(org, me);
-            !on || self.pair(me, to).is_none_or(|p| p.bond != Bond::Open)
-        })
+        self.far(to).is_some() && (self.cut(org, me, to) || self.bond(me, to) != Some(Bond::Open))
+    }
+
+    /// Le due aziende non sono collegate, o `me` non può parlare con l'esterno.
+    pub(super) fn cut(&self, org: &str, me: &str, to: &str) -> bool {
+        !self.far(to).and_then(|f| self.ally(&f.host)).is_some_and(|a| a.both) || !self.may(org, me)
+    }
+
+    pub(super) fn bond(&self, me: &str, to: &str) -> Option<Bond> {
+        self.pair(me, to).map(|p| p.bond)
+    }
+
+    pub(super) fn hosts(&self) -> impl Iterator<Item = String> + '_ {
+        self.allies.iter().map(|a| a.host.clone())
+    }
+
+    /// Per dove parte un messaggio.
+    pub(super) fn leaves(&self, host: &str) -> Result<Exit, String> {
+        let a = self.ally(host).ok_or("le due aziende non sono più collegate")?;
+        if !a.both {
+            return Err("le due aziende non sono collegate".into());
+        }
+        Ok(Exit { queue: queue(host), max: a.max })
+    }
+
+    /// Una delle due la obbliga e l'altra la vieta: non c'è modo di scriversi.
+    pub(super) fn agree(&self, ours: Rule, host: &str) -> Result<(), String> {
+        let theirs = self.ally(host).map(|a| a.seal).unwrap_or_default();
+        if matches!((ours, theirs), (Rule::On, Rule::Off) | (Rule::Off, Rule::On)) {
+            return Err("le due aziende hanno regole opposte sulla cifratura: non potete scrivervi".into());
+        }
+        Ok(())
+    }
+
+    /// L'altra azienda obbliga la cifratura.
+    pub(super) fn strict(&self, host: &str) -> bool {
+        self.ally(host).is_some_and(|a| a.seal == Rule::On)
     }
 
     pub(super) fn far(&self, tag: &str) -> Option<&Far> {
         self.far.iter().find(|f| f.tag == tag)
     }
 
-    fn may(&self, org: &str, tag: &str) -> bool {
+    pub(super) fn may(&self, org: &str, tag: &str) -> bool {
         !self.here.is_empty() && self.org == org && self.allow.only.as_ref().is_none_or(|o| o.iter().any(|t| t == tag))
     }
 
@@ -465,6 +513,18 @@ impl Fed {
         let mut all: Vec<Outside> = self.bonds.iter().filter(|p| p.me == me).filter_map(look).collect();
         all.sort_by_key(|o| (o.name.to_lowercase(), o.address.clone()));
         all
+    }
+
+    pub(super) fn neighbour(&self, tag: &str) -> Option<Outside> {
+        let f = self.far(tag)?;
+        Some(Outside {
+            name: self.full_name(f),
+            company: self.ally(&f.host).map_or(&f.host, |a| &a.name).clone(),
+            address: format!("{}@{}", f.handle, f.host),
+            bond: Bond::Room,
+            online: false,
+            card: Card { tag: f.tag.clone(), key: f.key.clone(), ..Card::default() },
+        })
     }
 
     pub fn links(&self, org: &str) -> Option<Links> {
@@ -529,7 +589,7 @@ impl Fed {
     }
 
     /// Una persona di `host`. Un'azienda non può spacciare per sua una persona di un'altra.
-    fn meet(&mut self, host: &str, f: Found, homes: &[Home]) -> Option<String> {
+    pub(super) fn meet(&mut self, host: &str, f: Found, homes: &[Home]) -> Option<String> {
         let tag = f.who.tag;
         if !plain_tag(&tag) || homes.iter().any(|h| h.tag == tag) {
             return None;
@@ -576,20 +636,17 @@ impl Inner {
 
     /// Prima di scrivere a qualcuno di fuori. None: è uno di qui.
     pub(super) fn exit(&mut self, org: &str, me: &str, to: &str, body: &Body) -> Result<Option<Exit>, String> {
+        if is_group(to) {
+            return self.exit_room(org, me, to, body);
+        }
         let fed = &mut self.fed;
         let Some(f) = fed.far(to).filter(|_| fed.knows(org, me, to)) else { return Ok(None) };
         let host = f.host.clone();
-        let Some(a) = fed.ally(&host) else { return Err("le due aziende non sono più collegate".into()) };
-        let exit = Exit { queue: queue(&host), max: a.max };
-        if !a.both {
-            return Err("le due aziende non sono collegate".into());
-        }
+        let exit = fed.leaves(&host)?;
         if !fed.may(org, me) {
             return Err("chi amministra non ti permette di parlare con altre aziende".into());
         }
-        if self.rules.seal == Rule::On && a.seal == Rule::Off || self.rules.seal == Rule::Off && a.seal == Rule::On {
-            return Err("le due aziende hanno regole opposte sulla cifratura: non potete scrivervi".into());
-        }
+        fed.agree(self.rules.seal, &host)?;
         let file = body.file().is_some();
         if file && !fed.allow.files {
             return Err("non si possono mandare file ad altre aziende".into());
@@ -616,6 +673,9 @@ impl Inner {
     /// Quello che arriva da un'altra azienda. Il messaggio da consegnare, se va consegnato.
     fn arrive(&mut self, host: &str, said: &mut Said, key: String, handle: String) -> Result<bool, String> {
         proper(&said.id, &said.body)?;
+        if is_group(&said.to) {
+            return self.arrive_room(host, said, key, handle);
+        }
         let org = self.fed.org.clone();
         let gone = "questa persona non c'è più";
         let me = said.to.clone();
@@ -697,8 +757,16 @@ impl Inner {
     /// Il mio "sta scrivendo", per uno di fuori.
     pub(super) fn typing_out(&mut self, org: &str, me: &str, to: &str) {
         let fed = &mut self.fed;
-        let open = fed.may(org, me) && fed.pair(me, to).is_some_and(|p| p.bond == Bond::Open);
-        let Some(host) = fed.far(to).filter(|_| open).map(|f| f.host.clone()) else { return };
+        let host = if is_group(to) {
+            self.circles
+                .iter()
+                .find(|c| c.org == org && c.group.id == to)
+                .and_then(|c| c.partner(fed))
+                .map(String::from)
+        } else {
+            fed.far(to).filter(|_| fed.bond(me, to) == Some(Bond::Open)).map(|f| f.host.clone())
+        };
+        let Some(host) = host.filter(|_| fed.may(org, me)) else { return };
         if let Some(a) = fed.ally_mut(&host).filter(|a| a.on && a.quick.len() < 50) {
             a.quick.push(Item::Typing { from: me.into(), to: to.into() });
         }
@@ -706,12 +774,15 @@ impl Inner {
 
     fn typing_in(&mut self, host: &str, from: &str, to: &str) {
         let Some(f) = self.fed.far(from).filter(|f| f.host == host) else { return };
-        if !self.fed.may(&self.fed.org, to) || self.fed.pair(to, from).is_none_or(|p| p.bond != Bond::Open) {
+        let room = is_group(to);
+        let c = self.circle(&self.fed.org, from, to).filter(|c| c.partner(&self.fed) == Some(host));
+        if if room { c.is_none() } else { !self.fed.may(&self.fed.org, to) || self.fed.shy(&self.fed.org, to, from) } {
             return;
         }
         let by = Contact { tag: from.into(), name: self.fed.full_name(f) };
-        let m = text(&Tell::Typing { with: from.into(), by });
-        for s in self.sessions.values().filter(|s| s.org == self.fed.org && s.me.tag == to && s.chat.is_some()) {
+        let m = text(&Tell::Typing { with: if room { to } else { from }.into(), by });
+        let reads = |s: &&Session| c.map_or(s.me.tag == to, |c| c.group.has(&s.me.tag));
+        for s in self.sessions.values().filter(|s| s.org == self.fed.org && s.chat.is_some()).filter(reads) {
             if s.kind == Kind::Window && s.tx.capacity() > QUEUE / 2 {
                 let _ = s.tx.try_send(m.clone());
             }
@@ -850,6 +921,9 @@ impl Team {
                         }
                     }
                     Item::Rings { list } => i.rung(host, list),
+                    Item::Room { room } => i.room_in(host, room),
+                    Item::Rooms { ids } => i.rooms_in(host, &ids),
+                    Item::Seats { seats } => i.seats_in(host, seats),
                     Item::Bye => {
                         i.silent(host);
                         let a = i.fed.ally_mut(host)?;
@@ -1028,6 +1102,7 @@ impl Team {
         let mut inbox: Option<Inbox> = None;
         let mut head: Option<(u64, Parcel)> = None;
         let mut said: HashMap<(String, String), Item> = HashMap::new();
+        let mut rooms: HashMap<String, Item> = HashMap::new();
         let (mut last, mut boot): (Option<Instant>, String) = (None, String::new());
         let (mut wait, mut rung) = (Duration::ZERO, None);
         let nudge = self.inner.lock().unwrap().fed.nudge.clone();
@@ -1069,22 +1144,26 @@ impl Team {
                 }
                 (ally, here, quick)
             };
-            let (looks, rings) = {
+            let (looks, rings, common) = {
                 let i = self.inner.lock().unwrap();
-                (i.looks(&host), i.rings(&host))
+                (i.looks(&host), i.rings(&host), i.common(&host))
             };
-            if rung.as_ref() != Some(&rings) {
-                items.push(Item::Rings { list: rings.clone() });
-            }
             for (k, l) in &looks {
-                if said.get(k) != Some(l) && items.len() < MAX_ITEMS - 10 {
+                if said.get(k) != Some(l) && items.len() < MAX_ITEMS - 20 {
                     items.push(l.clone());
                 }
+            }
+            // Prima le room: messaggi e chiamate valgono per chi c'è dentro.
+            let new: Vec<_> = common.iter().filter(|(k, v)| rooms.get(*k) != Some(v)).collect();
+            let ready = new.len() <= ROOMS;
+            items.extend(new.into_iter().take(ROOMS).map(|(_, v)| v.clone()));
+            if ready && rung.as_ref() != Some(&rings) {
+                items.push(Item::Rings { list: rings.clone() });
             }
             // Chi non si vede più risulta assente, senza dire perché.
             for (k, l) in &said {
                 if let Item::Look { from, to, key, handle, .. } = l {
-                    if !looks.contains_key(k) && items.len() < MAX_ITEMS - 10 {
+                    if !looks.contains_key(k) && items.len() < MAX_ITEMS - 20 {
                         let (from, to, key, handle) = (from.clone(), to.clone(), key.clone(), handle.clone());
                         items.push(Item::Look {
                             from,
@@ -1099,7 +1178,7 @@ impl Team {
                 }
             }
             let mut result = Ok(());
-            if let Some((_, p)) = &head {
+            if let Some((_, p)) = head.as_ref().filter(|_| ready) {
                 if let Some(f) = &p.file {
                     result = match self.files.path(f) {
                         Some(path) => mind.file(&ally, &here, f, &path).await,
@@ -1110,6 +1189,9 @@ impl Team {
                 let home = i.homes.iter().find(|h| h.org == i.fed.org && h.tag == p.said.from.tag);
                 let (key, handle) = home.map(|h| (h.key.clone(), h.handle.clone())).unwrap_or_default();
                 if result.is_ok() {
+                    // Il messaggio è già qui: dire che lo sta scrivendo arriverebbe tardi.
+                    let done = |f: &str, t: &str| f == p.said.from.tag && t == p.said.to;
+                    items.retain(|i| !matches!(i, Item::Typing { from, to } if done(from, to)));
                     items.push(Item::Say { said: p.said.clone(), key, handle });
                 }
             }
@@ -1143,6 +1225,7 @@ impl Team {
                 let Some(a) = i.fed.ally_mut(&host).filter(|a| a.turn == ally.turn) else { return };
                 let mut new = a.on != on || a.why != why;
                 (a.on, a.why) = (on, why);
+                let was = a.both;
                 let both = result.is_ok() || a.both && !matches!(result, Err(Fail::Strangers));
                 new |= a.both != both;
                 a.both = both;
@@ -1151,10 +1234,18 @@ impl Team {
                     (a.seal, a.max) = (r.seal, r.max);
                 }
                 i.dirty |= new;
+                if was && !both {
+                    i.evict();
+                }
+                for s in items.iter().filter(|_| result.is_ok()) {
+                    if let Item::Seats { seats } = s {
+                        i.parted(&host, seats);
+                    }
+                }
                 if let (Some((_, p)), Ok(r)) = (&head, &result) {
                     refused = r.refused.iter().find(|x| x.0 == p.said.id).map(|x| clean(&x.1, 200));
                 }
-                if let (Some((_, p)), Some(why)) = (&head, &refused) {
+                if let (Some((_, p)), Some(why)) = (head.as_ref().filter(|_| ready), &refused) {
                     i.returned(&p.said, why);
                 }
                 if new {
@@ -1165,7 +1256,7 @@ impl Team {
                 Ok(r) => {
                     last = Some(Instant::now());
                     // È ripartito: gli si ridice chi c'è.
-                    rung = (boot == r.boot).then_some(rings);
+                    rung = (boot == r.boot && ready).then_some(rings);
                     if boot == r.boot {
                         said.retain(|k, _| looks.contains_key(k));
                         said.extend(items.iter().filter_map(|i| match i {
@@ -1173,19 +1264,22 @@ impl Team {
                             _ => None,
                         }));
                         said.retain(|k, _| looks.contains_key(k));
+                        rooms.retain(|k, _| common.contains_key(k));
+                        rooms.extend(common.into_iter().filter(|(_, v)| items.contains(v)));
                     } else {
                         said.clear();
+                        rooms.clear();
                     }
                     boot.clone_from(&r.boot);
                     wait = Duration::ZERO;
                 }
                 Err(Fail::Never(_)) => wait = Duration::ZERO,
                 Err(_) => {
-                    (rung, _) = (None, said.clear());
+                    (rung, _, _) = (None, said.clear(), rooms.clear());
                     wait = (wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
                 }
             }
-            if result.is_ok() || refused.is_some() {
+            if ready && (result.is_ok() || refused.is_some()) {
                 if let Some((n, p)) = head.take() {
                     if let Some(b) = &mut inbox {
                         b.got(n).await;

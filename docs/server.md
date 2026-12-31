@@ -129,9 +129,11 @@ Ogni azienda ha il suo server, e le persone di due aziende possono scriversi e c
 2. Chi amministra apre **Impostazioni, Altre aziende** e aggiunge l'indirizzo dell'altra. Finché non l'hanno fatto tutte e due non succede niente.
 3. Confrontate a voce i due codici: se sono gli stessi, nessuno è in mezzo.
 
-Lì si sceglie anche chi può parlare con l'esterno, e cosa: file, chiamate e schermi, controllo di un vostro computer (spento finché non lo accendete). Una persona di fuori si trova solo col suo indirizzo completo (`nome.cognome@chat.example.com`), e può scrivere al massimo tre messaggi prima di essere accettata. Ognuna delle due aziende può interrompere subito. Se una obbliga la cifratura vale per entrambe, e ogni server tiene la sua copia solo se ha la cronologia accesa.
+Lì si sceglie anche chi può parlare con l'esterno, e cosa: file, chiamate e schermi, room in comune, controllo di un vostro computer (spento finché non lo accendete). Una persona di fuori si trova solo col suo indirizzo completo (`nome.cognome@chat.example.com`), e può scrivere al massimo tre messaggi prima di essere accettata. Ognuna delle due aziende può interrompere subito. Se una obbliga la cifratura vale per entrambe, e ogni server tiene la sua copia solo se ha la cronologia accesa.
 
 Una chiamata vive sul server di chi chiama. Chi risponde passa dal suo, che porta voce e schermi da una parte all'altra: serve banda su tutti e due. Se la chiamata diretta è accesa, in due ci si vede l'indirizzo di rete come tra colleghi.
+
+In una room fissa ci può stare anche una seconda azienda. La gestisce chi l'ha creata, che aggiunge solo persone con cui si è già accettato; gli altri si parlano lì dentro, e per scriversi da soli devono cercarsi. Se il collegamento si interrompe, la room resta a chi l'ha creata, senza gli altri.
 
 La chiave è `federation.key`, dentro `DATA`: è nella copia, e se si perde le altre aziende devono aggiungervi di nuovo. Su un server la usa una sola organizzazione.
 

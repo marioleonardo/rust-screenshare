@@ -61,11 +61,16 @@ impl Inner {
     pub(super) fn asked(&self, org: &str, me: &str, only: &[String]) -> Result<Vec<Asked>, String> {
         let fed = &self.fed;
         let mut all = Vec::new();
-        for f in only.iter().filter(|t| fed.knows(org, me, t)).filter_map(|t| fed.far(t)) {
+        // In una room chi non si può chiamare resta fuori, e gli altri si chiamano.
+        let room = only.iter().filter(|t| *t != me).count() > 1;
+        for f in only.iter().filter(|t| fed.knows(org, me, t) || self.mates(org, me, t)).filter_map(|t| fed.far(t)) {
+            if room && (!fed.allow.calls || self.apart(org, me, &f.tag)) {
+                continue;
+            }
             if !fed.allow.calls {
                 return Err("chi amministra non permette chiamate con altre aziende".into());
             }
-            if fed.shy(org, me, &f.tag) {
+            if self.apart(org, me, &f.tag) {
                 return Err(format!("{} non ha ancora accettato di parlare con te", fed.full_name(f)));
             }
             all.push(Asked { tag: f.tag.clone(), host: f.host.clone(), key: secret() });
@@ -89,7 +94,7 @@ impl Inner {
                     people.push(Contact { tag, name: s.me.name.clone() });
                 }
             }
-            for a in l.asked.iter().filter(|a| a.host == host && !self.fed.shy(&l.org, &by.tag, &a.tag)) {
+            for a in l.asked.iter().filter(|a| a.host == host && !self.apart(&l.org, &by.tag, &a.tag)) {
                 all.push(Ring {
                     id: id.clone(),
                     key: a.key.clone(),
@@ -112,8 +117,7 @@ impl Inner {
             std::mem::take(&mut self.fed.away).into_iter().partition(|a| a.host == host);
         for mut r in list.into_iter().take(MAX_RINGS) {
             let from = self.fed.far(&r.by.tag).is_some_and(|f| f.host == host);
-            if !from || !plain(&r.id) || !plain(&r.key) || !self.fed.allow.calls || self.fed.shy(&org, &r.to, &r.by.tag)
-            {
+            if !from || !plain(&r.id) || !plain(&r.key) || !self.fed.allow.calls || self.apart(&org, &r.to, &r.by.tag) {
                 continue;
             }
             r.title = clean(&r.title, 120);
@@ -170,11 +174,12 @@ impl Inner {
 
     /// Le chiamate con altre aziende che non si possono più fare finiscono subito.
     pub(super) fn evict(&mut self) {
+        self.mend();
         let fits = |s: &Session| {
             let Some(o) = &s.outer else { return true };
             let of = guest_of(&s.me.tag);
             let call = self.shares.values().find(|l| l.call && l.of.is_none() && l.away.as_deref() == of);
-            self.fed.allow.calls && call.is_some_and(|l| !self.fed.shy(&l.org, &l.share.by.tag, o))
+            self.fed.allow.calls && call.is_some_and(|l| !self.apart(&l.org, &l.share.by.tag, o))
         };
         let out: Vec<u64> = self.sessions.iter().filter(|(_, s)| !fits(s)).map(|(id, _)| *id).collect();
         for id in out {
@@ -185,7 +190,7 @@ impl Inner {
             self.forget(id);
         }
         let mut away = std::mem::take(&mut self.fed.away);
-        away.retain(|a| self.fed.allow.calls && !self.fed.shy(&self.fed.org, &a.ring.to, &a.ring.by.tag));
+        away.retain(|a| self.fed.allow.calls && !self.apart(&self.fed.org, &a.ring.to, &a.ring.by.tag));
         self.fed.away = away;
         self.fed.nudge.notify_waiters();
     }
@@ -199,7 +204,7 @@ impl Inner {
     fn open(&self, ticket: &str) -> Option<(Ally, &Away)> {
         let a = self.fed.away.iter().find(|a| crate::room::same(&a.ticket, ticket))?;
         let ally = self.fed.ally(&a.host).filter(|_| self.fed.allow.calls)?;
-        (!self.fed.shy(&self.fed.org, &a.ring.to, &a.ring.by.tag)).then(|| (ally.clone(), a))
+        (!self.apart(&self.fed.org, &a.ring.to, &a.ring.by.tag)).then(|| (ally.clone(), a))
     }
 }
 
@@ -222,7 +227,7 @@ pub async fn call(
         let Some((l, a)) = main.and_then(|l| Some((l, l.asked.iter().find(right)?))) else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        if !i.fed.allow.calls || i.fed.shy(&l.org, &l.share.by.tag, &a.tag) || i.room_for(&id).is_err() {
+        if !i.fed.allow.calls || i.apart(&l.org, &l.share.by.tag, &a.tag) || i.room_for(&id).is_err() {
             return StatusCode::NOT_FOUND.into_response();
         }
         let name = i.fed.far(&a.tag).map(|f| i.fed.full_name(f)).unwrap_or_default();
@@ -417,7 +422,7 @@ impl Team {
         let i = self.inner.lock().unwrap();
         // Come per il video: chi ha perso l'accesso esce anche da qui.
         let known = i.tickets.values().any(|t| t.me.tag == to && t.valid(self.linger));
-        let ours = known && i.fed.allow.calls && i.fed.ally(host).is_some() && !i.fed.shy(&i.fed.org, to, by);
+        let ours = known && i.fed.allow.calls && i.fed.ally(host).is_some() && !i.apart(&i.fed.org, to, by);
         ours.then(|| i.open(ticket).is_some())
     }
 
