@@ -60,8 +60,14 @@ impl One {
     async fn enter(s: &Server, who: &str, keeps: bool) -> One {
         let (id_token, access_token) = s.fake.login(who, "app");
         let mut ws = dial(&format!("ws://{}/team", s.addr), 1 << 20).await.unwrap();
-        let hello =
-            Ask::Hello { version: TEAM_VERSION, id_token, access_token, device: who.into(), kind: Kind::Window };
+        let hello = Ask::Hello {
+            version: TEAM_VERSION,
+            level: LEVEL,
+            id_token,
+            access_token,
+            device: who.into(),
+            kind: Kind::Window,
+        };
         ws.send(Message::text(json(&hello))).await.unwrap();
         let mut one = One { ws, tag: String::new(), pass: String::new() };
         one.tag = one.hear(|t| if let Tell::Welcome { me, .. } = t { Some(me.tag) } else { None }).await;
@@ -405,7 +411,13 @@ async fn ospiti_solo_se_il_server_vuole() {
         let ok = anna.hear(|t| if let Tell::Planned { ok, .. } = t { Some(ok) } else { None });
         assert_eq!(ok.await, guests);
         let mut ws = dial(&format!("ws://{}/team", s.addr), 1 << 20).await.unwrap();
-        let ask = Ask::Guest { version: TEAM_VERSION, name: "Carla".into(), meeting: "x".into(), pin: "y".into() };
+        let ask = Ask::Guest {
+            version: TEAM_VERSION,
+            level: LEVEL,
+            name: "Carla".into(),
+            meeting: "x".into(),
+            pin: "y".into(),
+        };
         ws.send(Message::text(json(&ask))).await.unwrap();
         let Message::Text(t) = ws.next().await.unwrap().unwrap() else { panic!() };
         assert_eq!(t.contains("non accetta ospiti"), !guests, "{t}");
@@ -592,4 +604,59 @@ async fn i_messaggi_programmati_partono_da_soli() {
     assert_eq!(got, ["dopo", "nota"]);
     let _ = std::fs::remove_dir_all(data);
     drop(s.stop);
+}
+
+fn copy(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap().map(|f| f.unwrap()) {
+        let to = to.join(f.file_name());
+        if f.path().is_dir() {
+            copy(&f.path(), &to);
+        } else {
+            std::fs::copy(f.path(), to).unwrap();
+        }
+    }
+}
+
+/// Come dice la guida: si ferma il server, si copia la cartella, e su un server nuovo si rimette al suo posto.
+#[tokio::test]
+async fn una_copia_della_cartella_basta_per_ripartire() {
+    let (dir, saved) = (folder("originale"), folder("copia"));
+    let s = server(Config { data: Some(dir.clone()), history: Rule::On, ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let bruno = One::enter(&s, "bruno", true).await;
+    let (a, b) = (anna.tag.clone(), bruno.tag.clone());
+    let group = Group { name: "Progetto".into(), members: vec![b.clone()], ..Group::default() };
+    anna.ask(Ask::Group { group }).await;
+    let group = anna.office(|o| !o.groups.is_empty()).await.groups[0].id.clone();
+    anna.say("1", &group, Body::text("nel gruppo")).await.unwrap();
+    anna.say("2", &b, Body::text("a te")).await.unwrap();
+    let at =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 90_000_000;
+    anna.ask(Ask::Later { id: "3".into(), to: b.clone(), body: Body::text("domani"), at }).await;
+    let one = Meeting { title: "Punto".into(), start: at / 1000, minutes: 30, ..Meeting::default() };
+    anna.ask(Ask::Plan { meeting: one }).await;
+    anna.hear(|t| if let Tell::Planned { ok, .. } = t { ok.then_some(()) } else { None }).await;
+    drop((anna, bruno, s.stop));
+    sleep(Duration::from_millis(500)).await;
+    copy(&dir, &saved);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let s = run(s.fake.clone(), Config { data: Some(saved.clone()), ..s.cfg }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut back = std::collections::HashSet::new();
+    let want = ["gruppo", "programmato", "riunione"];
+    while back.len() < want.len() {
+        let one = anna.hear(|t| match t {
+            Tell::Office { office } if office.groups.iter().any(|g| g.members.len() == 2) => Some(want[0]),
+            Tell::Later { list } if list.len() == 1 => Some(want[1]),
+            Tell::Meetings { meetings } if meetings.iter().any(|m| m.title == "Punto") => Some(want[2]),
+            _ => None,
+        });
+        back.insert(one.await);
+    }
+    assert_eq!((anna.past(&group).await, anna.past(&b).await), (vec!["1".into()], vec!["2".into()]));
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    assert_eq!(bruno.past(&a).await, ["2"]);
+    std::fs::remove_dir_all(saved).unwrap();
 }

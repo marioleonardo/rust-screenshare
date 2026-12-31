@@ -79,6 +79,9 @@ pub enum Body {
         ids: Vec<String>,
         read: bool,
     },
+    /// Qualcosa che questa versione non conosce ancora.
+    #[serde(other)]
+    New,
 }
 
 impl Body {
@@ -90,7 +93,11 @@ impl Body {
     pub fn letter(&self) -> bool {
         matches!(
             self,
-            Body::Text { .. } | Body::File { .. } | Body::Poll { .. } | Body::Sealed(Sealed { letter: true, .. })
+            Body::Text { .. }
+                | Body::File { .. }
+                | Body::Poll { .. }
+                | Body::Sealed(Sealed { letter: true, .. })
+                | Body::New
         )
     }
 

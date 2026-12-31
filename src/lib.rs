@@ -6,6 +6,7 @@ pub mod camera;
 pub mod caster;
 pub mod chat;
 pub mod control;
+pub mod diary;
 pub mod direct;
 pub mod login;
 mod mp4;

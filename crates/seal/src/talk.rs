@@ -59,6 +59,8 @@ pub enum Content {
     Gone,
     /// Cifrato, e qui non si legge.
     Locked(String),
+    /// Di una versione più nuova dell'app.
+    New,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +105,7 @@ impl Message {
             Content::Poll { question, .. } => format!("Sondaggio: {question}"),
             Content::Gone => "Messaggio eliminato".into(),
             Content::Locked(_) => "Messaggio cifrato".into(),
+            Content::New => "Aggiorna l'app per vedere questo messaggio".into(),
         };
         t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect()
     }
@@ -236,6 +239,7 @@ impl Thread {
             }
             Body::File { name, size, file, key, voice } => Content::File { name, size, file, key, path: None, voice },
             Body::Poll { question, options, many } => Content::Poll { question, options, many },
+            Body::New => Content::New,
             Body::Seen { ids, read } => return self.seen(mine, ids, read),
             _ => return,
         };

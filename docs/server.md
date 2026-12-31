@@ -60,6 +60,7 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `OIDC_TEAM_CLAIM`, `OIDC_ROLE_CLAIM`, `OIDC_SCOPES` | Solo per provider diversi da Zitadel, vedi sotto. |
 | `DIRECT`, `STUN` | Collegamento diretto quando si è in due, vedi sotto. |
 | `DATA` | Cartella per riunioni e file di passaggio. Senza, si perdono al riavvio. |
+| `APPS` | Cartella con l'app da far scaricare, di base `app` dentro `DATA`. |
 | `AMQP_URL` | Facoltativo: RabbitMQ per i messaggi in attesa. Senza, stanno in memoria. |
 | `SMTP_URL`, `SMTP_FROM`, `PUBLIC_URL` | Inviti per posta, vedi sotto. |
 | `MAX_FILE_MB` | Peso massimo di un file nella chat, di base 100. |
@@ -117,6 +118,45 @@ Prova di carico, mentre qualcuno trasmette o da sola:
 ```sh
 cargo run --release -p relay --bin loadtest -- indirizzo:7878 1000 30 30 500
 ```
+
+## Copia, ripristino, aggiornamento
+
+Tutto quello che conta sta nel volume `relay`: gruppi, riunioni, cronologia, registro. Se la cronologia è su S3 o i messaggi in attesa su RabbitMQ, vanno copiati anche quelli. Zitadel ha [la sua guida](https://zitadel.com/docs/self-hosting/manage/production).
+
+**Copia.** Qualche secondo a server fermo, così non manca nulla. Le app aspettano e si ricollegano da sole.
+
+```sh
+docker compose -f deploy/compose.yml stop relay
+docker run --rm -v deploy_relay:/data:ro -v "$PWD":/copia alpine tar czf /copia/rustrovo.tgz -C /data .
+docker compose -f deploy/compose.yml start relay
+```
+
+Dentro ci sono le conversazioni: conservala come tale, fuori da questo server. Ogni tanto prova a ripristinarla su un server di prova.
+
+**Ripristino**, anche su un server nuovo e con lo stesso `.env`:
+
+```sh
+docker compose -f deploy/compose.yml stop relay
+docker run --rm -v deploy_relay:/data -v "$PWD":/copia alpine sh -c "rm -rf /data/* && tar xzf /copia/rustrovo.tgz -C /data"
+docker compose -f deploy/compose.yml up -d
+```
+
+**Aggiornamento.** Prima la copia, poi il server, poi le app: il server nuovo parla con le app della versione prima.
+
+```sh
+git fetch --tags && git checkout v0.4.0
+docker compose -f deploy/compose.yml up -d --build
+```
+
+Se qualcosa non va, torna alla versione di prima e ripristina la copia.
+
+**L'app dal proprio server.** Metti in una cartella i file della release, compresi `SHA256SUMS` e `versione.txt`, e copiala. Si scaricano da `/app`, e chi ha una versione più vecchia riceve un avviso.
+
+```sh
+docker compose -f deploy/compose.yml cp cartella/. relay:/data/app
+```
+
+Prima controlla le impronte: `cd cartella && sha256sum -c SHA256SUMS`.
 
 ## Il team con Zitadel
 

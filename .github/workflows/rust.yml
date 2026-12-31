@@ -167,6 +167,9 @@ jobs:
             esac
           done
           cd out && test "$(ls | wc -l)" = 4 && sha256sum * > SHA256SUMS
+          # Il server la legge per dire a tutti che c'è una versione nuova.
+          v=$(sed -n '/workspace.package/,/version/s/^version = "\(.*\)"/\1/p' ../Cargo.toml)
+          test "v$v" = "$GITHUB_REF_NAME" && echo "$v" > versione.txt
       - env:
           GH_TOKEN: ${{ github.token }}
         # La release può esserci già, se l'etichetta è nata dal sito.

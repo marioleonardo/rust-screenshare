@@ -144,7 +144,7 @@ async fn peer(s: &Server, who: &str, keeps: bool) -> Socket {
     let (id_token, access_token) = s.fake.login(who, "app");
     let mut ws = dial(&format!("{}/team", s.addr.replace("http", "ws")), 1 << 20).await.unwrap();
     let kind = Kind::Window;
-    let hello = Ask::Hello { version: TEAM_VERSION, id_token, access_token, device: who.into(), kind };
+    let hello = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device: who.into(), kind };
     say(&mut ws, hello).await;
     say(&mut ws, Ask::Inbox { keeps }).await;
     ws
@@ -352,7 +352,7 @@ async fn riunioni_chiamate_e_ospiti() {
         let (url, meeting) = (format!("{}/team", s.addr.replace("http", "ws")), m.id.clone());
         async move {
             let mut ws = dial(&url, 1 << 20).await.unwrap();
-            say(&mut ws, Ask::Guest { version: TEAM_VERSION, name: "Carla".into(), meeting, pin }).await;
+            say(&mut ws, Ask::Guest { version: TEAM_VERSION, level: LEVEL, name: "Carla".into(), meeting, pin }).await;
             ws
         }
     };

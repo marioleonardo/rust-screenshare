@@ -67,6 +67,9 @@ pub struct State {
     pub phase: Phase,
     pub me: Option<Person>,
     pub team: String,
+    /// Cosa sa fare il server, e la versione dell'app che offre.
+    pub level: u32,
+    pub app: String,
     pub people: Vec<Person>,
     pub shares: Vec<Share>,
     /// Vero dopo il primo elenco: prima, "nessuno trasmette" non vuol dire nulla.
@@ -710,6 +713,9 @@ async fn network(shared: &Arc<Shared>, server: &str, device: &str, kind: Kind, m
                 ..State::default()
             };
         });
+        if let Phase::Offline(e) | Phase::Denied(e) = &end {
+            log::warn!("team: {e}");
+        }
         if matches!(end, Phase::Login | Phase::Denied(_)) {
             return;
         }
@@ -753,8 +759,14 @@ async fn connected(
         Ok(ws) => ws,
         Err(e) => return offline(e),
     };
-    let hello =
-        Ask::Hello { version: TEAM_VERSION, id_token: t.id, access_token: t.access, device: device.into(), kind };
+    let hello = Ask::Hello {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        id_token: t.id,
+        access_token: t.access,
+        device: device.into(),
+        kind,
+    };
     let inbox = Ask::Inbox { keeps: true };
     let mut joined: Vec<Message> = vec![Message::text(json(&hello)), Message::text(json(&inbox))];
     let (all, mic) = (shared.joined.lock().unwrap().clone(), shared.state.lock().unwrap().mic);
@@ -1034,13 +1046,14 @@ fn tell(shared: &Shared, m: Tell) {
 
 fn news(shared: &Shared, m: Tell) {
     shared.update(|s| match m {
-        Tell::Welcome { me, team } => {
+        Tell::Welcome { me, team, level, app } => {
             let mut book = shared.book.lock().unwrap();
             if book.as_ref().is_none_or(|b| b.me.tag != me.tag) {
                 let who = Contact { tag: me.tag.clone(), name: me.name.clone() };
                 *book = Some(Book::open(&shared.server, who, shared.kind == Kind::Agent));
             }
             (s.phase, s.me, s.team) = (Phase::Online, Some(me), team);
+            (s.level, s.app) = (level, app);
         }
         Tell::Contacts { contacts } => s.contacts = contacts,
         Tell::Meetings { meetings } => s.meetings = meetings,

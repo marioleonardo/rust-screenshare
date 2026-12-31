@@ -11,8 +11,22 @@ use video::team::*;
 #[test]
 fn tutta_la_chat() {
     let Team { rt, mut bruno, dir, .. } = team();
+    screenshare::diary::start(false);
     let mut h = Hand::new(1000.0, 720.0);
     h.sees("Bruno Prova");
+    h.sees("C'è una versione nuova di Rustrovo: 99.0.0");
+    h.shot("versione");
+    h.click("Non ora");
+    h.gone("C'è una versione nuova di Rustrovo: 99.0.0");
+    h.click("Impostazioni");
+    h.click("Informazioni");
+    h.sees("Dal tuo server si può scaricare la 99.0.0.");
+    log::warn!(target: "screenshare", "prova da https://segreto.example.com");
+    h.click("Salva diagnosi");
+    h.shot("informazioni");
+    let saved = std::fs::read_to_string(dir.join("rustrovo-diagnosi.txt")).unwrap();
+    assert!(saved.contains("Team: collegato") && saved.contains("prova da [indirizzo]"), "{saved}");
+    assert!(!saved.contains("segreto") && !saved.contains("Anna"), "{saved}");
     let tag = rt.block_on(async {
         say(&mut bruno, Ask::Inbox { keeps: true }).await;
         hear(&mut bruno, |t| match t {

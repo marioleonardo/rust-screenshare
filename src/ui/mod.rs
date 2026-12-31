@@ -95,6 +95,7 @@ pub struct App {
     ffmpeg: Arc<OnceLock<Vec<&'static str>>>,
     pin: String,
     key: String,
+    keep_key: bool,
     watch_pin: String,
     editing: Option<Action>,
     squad: team::Squad,
@@ -185,6 +186,7 @@ impl App {
             ffmpeg,
             pin: format!("{:06}", rand::random_range(0..1_000_000)),
             key: String::new(),
+            keep_key: false,
             watch_pin: String::new(),
             editing: None,
             squad: team::Squad::new(prefs, waker.all()),
@@ -281,6 +283,11 @@ impl App {
             self.notice = None;
             return self.squad.ask_share(choice);
         }
+        let key = match self.server_key() {
+            Ok(k) => k,
+            Err(e) => return self.notice = Some(e),
+        };
+        let Some(choice) = self.choices.get(self.choice) else { return };
         let s = &self.settings;
         let remote = s.remote.then(|| s.server.trim().to_string());
         let room = if s.remote { s.room.trim() } else { caster::LAN_ROOM };
@@ -290,7 +297,7 @@ impl App {
             room: room.into(),
             pin: self.pin.trim().into(),
             server: remote.clone(),
-            key: self.key.trim().into(),
+            key,
             port: self.port,
             sound: s.sound,
             camera: self.camera(),
@@ -311,6 +318,32 @@ impl App {
         let view = cast::View::new(caster, cfg, address, link, tailscale, &self.settings.shortcuts);
         self.notice = None;
         self.page = Page::Cast(Box::new(view));
+    }
+
+    /// La chiave del server: quella scritta, o quella messa da parte.
+    fn server_key(&mut self) -> Result<String, String> {
+        let server = self.settings.server.trim().to_string();
+        if !self.settings.remote {
+            return Ok(String::new());
+        }
+        if self.settings.key_for == server {
+            return crate::login::key(&server).ok_or_else(|| {
+                self.settings.key_for.clear();
+                "La chiave salvata non si trova più: riscrivila.".into()
+            });
+        }
+        let key = self.key.trim().to_string();
+        if self.keep_key && !key.is_empty() {
+            crate::login::set_key(&server, Some(&key))?;
+            self.settings.key_for = server;
+            self.key.clear();
+        }
+        Ok(key)
+    }
+
+    fn forget_key(&mut self) {
+        let _ = crate::login::set_key(&std::mem::take(&mut self.settings.key_for), None);
+        self.key.clear();
     }
 
     /// La webcam scelta, se c'è ancora e non è già lei a riempire lo schermo.
@@ -484,7 +517,7 @@ impl Render for App {
         if home {
             all = all.child(self.top_bar(w, cx));
         }
-        all = all.children(self.soon(cx));
+        all = all.children(self.soon(cx)).children(self.update_bar(cx));
         all = all.children(self.call_bar(!home, w, cx));
         let busy = watching || self.with(|l| l.state().call.is_some()).unwrap_or(false);
         if home && !busy && self.record.speaks() {

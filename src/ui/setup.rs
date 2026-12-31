@@ -24,9 +24,10 @@ enum Topic {
     Screens,
     Keys,
     People,
+    About,
 }
 
-const TOPICS: [(Topic, &str, &str); 8] = [
+const TOPICS: [(Topic, &str, &str); 9] = [
     (Topic::Profile, "Profilo", "user-round"),
     (Topic::Look, "Aspetto", "palette"),
     (Topic::Chat, "Messaggi e avvisi", "bell"),
@@ -35,6 +36,7 @@ const TOPICS: [(Topic, &str, &str); 8] = [
     (Topic::Screens, "Schermi", "monitor-up"),
     (Topic::Keys, "Scorciatoie", "keyboard"),
     (Topic::People, "Organizzazione", "building-2"),
+    (Topic::About, "Informazioni", "info"),
 ];
 
 #[derive(Default)]
@@ -112,6 +114,7 @@ impl App {
             Topic::Screens => self.screens(cx),
             Topic::People => s.map_or(div(), |s| self.show_people(&s, w, cx)),
             Topic::Keys => self.shortcuts_form(cx),
+            Topic::About => self.info(s, w, cx),
         };
         let name = TOPICS.iter().find(|t| t.0 == self.setup.topic).map_or("", |t| t.1);
         let sheet =
@@ -273,6 +276,62 @@ impl App {
             }
         }
         page.child(kit::line(cx)).child(mail)
+    }
+
+    fn info(&mut self, s: Option<State>, w: &mut Window, cx: &mut Cx) -> Div {
+        let news = self.update().map(|v| format!("Dal tuo server si può scaricare la {v}."));
+        let version = kit::column().gap_2().child(strong(format!("Rustrovo {}", video::APP)));
+        let version = version.child(weak(news.unwrap_or("Non risultano versioni più nuove.".into()), cx));
+        let get = self.update().map(|_| row().child(self.get_update(cx)));
+        let mut facts = vec![("Finestra", format!("{:?}", w.viewport_size()))];
+        if let Some(g) = w.gpu_specs() {
+            facts.push(("Scheda video", format!("{} ({})", g.device_name, g.driver_name)));
+        }
+        if let Some(s) = s {
+            let phase = match s.phase {
+                Phase::Online => "collegato",
+                Phase::Connecting => "si sta collegando",
+                Phase::Offline(_) => "non collegato",
+                Phase::Denied(_) => "rifiutato",
+                Phase::Login => "da rifare l'accesso",
+            };
+            facts.push(("Team", format!("{phase}, livello {}", s.level)));
+        }
+        let save = button("Salva diagnosi").on_click(does(cx, move |a, _, _| {
+            a.setup.message = Some(match crate::diary::save(&facts) {
+                Ok(file) => (format!("Salvata: {}", file.display()), true),
+                Err(e) => (format!("Non si salva: {e}"), false),
+            });
+        }));
+        let why = "Un file con gli ultimi errori, da mandare a chi ti aiuta. Dentro non ci sono messaggi, nomi, indirizzi né chiavi.";
+        let help =
+            kit::column().gap_2().child(strong("Qualcosa non va?")).child(weak(why, cx)).child(row().child(save));
+        kit::column().gap_4().child(version.children(get)).child(kit::line(cx)).child(help)
+    }
+
+    /// La versione nuova che offre il server, se c'è.
+    fn update(&self) -> Option<String> {
+        self.with(|l| l.state().app).filter(|v| video::newer(v))
+    }
+
+    pub(super) fn get_update(&self, cx: &Cx) -> Button {
+        let server = self.squad.prefs.server.clone();
+        primary("Scarica").on_click(does(cx, move |_, _, cx| {
+            if let Ok(b) = crate::login::base(&server) {
+                cx.open_url(&format!("{b}/app"));
+            }
+        }))
+    }
+
+    /// Avvisa una volta per versione.
+    pub(super) fn update_bar(&mut self, cx: &mut Cx) -> Option<Div> {
+        let v = self.update().filter(|v| *v != self.squad.prefs.skip)?;
+        let text = say(format!("C'è una versione nuova di Rustrovo: {v}"));
+        let later = button("Non ora").small().on_click(does(cx, move |a, _, _| {
+            let v = v.clone();
+            a.prefer(move |p| p.skip = v);
+        }));
+        Some(row().px_4().py_1().child(text).child(self.get_update(cx).small()).child(later))
     }
 
     fn privacy(&mut self, s: Option<State>, w: &mut Window, cx: &mut Cx) -> Div {

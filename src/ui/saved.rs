@@ -1,4 +1,4 @@
-//! Le scelte che si ricordano tra un avvio e l'altro. PIN e chiave restano fuori apposta.
+//! Le scelte che si ricordano tra un avvio e l'altro. Il PIN resta fuori apposta, la chiave va nel portachiavi.
 
 use super::shortcuts::{Keys, Shortcuts};
 use crate::{caster, login};
@@ -18,6 +18,8 @@ pub struct Settings {
     pub team: bool,
     pub server: String,
     pub room: String,
+    /// Il server di cui il portachiavi tiene la chiave.
+    pub key_for: String,
     pub watch_address: String,
     pub watch_room: String,
     /// Audio del computer e webcam insieme allo schermo.
@@ -34,6 +36,7 @@ impl Default for Settings {
             team: true,
             server: String::new(),
             room: format!("stanza-{}", rand::random_range(1000..10000)),
+            key_for: String::new(),
             watch_address: String::new(),
             watch_room: caster::LAN_ROOM.into(),
             sound: false,
@@ -166,6 +169,7 @@ fn parse_old(text: &str) -> Option<Settings> {
         watch_room: o.watch_room,
         sound: o.sound,
         camera: o.camera,
+        key_for: String::new(),
         shortcuts: keys.map(Shortcuts).unwrap_or_default(),
     })
 }

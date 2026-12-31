@@ -307,8 +307,10 @@ mod tests {
         let k = Keys::from_code(&c).unwrap().public();
         let messy = c.to_lowercase().replace('-', " ").replace('0', "o").replace('1', "l");
         assert_eq!(Keys::from_code(&messy).unwrap().public(), k);
-        let first = if c.starts_with('A') { "B" } else { "A" };
-        assert!(Keys::from_code(&format!("{first}{}", &c[1..])).is_none(), "un errore di battitura si vede");
+        // Il controllo è di un byte: qualche errore può passare, ma non dà mai la chiave giusta.
+        let wrong = LETTERS.iter().filter(|l| **l != c.as_bytes()[0]);
+        let missed: Vec<_> = wrong.filter_map(|l| Keys::from_code(&format!("{}{}", *l as char, &c[1..]))).collect();
+        assert!(missed.len() < 5 && missed.iter().all(|m| m.public() != k), "un errore di battitura si vede");
         assert!(Keys::from_code(&c[1..]).is_none() && Keys::from_code("").is_none());
         assert_ne!(k, person().public());
     }

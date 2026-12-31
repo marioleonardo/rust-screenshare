@@ -8,7 +8,10 @@ use crate::proto::Shape;
 use crate::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+/// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
+/// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
+pub const LEVEL: u32 = 1;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -117,6 +120,8 @@ pub enum Input {
 pub enum Ask {
     Hello {
         version: u32,
+        #[serde(default)]
+        level: u32,
         id_token: String,
         access_token: String,
         /// Casuale, uguale per agente e finestra dello stesso computer.
@@ -214,6 +219,8 @@ pub enum Ask {
     /// Al posto di `Hello`, per chi entra in una riunione dal link senza avere un account.
     Guest {
         version: u32,
+        #[serde(default)]
+        level: u32,
         name: String,
         meeting: String,
         pin: String,
@@ -293,6 +300,11 @@ pub enum Tell {
     Welcome {
         me: Person,
         team: String,
+        #[serde(default)]
+        level: u32,
+        /// La versione dell'app che si può scaricare da questo server, se c'è.
+        #[serde(default)]
+        app: String,
     },
     /// `again`: basta rientrare con un accesso aggiornato.
     Error {

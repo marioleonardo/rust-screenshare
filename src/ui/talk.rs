@@ -1226,6 +1226,7 @@ impl App {
         match &m.content {
             Content::Text(t) => text(format!("testo-{}", m.id), t, cx),
             Content::Gone => weak("Messaggio eliminato", cx).into_any_element(),
+            Content::New => weak("Aggiorna l'app per vedere questo messaggio", cx).into_any_element(),
             Content::Locked(why) => weak(format!("Messaggio cifrato: {why}"), cx).into_any_element(),
             Content::Poll { question, options, many } => {
                 let mine = m.votes.get(&s.me).cloned().unwrap_or_default();

@@ -19,6 +19,21 @@ mod tiles;
 
 pub use params::{Codec, Params, Preset};
 
+/// La versione di app, server e web: escono insieme.
+pub const APP: &str = env!("CARGO_PKG_VERSION");
+
+/// `1.2.3` in numeri.
+pub fn numbers(v: &str) -> Option<[u32; 3]> {
+    let mut p = v.split('.').map(|n| n.parse().ok());
+    let all = [p.next()??, p.next()??, p.next()??];
+    p.next().is_none().then_some(all)
+}
+
+/// `v` è più nuova di questa.
+pub fn newer(v: &str) -> bool {
+    numbers(v) > numbers(APP)
+}
+
 /// Limite alle dimensioni accettate dalla rete (8K).
 pub const MAX_PIXELS: usize = 7680 * 4320;
 
@@ -209,4 +224,15 @@ pub fn camera(f: &Frame, height: u32) -> Result<Vec<u8>> {
         }
     }
     Err("immagine troppo pesante".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versioni() {
+        assert_eq!((numbers("0.10.2"), numbers("0.4"), numbers("0.4.0-x")), (Some([0, 10, 2]), None, None));
+        assert!(newer("99.0.0") && !newer(APP) && !newer("0.3.9") && !newer(""));
+    }
 }

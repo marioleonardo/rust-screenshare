@@ -911,7 +911,7 @@ pub fn enter_code(code: &str, stay: bool) -> Result<(), String> {
     let k = seal::Keys::from_code(code).ok_or("il codice non è scritto bene: controllalo")?;
     let mine = with(|c| c.card(&c.me.tag.clone()).key);
     if !mine.is_empty() && mine != k.public() {
-        return Err("questo codice non è l'ultimo che hai creato".into());
+        return Err("questo codice non è l'ultimo che hai creato, o c'è un errore".into());
     }
     set_code(code, stay);
     learn();
@@ -1564,6 +1564,7 @@ fn content(m: &Message, me: &str) -> Vec<Element> {
     match &m.content {
         Content::Text(t) => vec![words(t)],
         Content::Gone => vec![el("p", "hint", "Messaggio eliminato")],
+        Content::New => vec![el("p", "hint", "Ricarica la pagina per vedere questo messaggio")],
         Content::Locked(why) => vec![el("p", "hint", &format!("Messaggio cifrato: {why}"))],
         Content::File { file, key, voice: Some(secs), .. } => {
             let on = with(|c| c.playing.as_ref().is_some_and(|p| p.0 == m.id));

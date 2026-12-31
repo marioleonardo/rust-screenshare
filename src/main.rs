@@ -1,11 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui_kit::{px, size, AppContext, Bounds, TaskExt};
-use screenshare::{agent, ui};
+use screenshare::{agent, diary, ui};
 
 fn main() {
-    env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    diary::start(args.iter().any(|a| a == agent::FLAG));
     if args.iter().any(|a| a == agent::FLAG) {
         if let Err(e) = agent::run() {
             eprintln!("{e}");

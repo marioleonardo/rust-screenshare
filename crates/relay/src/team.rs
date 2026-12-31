@@ -3,6 +3,7 @@
 //! che il server rivela solo a chi può vederla.
 
 use crate::admin::{Admin, Change};
+use crate::apps::Apps;
 use crate::files::Files;
 use crate::gate::Pass;
 use crate::mail::{valid, Mail, News};
@@ -220,6 +221,7 @@ pub struct Team {
     admin: Option<Admin>,
     past: Option<Arc<Past>>,
     data: Option<PathBuf>,
+    pub(crate) apps: Apps,
     saving: Mutex<()>,
     /// Diverso a ogni avvio.
     boot: String,
@@ -296,6 +298,7 @@ fn proper(said: &String, body: &Body) -> Result<(), String> {
             let short = |o: &String| !o.trim().is_empty() && o.chars().count() <= 200;
             short(question) && (2..=10).contains(&options.len()) && options.iter().all(short)
         }
+        Body::New => false,
         Body::Vote { to, picks } => id_ok(to) && picks.len() <= 10,
         Body::Sealed(s) => {
             !s.to.is_empty() && s.to.len() <= 2000 && s.about.iter().all(id_ok) && s.file.iter().all(|f| f.len() == 32)
@@ -1302,6 +1305,7 @@ impl Team {
             mail: mail.map(Arc::new),
             admin: admin.map(|(o, z)| Admin::new(o, z.clone(), cfg.data.as_ref())),
             data: cfg.data.clone(),
+            apps: Apps::new(cfg),
             saving: Mutex::default(),
             boot: secret(),
             inner: Mutex::new(Inner {
@@ -1892,7 +1896,12 @@ impl Team {
         let (org, d, m) = (u.org.clone(), device.clone(), me.clone());
         let new = || Ticket { org, me: m, device: d, sessions: 0, left: Instant::now() };
         i.tickets.entry(ticket.clone()).or_insert_with(new).sessions += 1;
-        let _ = tx.try_send(text(&Tell::Welcome { me: me.clone(), team: u.org_name }));
+        let _ = tx.try_send(text(&Tell::Welcome {
+            me: me.clone(),
+            team: u.org_name,
+            level: LEVEL,
+            app: self.apps.version(),
+        }));
         let (joined, budget) = (HashMap::new(), (COSTLY_BURST, Instant::now()));
         let s = Session {
             org: u.org,
@@ -1941,11 +1950,15 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
         _ => return,
     };
     let (tx, out) = channel(QUEUE);
-    let old = "versione diversa: aggiorna l'app";
+    let differs = |v: u32| match v {
+        TEAM_VERSION => None,
+        v if v < TEAM_VERSION => Some("la tua app è troppo vecchia per questo server: aggiornala"),
+        _ => Some("questo server è troppo vecchio per la tua app: va aggiornato"),
+    };
     let (id, access) = match hello {
-        Ok(Ask::Hello { version, id_token, access_token, device, kind }) => {
-            if version != TEAM_VERSION || device.len() > 64 {
-                return refuse(ws, old.into(), false).await;
+        Ok(Ask::Hello { version, level: _, id_token, access_token, device, kind }) => {
+            if let Some(m) = differs(version).or((device.len() > 64).then_some("primo messaggio non valido")) {
+                return refuse(ws, m.into(), false).await;
             }
             let user = match verifier.check(&id_token, &access_token).await {
                 Ok(u) => u,
@@ -1956,9 +1969,9 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
             let access = Access { verifier, sub: user.sub.clone(), expires: user.expires.max(1), token: access_token };
             (team.enter(User { expires: access.expires, ..user }, device, kind, tx), Some(access))
         }
-        Ok(Ask::Guest { version, name, meeting, pin }) => {
-            if version != TEAM_VERSION {
-                return refuse(ws, old.into(), false).await;
+        Ok(Ask::Guest { version, level: _, name, meeting, pin }) => {
+            if let Some(m) = differs(version) {
+                return refuse(ws, m.into(), false).await;
             }
             match team.guest(&name, &meeting, &pin, tx) {
                 Ok(id) => (id, None),
