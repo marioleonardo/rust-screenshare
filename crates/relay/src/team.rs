@@ -2749,7 +2749,7 @@ impl Team {
 
 async fn refuse(mut ws: WebSocket, message: String, again: bool) {
     let _ = ws.send(text(&Tell::Error { message, again, cut: false })).await;
-    let _ = ws.send(Message::Close(None)).await;
+    crate::session::farewell(ws).await;
 }
 
 /// Il dispositivo da cui si entra, come si presenta.
