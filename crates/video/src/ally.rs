@@ -44,9 +44,38 @@ pub struct Links {
     /// Per controllare a voce che la chiave sia quella giusta.
     pub code: String,
     pub all: Vec<Link>,
+    #[serde(flatten)]
+    pub allow: Allow,
+}
+
+/// Cosa si può fare con le altre aziende.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Allow {
     /// `tag` di chi può parlare con l'esterno. None: tutti.
     pub only: Option<Vec<String>>,
     pub files: bool,
+    /// Chiamarsi, e in chiamata mostrare lo schermo.
+    pub calls: bool,
+    /// Dare a loro il controllo di un nostro computer.
+    pub control: bool,
+}
+
+/// Una regola da accendere o spegnere, col suo testo.
+type Switch = (&'static str, fn(&mut Allow) -> &mut bool);
+
+impl Allow {
+    pub const RULES: [Switch; 3] = [
+        ("Scambiarsi file", |a| &mut a.files),
+        ("Chiamarsi e mostrarsi lo schermo", |a| &mut a.calls),
+        ("Far controllare a loro un nostro computer", |a| &mut a.control),
+    ];
+}
+
+impl Default for Allow {
+    fn default() -> Self {
+        Allow { only: None, files: true, calls: true, control: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,10 +100,9 @@ pub enum Deal {
     Remove {
         host: String,
     },
-    /// Chi può parlare con l'esterno, e se può mandare file.
+    /// Chi può parlare con l'esterno, e cosa può fare.
     Allow {
-        only: Option<Vec<String>>,
-        files: bool,
+        allow: Allow,
     },
 }
 

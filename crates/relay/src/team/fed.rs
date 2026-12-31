@@ -35,15 +35,20 @@ const NOBODY: &str = "a questo indirizzo non c'è nessuno con cui puoi parlare";
 #[serde(default)]
 pub struct Fed {
     /// L'organizzazione che si collega: una sola per server.
-    org: String,
+    pub(super) org: String,
     allies: Vec<Ally>,
     far: Vec<Far>,
     bonds: Vec<Pair>,
-    only: Option<Vec<String>>,
-    no_files: bool,
+    pub(super) allow: Allow,
+    /// Chiamate in arrivo da altre aziende.
+    #[serde(skip)]
+    pub(super) away: Vec<away::Away>,
+    /// Sveglia chi parla con le altre aziende.
+    #[serde(skip)]
+    pub(super) nudge: Arc<tokio::sync::Notify>,
     /// Il nostro indirizzo; vuoto se la federazione è spenta.
     #[serde(skip)]
-    here: String,
+    pub(super) here: String,
     #[serde(skip)]
     code: String,
     #[serde(skip)]
@@ -51,10 +56,10 @@ pub struct Fed {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Ally {
-    host: String,
-    url: String,
-    name: String,
+pub(super) struct Ally {
+    pub(super) host: String,
+    pub(super) url: String,
+    pub(super) name: String,
     key: String,
     /// La sua regola per la cifratura, e il file più grande che accetta.
     #[serde(default)]
@@ -81,9 +86,9 @@ struct Ally {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Far {
-    host: String,
-    tag: String,
+pub(super) struct Far {
+    pub(super) host: String,
+    pub(super) tag: String,
     name: String,
     handle: String,
     key: String,
@@ -129,6 +134,10 @@ enum Item {
     },
     Find {
         handle: String,
+    },
+    /// Tutte le chiamate che aspettano qualcuno di voi.
+    Rings {
+        list: Vec<away::Ring>,
     },
     /// Non siamo più collegati.
     Bye,
@@ -290,14 +299,28 @@ impl Mind {
 
     /// Una richiesta firmata. `body` è l'impronta di quello che si manda.
     fn post(&self, a: &Ally, from: &str, path: &str, body: &str) -> reqwest::RequestBuilder {
+        let r = self.http.post(format!("{}{path}", a.url));
+        self.sign(a, from, path, body).into_iter().fold(r, |r, (k, v)| r.header(k, v))
+    }
+
+    pub(super) fn sign(&self, a: &Ally, from: &str, path: &str, body: &str) -> [(&'static str, String); 4] {
         let (at, nonce) = (now(), secret());
         let sign = self.key.sign(words(&a.host, from, at, &nonce, path, body).as_bytes());
-        self.http
-            .post(format!("{}{path}", a.url))
-            .header("x-rustrovo-from", from)
-            .header("x-rustrovo-at", at.to_string())
-            .header("x-rustrovo-nonce", nonce)
-            .header("x-rustrovo-sign", B64.encode(sign))
+        [
+            ("x-rustrovo-from", from.into()),
+            ("x-rustrovo-at", at.to_string()),
+            ("x-rustrovo-nonce", nonce),
+            ("x-rustrovo-sign", B64.encode(sign)),
+        ]
+    }
+
+    /// Si collega al server di un'azienda, mai a qualcosa dentro la nostra rete.
+    pub(super) async fn reach(&self, url: &str) -> Option<tokio::net::TcpStream> {
+        let u = reqwest::Url::parse(url).ok()?;
+        let host = u.host_str()?.trim_matches(['[', ']']).to_string();
+        let all = tokio::net::lookup_host((host, u.port_or_known_default()?)).await.ok()?;
+        let all: Vec<SocketAddr> = all.filter(|a| self.private || public(a.ip())).collect();
+        tokio::net::TcpStream::connect(&all[..]).await.ok()
     }
 
     async fn hello(&self, url: &str) -> Option<Hello> {
@@ -345,7 +368,7 @@ impl Limited for reqwest::Response {
 }
 
 #[derive(Debug)]
-enum Fail {
+pub(super) enum Fail {
     /// Si riprova.
     Lost,
     /// Non ci hanno aggiunto, o ci hanno tolto.
@@ -355,7 +378,7 @@ enum Fail {
     Never(String),
 }
 
-fn fine(s: reqwest::StatusCode) -> Result<(), Fail> {
+pub(super) fn fine(s: reqwest::StatusCode) -> Result<(), Fail> {
     match s.as_u16() {
         200..300 => Ok(()),
         403 => Err(Fail::Strangers),
@@ -366,7 +389,7 @@ fn fine(s: reqwest::StatusCode) -> Result<(), Fail> {
 }
 
 impl Fed {
-    fn ally(&self, host: &str) -> Option<&Ally> {
+    pub(super) fn ally(&self, host: &str) -> Option<&Ally> {
         self.allies.iter().find(|a| a.host == host)
     }
 
@@ -386,15 +409,15 @@ impl Fed {
         })
     }
 
-    fn far(&self, tag: &str) -> Option<&Far> {
+    pub(super) fn far(&self, tag: &str) -> Option<&Far> {
         self.far.iter().find(|f| f.tag == tag)
     }
 
     fn may(&self, org: &str, tag: &str) -> bool {
-        !self.here.is_empty() && self.org == org && self.only.as_ref().is_none_or(|o| o.iter().any(|t| t == tag))
+        !self.here.is_empty() && self.org == org && self.allow.only.as_ref().is_none_or(|o| o.iter().any(|t| t == tag))
     }
 
-    fn full_name(&self, f: &Far) -> String {
+    pub(super) fn full_name(&self, f: &Far) -> String {
         match self.ally(&f.host) {
             Some(a) => format!("{} ({})", f.name, a.name),
             None => format!("{} ({})", f.name, f.host),
@@ -459,8 +482,7 @@ impl Fed {
             here: self.here.clone(),
             code: self.code.clone(),
             all: self.allies.iter().map(look).collect(),
-            only: self.only.clone(),
-            files: !self.no_files,
+            allow: self.allow.clone(),
         })
     }
 
@@ -475,6 +497,12 @@ impl Fed {
         if self.org == org {
             self.bonds.retain(|b| b.me != tag);
         }
+    }
+
+    /// Come `check`, per un collegamento che resta aperto. Con chi è arriva anche la chiave della chiamata.
+    pub(super) fn signed(&mut self, h: &HeaderMap, path: &str) -> Result<(String, String), StatusCode> {
+        let key = h.get("x-rustrovo-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+        Ok((self.check(h, path, key)?, key.into()))
     }
 
     /// Controlla la firma e che non sia già passata.
@@ -563,7 +591,7 @@ impl Inner {
             return Err("le due aziende hanno regole opposte sulla cifratura: non potete scrivervi".into());
         }
         let file = body.file().is_some();
-        if file && fed.no_files {
+        if file && !fed.allow.files {
             return Err("non si possono mandare file ad altre aziende".into());
         }
         let p = fed.bonds.iter_mut().find(|b| b.me == me && b.far == to).unwrap();
@@ -618,7 +646,7 @@ impl Inner {
             Bond::Asking if matches!(said.body, Body::Seen { .. }) => return Ok(false),
             _ => {}
         }
-        if self.fed.no_files && said.body.file().is_some() {
+        if !self.fed.allow.files && said.body.file().is_some() {
             return Err("la sua azienda non accetta file da fuori".into());
         }
         self.dirty = true;
@@ -700,6 +728,7 @@ impl Inner {
             return;
         }
         p.bond = if yes { Bond::Open } else { Bond::Blocked };
+        self.evict();
         self.dirty = true;
         self.refresh();
     }
@@ -716,6 +745,7 @@ impl Inner {
 
     fn silent(&mut self, host: &str) {
         self.fed.far.iter_mut().filter(|f| f.host == host).for_each(|f| f.online = false);
+        self.fed.away.retain(|a| a.host() != host);
     }
 }
 
@@ -763,7 +793,7 @@ pub async fn file(
     let host = {
         let mut i = app.team.inner.lock().unwrap();
         match i.fed.check(&headers, &format!("/federation/file/{id}"), &len.to_string()) {
-            Ok(_) if i.fed.no_files => return StatusCode::CONFLICT.into_response(),
+            Ok(_) if !i.fed.allow.files => return StatusCode::CONFLICT.into_response(),
             Ok(h) => h,
             Err(s) => return s.into_response(),
         }
@@ -819,10 +849,12 @@ impl Team {
                             });
                         }
                     }
+                    Item::Rings { list } => i.rung(host, list),
                     Item::Bye => {
                         i.silent(host);
                         let a = i.fed.ally_mut(host)?;
                         (a.on, a.both, a.why) = (false, false, "hanno interrotto il collegamento".into());
+                        i.evict();
                     }
                     Item::New => {}
                 }
@@ -903,7 +935,9 @@ impl Team {
                     let mut i = self.inner.lock().unwrap();
                     i.silent(&host);
                     let at = i.fed.allies.iter().position(|a| a.host == host);
-                    at.map(|n| (i.fed.allies.remove(n), i.fed.here.clone()))
+                    let gone = at.map(|n| (i.fed.allies.remove(n), i.fed.here.clone()));
+                    i.evict();
+                    gone
                 };
                 let Some((ally, here)) = gone else { return Err("Questa azienda non è collegata.".into()) };
                 if let Err(e) = self.post.clear(&queue(&host)).await {
@@ -918,13 +952,14 @@ impl Team {
                 });
                 Ok("Collegamento interrotto.".into())
             }
-            Deal::Allow { only, files } => {
+            Deal::Allow { allow } => {
                 let mut i = self.inner.lock().unwrap();
-                if only.as_ref().is_some_and(|o| o.len() > 5000 || o.iter().any(|t| !plain_tag(t))) {
+                if allow.only.as_ref().is_some_and(|o| o.len() > 5000 || o.iter().any(|t| !plain_tag(t))) {
                     return Err("Elenco non valido.".into());
                 }
                 i.fed.org.clone_from(&me.org);
-                (i.fed.only, i.fed.no_files) = (only, !files);
+                i.fed.allow = allow;
+                i.evict();
                 Ok("Salvato.".into())
             }
         };
@@ -994,14 +1029,20 @@ impl Team {
         let mut head: Option<(u64, Parcel)> = None;
         let mut said: HashMap<(String, String), Item> = HashMap::new();
         let (mut last, mut boot): (Option<Instant>, String) = (None, String::new());
-        let mut wait = Duration::ZERO;
+        let (mut wait, mut rung) = (Duration::ZERO, None);
+        let nudge = self.inner.lock().unwrap().fed.nudge.clone();
         loop {
             tokio::time::sleep(wait).await;
             if inbox.is_none() {
                 inbox = self.post.open(&queue(&host)).await.ok();
             }
             if head.is_none() {
-                match timeout(Duration::from_secs(1), next(&mut inbox)).await {
+                let came = tokio::select! {
+                    m = next(&mut inbox) => Ok(m),
+                    _ = nudge.notified() => Err(()),
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => Err(()),
+                };
+                match came {
                     Ok(Some((n, data))) => match parse::<Parcel>(&data) {
                         Ok(p) => head = Some((n, p)),
                         Err(_) => {
@@ -1028,7 +1069,13 @@ impl Team {
                 }
                 (ally, here, quick)
             };
-            let looks = self.inner.lock().unwrap().looks(&host);
+            let (looks, rings) = {
+                let i = self.inner.lock().unwrap();
+                (i.looks(&host), i.rings(&host))
+            };
+            if rung.as_ref() != Some(&rings) {
+                items.push(Item::Rings { list: rings.clone() });
+            }
             for (k, l) in &looks {
                 if said.get(k) != Some(l) && items.len() < MAX_ITEMS - 10 {
                     items.push(l.clone());
@@ -1118,6 +1165,7 @@ impl Team {
                 Ok(r) => {
                     last = Some(Instant::now());
                     // È ripartito: gli si ridice chi c'è.
+                    rung = (boot == r.boot).then_some(rings);
                     if boot == r.boot {
                         said.retain(|k, _| looks.contains_key(k));
                         said.extend(items.iter().filter_map(|i| match i {
@@ -1133,7 +1181,7 @@ impl Team {
                 }
                 Err(Fail::Never(_)) => wait = Duration::ZERO,
                 Err(_) => {
-                    said.clear();
+                    (rung, _) = (None, said.clear());
                     wait = (wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
                 }
             }

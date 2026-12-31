@@ -2,6 +2,7 @@
 //! Il video non passa di qui: una trasmissione del team è una stanza con nome e PIN casuali,
 //! che il server rivela solo a chi può vederla.
 
+pub(crate) mod away;
 pub(crate) mod fed;
 
 use crate::admin::{Admin, Change};
@@ -107,6 +108,8 @@ struct Session {
     web: bool,
     /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
     shot: Instant,
+    /// Il `tag` di chi è entrato da un'altra azienda.
+    outer: Option<String>,
 }
 
 /// Dove arriva la posta di una persona, anche quando non è collegata.
@@ -232,6 +235,9 @@ struct Live {
     call: bool,
     /// Riunione a cui appartiene.
     meeting: Option<String>,
+    /// Ci entrano anche persone di altre aziende, che la conoscono con questo nome.
+    away: Option<String>,
+    asked: Vec<away::Asked>,
     /// Schermo mostrato dentro una chiamata: compare solo a chi c'è.
     within: Option<u32>,
     /// È una stanza di questa chiamata.
@@ -448,6 +454,8 @@ impl Live {
             link: None,
             call: true,
             meeting,
+            away: None,
+            asked: Vec::new(),
             within: None,
             of: None,
             board: Board::default(),
@@ -463,7 +471,7 @@ impl Live {
 
     fn visible(&self, org: &str, me: &Person) -> bool {
         let chosen = match guest_of(&me.tag) {
-            Some(m) => self.meeting.as_deref() == Some(m),
+            Some(m) => self.meeting.as_deref() == Some(m) || self.away.as_deref() == Some(m),
             None => self.only.is_empty() || self.only.contains(&me.tag) || self.share.by.id == me.id,
         };
         self.live && self.org == org && chosen
@@ -516,9 +524,8 @@ impl Inner {
         }
         let Some(l) = self.shares.remove(&id) else { return };
         self.sessions.values_mut().for_each(|s| _ = s.joined.remove(&id));
-        if let Some(m) = l.meeting {
-            self.dismiss(&m);
-        }
+        l.meeting.into_iter().chain(l.away).for_each(|m| self.dismiss(&m));
+        self.fed.nudge.notify_waiters();
     }
 
     /// Manda via gli ospiti di una riunione, video compreso.
@@ -729,6 +736,7 @@ impl Inner {
             let group = self.shares[&call].share.group.clone();
             let l = Live {
                 of: Some(call),
+                away: self.shares[&call].away.clone(),
                 ..Live::call(
                     org.clone(),
                     device.clone(),
@@ -823,6 +831,14 @@ impl Inner {
         let call = match open {
             Some(l) => l.share.id,
             None => {
+                let asked = match meeting {
+                    None => self.asked(&org, &me.tag, &only),
+                    Some(_) => Ok(Vec::new()),
+                };
+                let asked = match asked {
+                    Ok(a) => a,
+                    Err(message) => return self.send(id, &Tell::Refused { message }),
+                };
                 let number = self.number();
                 let share = Share {
                     id: number,
@@ -841,7 +857,9 @@ impl Inner {
                     let with = share.by.tag.clone();
                     self.ring(&org, &others, &note, &with);
                 }
-                let live = Live::call(org, device, ticket, only, meeting, share);
+                let away = (!asked.is_empty()).then(secret);
+                let live = Live { away, asked, ..Live::call(org, device, ticket, only, meeting, share) };
+                self.fed.nudge.notify_waiters();
                 self.shares.insert(number, live);
                 number
             }
@@ -1511,8 +1529,10 @@ impl Inner {
                             people: people.collect(),
                             direct: self.direct(l),
                             rule: self.rules_direct(s, l),
+                            away: None,
                         }
                     })
+                    .chain(self.away(s))
                     .collect();
                 calls.sort_by_key(|c| c.id);
                 out.push(json(&Tell::Calls { calls }));
@@ -1618,7 +1638,20 @@ impl Inner {
                 | Ask::Point { .. }
                 | Ask::Draw { .. }
         );
-        if !allowed && self.sessions.get(&id).is_some_and(|s| guest_of(&s.me.tag).is_some()) {
+        // Chi viene da un'altra azienda può anche mostrare il suo schermo.
+        let shows = matches!(
+            ask,
+            Ask::Share { group: None, .. }
+                | Ask::End { .. }
+                | Ask::AskControl { .. }
+                | Ask::LetControl { .. }
+                | Ask::Input { .. }
+                | Ask::Recording { .. }
+                | Ask::Captions { .. }
+                | Ask::Caption { .. }
+        );
+        let guest = self.sessions.get(&id).filter(|s| guest_of(&s.me.tag).is_some());
+        if !allowed && guest.is_some_and(|s| !shows || s.outer.is_none()) {
             return;
         }
         let Some(s) = self.sessions.get(&id) else { return };
@@ -1651,9 +1684,18 @@ impl Inner {
                 if let Some(None) = room {
                     return self.send(id, &Tell::Refused { message: "questa room non c'è più".into() });
                 }
+                let away = within.and_then(|l| l.away.clone());
                 let (within, meeting, only) = match within {
                     _ if group.is_some() => (None, group, room.flatten().unwrap_or_default()),
-                    Some(l) => (Some(l.share.id), l.meeting.clone(), l.only.clone()),
+                    Some(l) => {
+                        let mut only = l.only.clone();
+                        // Chi ha chiamato vede anche quello che mostrano gli altri.
+                        if !only.is_empty() && !only.contains(&l.share.by.tag) {
+                            only.push(l.share.by.tag.clone());
+                        }
+                        (Some(l.share.id), l.meeting.clone(), only)
+                    }
+                    None if s.outer.is_some() => return,
                     None => (None, None, only),
                 };
                 let share = Share {
@@ -1686,6 +1728,8 @@ impl Inner {
                     link: None,
                     call: false,
                     meeting,
+                    away,
+                    asked: Vec::new(),
                     within,
                     of: None,
                     board: Board::default(),
@@ -1828,9 +1872,18 @@ impl Inner {
                 }
             }
             Ask::AskControl { share } if joined(&share) => {
+                if self.hands_off(me.id) {
+                    return self.notice(id, "l'altra azienda non permette il controllo da fuori");
+                }
                 for to in self.owners(share) {
                     self.send(to, &Tell::ControlAsked { share, by: me.clone() });
                 }
+            }
+            Ask::LetControl { share, people }
+                if owner(&share) && people.iter().any(|p| s.outer.is_none() && self.hands_off(*p)) =>
+            {
+                let _ = share;
+                self.notice(id, "chi amministra non permette di dare il controllo ad altre aziende");
             }
             Ask::LetControl { share, people }
                 if owner(&share)
@@ -2777,6 +2830,7 @@ impl Team {
             level,
             web,
             shot: Instant::now(),
+            outer: None,
         };
         i.sessions.insert(id, s);
         i.refresh();

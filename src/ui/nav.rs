@@ -100,7 +100,7 @@ impl App {
                 let (server, on) = (l.server.clone(), l.server == self.squad.prefs.site.server);
                 kit::tick(self.squad.label(l), on, move |a, _, _| a.go_to(&server))
             };
-            let all = self.squad.all().iter().map(one).collect();
+            let all = self.squad.homes().map(one).collect();
             mine = mine.items_center().gap_2().child(kit::choose("Server", here, all, cx));
         }
         if let Some(me) = &state.me {

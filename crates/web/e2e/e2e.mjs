@@ -1327,8 +1327,29 @@ await test("due aziende si parlano, ognuna dal suo server", async () => {
   await dario.fill("#msg", "Buongiorno a voi");
   await dario.keyboard.press("Enter");
   await anna.waitForSelector("#log >> text=Buongiorno a voi");
-  assert.equal(await anna.locator("#ring").count(), 0);
   if (shots) await anna.screenshot({ path: `${shots}/chat-fuori.png` });
+
+  // Ci si chiama: chi risponde resta sul suo server, in una scheda sua.
+  await anna.click("#ring");
+  await anna.waitForSelector("#callbar", { state: "visible" });
+  const rings = dario.locator("#calls >> text=Anna Prova (Alfa) ti sta chiamando: rispondi");
+  await dario.click("#tab-team");
+  await rings.waitFor();
+  const opened = dario.context().waitForEvent("page");
+  await rings.click();
+  const far = await opened;
+  await far.waitForSelector("#cpeople >> text=Anna Prova (Alfa)");
+  assert.equal(new URL(far.url()).port, String(two));
+  await anna.waitForSelector("#cpeople >> text=Dario Prova (Beta)");
+  await dario.waitForFunction(() => !/ti sta chiamando/.test(document.getElementById("calls").textContent));
+  await far.click("#cshow");
+  await anna.waitForSelector("#stage", { state: "visible" });
+  await anna.waitForFunction(() => document.getElementById("screen").width > 300);
+  if (shots) await far.screenshot({ path: `${shots}/chiamata-fuori.png` });
+  if (shots) await anna.screenshot({ path: `${shots}/chiamata-fuori-qui.png` });
+  await anna.click("#hangup");
+  await far.waitForSelector("text=La chiamata è finita.");
+  await far.close();
 
   // Un'azienda interrompe: subito, per tutte e due.
   await dario.click("#tab-settings");

@@ -55,6 +55,8 @@ pub struct Squad {
     told: HashSet<(String, u64, bool)>,
     /// Chiamate a cui si è detto di no.
     ignored: HashSet<u32>,
+    /// La chiamata di un'altra azienda in cui sono: da che server ci arrivo, dove, e se ci sono già entrato.
+    far: Option<(String, Rc<Lobby>, bool)>,
     /// Riunioni proposte e rimandate.
     later: HashSet<(String, u64)>,
 }
@@ -141,6 +143,7 @@ impl Squad {
             chatting: false,
             told: HashSet::new(),
             ignored: HashSet::new(),
+            far: None,
             later: HashSet::new(),
         };
         s.connect();
@@ -156,7 +159,7 @@ impl Squad {
     /// Si collega ai server in cui si è entrati, lascia gli altri, e guarda quello scelto.
     pub fn connect(&mut self) {
         let on: Vec<_> = self.prefs.sites().filter(|s| s.signed_in && !s.server.is_empty()).cloned().collect();
-        self.all.retain(|l| on.iter().any(|s| s.server == l.server));
+        self.all.retain(|l| l.away() || on.iter().any(|s| s.server == l.server));
         for s in on {
             if !self.all.iter().any(|l| l.server == s.server) {
                 let l = Lobby::start(s.server, s.device, Kind::Window, self.notify.clone());
@@ -179,6 +182,11 @@ impl Squad {
         &self.all
     }
 
+    /// I miei server, senza la chiamata di un'altra azienda.
+    pub fn homes(&self) -> impl Iterator<Item = &Rc<Lobby>> {
+        self.all.iter().filter(|l| !l.away())
+    }
+
     pub fn live(&self) -> Option<Rc<Lobby>> {
         self.all.iter().find(|l| l.calling()).or(self.lobby.as_ref()).cloned()
     }
@@ -197,7 +205,42 @@ impl Squad {
         // Chi ha risposto e poi esce non va richiamato.
         self.ignored.insert(call);
         self.all.iter().filter(|o| o.server != l.server).for_each(|o| o.hang_up());
-        l.enter(call);
+        let away = l.state().calls.into_iter().find(|c| c.id == call).and_then(|c| c.away);
+        let Some(ticket) = away else { return l.enter(call) };
+        l.hang_up();
+        self.all.retain(|l| !l.away());
+        let device = self.prefs.sites().find(|s| s.server == l.server).map(|s| s.device.clone()).unwrap_or_default();
+        let far = format!("{}/away/{ticket}", l.server.trim_end_matches('/'));
+        let far = Rc::new(Lobby::start(far, device, Kind::Window, self.notify.clone()));
+        far.tune(self.prefs.sound.clone());
+        self.all.push(far.clone());
+        self.far = Some((l.server.clone(), far, false));
+    }
+
+    /// La chiamata di un'altra azienda che è finita, o da cui sono uscito, e perché.
+    fn parted(&mut self) -> Option<(Rc<Lobby>, Option<String>)> {
+        let (home, far, inside) = self.far.as_mut()?;
+        let (s, ticket) = (far.state(), far.server.rsplit('/').next().unwrap_or_default());
+        *inside |= s.call.is_some();
+        let there = self.all.iter().find(|l| l.server == *home).is_some_and(|l| {
+            let s = l.state();
+            s.phase != Phase::Online || s.calls.iter().any(|c| c.away.as_deref() == Some(ticket))
+        });
+        let why = match &s.phase {
+            Phase::Denied(e) | Phase::Cut(e) => Some(e.clone()),
+            _ => None,
+        };
+        let left = *inside && s.call.is_none();
+        let replaced = !self.all.iter().any(|l| l.server == far.server);
+        if there && !left && !replaced && why.is_none() {
+            return None;
+        }
+        let far = self.far.take()?.1;
+        self.all.retain(|l| l.server != far.server);
+        self.seen.remove(&far.server);
+        self.casting.take_if(|c| c.server == far.server);
+        self.asked.take_if(|a| a.2.server == far.server);
+        Some((far, why))
     }
 
     /// Chiama, uscendo prima dalle chiamate degli altri server.
@@ -216,12 +259,12 @@ impl Squad {
 
     /// Il nome del server, da mettere accanto alle chat. Vuoto se ce n'è uno solo.
     pub fn label(&self, l: &Lobby) -> String {
-        if self.prefs.sites().count() < 2 {
+        if l.away() || self.prefs.sites().count() < 2 {
             return String::new();
         }
         let team = l.state().team;
         // Due server con lo stesso nome si distinguono dall'indirizzo.
-        let twin = self.all.iter().any(|o| o.server != l.server && o.state().team == team);
+        let twin = self.homes().any(|o| o.server != l.server && o.state().team == team);
         if team.is_empty() || twin {
             l.server.split("://").last().unwrap_or_default().into()
         } else {
@@ -351,6 +394,17 @@ impl App {
         }
         *self.squad.own.lock().unwrap() = (own, focused);
 
+        let showing = self.squad.casting.as_ref().map(|l| l.server.clone());
+        if let Some((far, why)) = self.squad.parted() {
+            self.wall.leave(&far.server);
+            if let (Page::Cast(v), true) = (&self.page, showing.is_some_and(|s| s == far.server)) {
+                if v.team.is_some() {
+                    v.caster.remote().stop();
+                }
+            }
+            self.notice = why.or(self.notice.take());
+        }
+
         let all = self.squad.all.clone();
         let (mut front, mut ended, mut asks) = (false, false, 0);
         for l in &all {
@@ -437,7 +491,7 @@ impl App {
             w.request_attention();
         }
         // Un messaggio di un server che non si sta guardando altrimenti passerebbe inosservato.
-        if !focused || bell || !here && self.squad.all.len() > 1 {
+        if !focused || bell || !here && self.squad.homes().count() > 1 {
             let label = self.squad.label(l);
             let named = |(t, n)| (if label.is_empty() { t } else { format!("{t} · {label}") }, n);
             let notes = self.squad.prefs.hush(notes).into_iter().map(named);
@@ -751,7 +805,7 @@ impl App {
     /// I server in cui si è entrati, per passare da uno all'altro.
     fn servers(&mut self, cx: &mut Cx) -> Div {
         let mut all = row();
-        let mut sites = self.squad.all.clone();
+        let mut sites: Vec<_> = self.squad.homes().cloned().collect();
         sites.sort_by(|a, b| a.server.cmp(&b.server));
         for l in sites.iter().filter(|_| sites.len() > 1) {
             let mut name = self.squad.label(l);

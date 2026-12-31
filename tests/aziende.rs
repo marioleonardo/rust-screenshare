@@ -57,12 +57,40 @@ fn due_aziende_dall_app() {
         _ => None,
     }));
     assert_eq!((text.as_str(), anna.name.as_str()), ("Buongiorno da Alfa", "Anna Prova (Alfa)"));
-    let (id, to) = ("f1".to_string(), anna.tag);
+    let (id, to) = ("f1".to_string(), anna.tag.clone());
     rt.block_on(say(&mut fabio, Ask::Say { id, to, body: Body::text("Buongiorno a voi") }));
     h.sees("Buongiorno a voi");
     h.gone("Non ha ancora accettato. Puoi scrivere al massimo 3 messaggi.");
-    assert!(!h.has("Chiama"));
     h.shot("chat-fuori");
+
+    // Mi chiama dal suo server: rispondo passando dal mio.
+    let ring = |to: &str| Ask::Call { title: "Punto".into(), only: vec![to.into()], meeting: None };
+    let called = |t| if let Tell::Called { share } = t { Some(share) } else { None };
+    rt.block_on(say(&mut fabio, ring(&anna.tag)));
+    let call = rt.block_on(hear(&mut fabio, called));
+    h.sees("Fabio Prova (Beta) ti sta chiamando");
+    h.shot("squilla-fuori");
+    h.click("Rispondi");
+    rt.block_on(hear(&mut fabio, |t| match t {
+        Tell::Calls { calls } => {
+            calls.iter().any(|c| c.people.iter().any(|p| p.name == "Anna Prova (Alfa)")).then_some(())
+        }
+        _ => None,
+    }));
+    h.sees("Esci dalla chiamata");
+    h.gone("Fabio Prova (Beta) ti sta chiamando");
+    h.shot("chiamata-fuori");
+    rt.block_on(say(&mut fabio, Ask::Leave { share: call }));
+    h.gone("Esci dalla chiamata");
+
+    // E lo chiamo io.
+    h.click("Chiama");
+    let away = rt.block_on(hear(&mut fabio, |t| match t {
+        Tell::Calls { calls } => calls.into_iter().find_map(|c| c.away),
+        _ => None,
+    }));
+    assert_eq!(away.len(), 32);
+    h.click("Esci dalla chiamata");
 
     // Bloccare e tornare indietro.
     h.click("Altro");

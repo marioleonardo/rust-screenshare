@@ -312,6 +312,11 @@ impl Shared {
     }
 }
 
+/// L'indirizzo è quello del proprio server, che fa da tramite.
+fn away(server: &str) -> bool {
+    server.contains("/away/")
+}
+
 pub struct Lobby {
     shared: Arc<Shared>,
     tx: UnboundedSender<Cmd>,
@@ -357,6 +362,11 @@ impl Lobby {
             }
         });
         Lobby { shared, tx, thread: Some(thread), server }
+    }
+
+    /// Una chiamata di un'altra azienda: finisce con lei.
+    pub fn away(&self) -> bool {
+        away(&self.server)
     }
 
     pub fn state(&self) -> State {
@@ -915,14 +925,14 @@ async fn connected(
     own: &mut UnboundedReceiver<Cmd>,
 ) -> Phase {
     let offline = Phase::Offline;
-    if !tokens.as_ref().is_some_and(Tokens::fresh) {
+    let away = away(server);
+    if !away && !tokens.as_ref().is_some_and(Tokens::fresh) {
         *tokens = match login::refresh(server).await {
             Ok(t) => Some(t),
             Err(Failure::Login) => return Phase::Login,
             Err(Failure::Retry(e)) => return offline(e),
         };
     }
-    let t = tokens.clone().unwrap();
     let url = match login::base(server) {
         Ok(b) => format!("ws{}/team", b.trim_start_matches("http")),
         Err(e) => return offline(e),
@@ -931,18 +941,27 @@ async fn connected(
         Ok(ws) => ws,
         Err(e) => return offline(e),
     };
-    let hello = Ask::Hello {
-        version: TEAM_VERSION,
-        level: LEVEL,
-        id_token: t.id,
-        access_token: t.access,
-        device: device.into(),
-        kind,
-        name: login::computer(),
-        web: false,
+    let mut joined: Vec<Message> = match tokens.clone().filter(|_| !away) {
+        Some(t) => {
+            let hello = Ask::Hello {
+                version: TEAM_VERSION,
+                level: LEVEL,
+                id_token: t.id,
+                access_token: t.access,
+                device: device.into(),
+                kind,
+                name: login::computer(),
+                web: false,
+            };
+            vec![Message::text(json(&hello)), Message::text(json(&Ask::Inbox { keeps: true }))]
+        }
+        // Chi sono lo dice il mio server.
+        None => {
+            let (name, meeting, pin) = Default::default();
+            let hello = Ask::Guest { version: TEAM_VERSION, level: LEVEL, name, meeting, pin, device: device.into() };
+            vec![Message::text(json(&hello))]
+        }
     };
-    let inbox = Ask::Inbox { keeps: true };
-    let mut joined: Vec<Message> = vec![Message::text(json(&hello)), Message::text(json(&inbox))];
     let (all, mic) = (shared.joined.lock().unwrap().clone(), shared.state.lock().unwrap().mic);
     joined.extend(all.iter().map(|s| Message::text(json(&Ask::Join { share: *s }))));
     joined.extend(mic.map(|share| Message::text(json(&Ask::Mic { share, on: true }))));
@@ -1316,7 +1335,7 @@ fn news(shared: &Shared, m: Tell) {
     shared.update(|s| match m {
         Tell::Welcome { me, team, level, app } => {
             let mut book = shared.book.lock().unwrap();
-            if book.as_ref().is_none_or(|b| b.me.tag != me.tag) {
+            if !away(&shared.server) && book.as_ref().is_none_or(|b| b.me.tag != me.tag) {
                 let who = Contact { tag: me.tag.clone(), name: me.name.clone() };
                 *book = Some(Book::open(&shared.server, who, shared.kind == Kind::Agent));
             }

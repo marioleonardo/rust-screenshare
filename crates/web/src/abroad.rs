@@ -5,7 +5,7 @@ use crate::people::{cleaned, field, row};
 use crate::setup::check;
 use crate::team::ask;
 use std::cell::RefCell;
-use video::ally::{address, Bond, Deal, Link, Links, Outside, FIRST};
+use video::ally::{address, Allow, Bond, Deal, Link, Links, Outside, FIRST};
 use video::chat::Contact;
 use video::team::Ask;
 use web_sys::{Element, HtmlElement};
@@ -131,27 +131,36 @@ pub fn draw(k: &Links, me: &str, contacts: Vec<Contact>) -> Vec<Element> {
         deal(Deal::Add { host: value("s-ally"), name: value("s-allyname") })
     })]));
     out.push(label("Chi può parlare con l'esterno"));
-    let (files, me) = (k.files, me.to_string());
-    out.push(check("Tutti", k.only.is_none(), move |on| {
-        deal(Deal::Allow { only: (!on).then(|| vec![me.clone()]), files })
+    let (allow, me) = (k.allow.clone(), me.to_string());
+    let rest = allow.clone();
+    out.push(check("Tutti", allow.only.is_none(), move |on| {
+        let only = (!on).then(|| vec![me.clone()]);
+        deal(Deal::Allow { allow: Allow { only, ..rest.clone() } })
     }));
-    if let Some(some) = &k.only {
+    if let Some(some) = &allow.only {
         out.push(row(contacts.into_iter().map(|p| {
-            let (on, some) = (some.contains(&p.tag), some.clone());
+            let (on, some, rest) = (some.contains(&p.tag), some.clone(), allow.clone());
             let b = button("", &p.name, move || {
                 let mut some = some.clone();
                 match on {
                     true => some.retain(|t| *t != p.tag),
                     false => some.push(p.tag.clone()),
                 }
-                deal(Deal::Allow { only: Some(some), files });
+                deal(Deal::Allow { allow: Allow { only: Some(some), ..rest.clone() } });
             });
             let _ = b.set_attribute("aria-pressed", if on { "true" } else { "false" });
             b
         })));
     }
-    let only = k.only.clone();
-    out.push(check("Possono scambiarsi file", files, move |on| deal(Deal::Allow { only: only.clone(), files: on })));
+    out.push(label("Cosa si può fare insieme"));
+    for (label, get) in Allow::RULES {
+        let rest = allow.clone();
+        out.push(check(label, *get(&mut allow.clone()), move |on| {
+            let mut allow = rest.clone();
+            *get(&mut allow) = on;
+            deal(Deal::Allow { allow });
+        }));
+    }
     out.push(hint("Per i dati personali scambiati tra aziende sentite chi segue la vostra parte legale."));
     cleaned();
     out

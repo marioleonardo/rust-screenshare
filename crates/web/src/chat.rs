@@ -1436,9 +1436,9 @@ fn header(w: &str) {
     {
         all.push(button("small", "Copia link", move || drop(window().navigator().clipboard().write_text(&url))));
     }
-    // Con un'altra azienda per ora ci si scrive.
+    // Con un'altra azienda ci si chiama dopo essersi accettati.
     let outside = office.outsider(w);
-    if !myself && !shut && outside.is_none() {
+    if !myself && !shut && outside.is_none_or(|o| o.bond == video::ally::Bond::Open) {
         all.push(ring);
     }
     let more = tool(Icon::More, "Altro", move || set(|c| c.head = !head));

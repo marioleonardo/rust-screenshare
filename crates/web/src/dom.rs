@@ -1,5 +1,6 @@
 //! Scorciatoie per il DOM e per il WebSocket.
 
+use std::cell::RefCell;
 use video::proto::{Msg, Role};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -169,6 +170,15 @@ pub enum Raw {
     Closed,
 }
 
+thread_local! {
+    /// In una chiamata di un'altra azienda si passa da qui.
+    static THROUGH: RefCell<String> = RefCell::default();
+}
+
+pub fn through(path: String) {
+    THROUGH.set(path);
+}
+
 impl Socket {
     pub fn open(hello: Msg, mut f: impl FnMut(Event) + Clone + 'static) -> Socket {
         let query = if matches!(hello, Msg::Hello { role: Role::Publisher, .. }) { "?role=publisher" } else { "" };
@@ -187,7 +197,9 @@ impl Socket {
     pub fn raw(path: &str, hello: String, mut f: impl FnMut(Raw) + Clone + 'static) -> Socket {
         let l = window().location();
         let scheme = if l.protocol().unwrap() == "https:" { "wss" } else { "ws" };
-        let ws = WebSocket::new(&format!("{scheme}://{}{path}", l.host().unwrap())).unwrap();
+        let ws =
+            WebSocket::new(&format!("{scheme}://{}{}{path}", l.host().unwrap(), THROUGH.with_borrow(String::clone)))
+                .unwrap();
         ws.set_binary_type(BinaryType::Arraybuffer);
         let w = ws.clone();
         let open = Closure::<dyn FnMut(JsValue)>::new(move |_| {
