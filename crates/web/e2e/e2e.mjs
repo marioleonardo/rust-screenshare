@@ -732,7 +732,7 @@ await test("la stessa persona da due browser, e uno si scollega", async () => {
   await one.click("#ring");
   await bruno.click("text=ti sta chiamando: rispondi");
   assert.equal(await one.getAttribute("#chear", "aria-pressed"), "true");
-  await two.click("text=/Entra: /");
+  await two.click("text=/Entra anche da qui: /");
   await two.waitForSelector("#twin:not([hidden])");
   assert.equal(await two.getAttribute("#chear", "aria-pressed"), "false");
   // Un posto per ognuno, col nome del dispositivo.
@@ -847,7 +847,7 @@ await test("sfondo sfocato, registrazione, telefono e file grandi", async () => 
   // Sopra i 20 MB, e il limite lo dice il server.
   await anna.click("#tab-chat");
   await bruno.click("#tab-chat");
-  await bruno.click('#talks button:has-text("Anna Prova")');
+  for (const p of [anna, bruno]) await p.click('#talks button:has-text("Tutto il team")');
   const heavy = join(tmpdir(), "grande.bin");
   writeFileSync(heavy, Buffer.alloc(30 << 20, 7));
   await anna.setInputFiles("#file", heavy);
@@ -856,6 +856,7 @@ await test("sfondo sfocato, registrazione, telefono e file grandi", async () => 
   writeFileSync(heavy, Buffer.alloc((100 << 20) + 1));
   await anna.setInputFiles("#file", heavy);
   await anna.waitForSelector("text=/file fino a 100 MB/");
+  for (const p of [anna, bruno]) await p.click("#hangup");
   for (const p of [anna, bruno]) await p.close();
 });
 await test("webcam, lavagna e stanze separate", async () => {
