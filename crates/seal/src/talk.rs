@@ -77,6 +77,8 @@ pub struct Message {
     pub mine: bool,
     /// È passato cifrato.
     pub sealed: bool,
+    /// Arrivato dal server, anche se risulta mio: qui non l'ha scritto nessuno.
+    pub far: bool,
     pub tick: Tick,
     pub error: Option<String>,
     /// Cosa dice, se è un vocale già trascritto.
@@ -147,11 +149,26 @@ impl Message {
 #[serde(tag = "t", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)] // si scrive e si legge una riga alla volta
 pub enum Line {
-    Said { said: Said },
-    Sent { id: String, at: u64 },
-    Path { id: String, path: PathBuf },
-    Read { at: u64 },
-    Heard { id: String, text: String },
+    Said {
+        said: Said,
+        #[serde(default)]
+        far: bool,
+    },
+    Sent {
+        id: String,
+        at: u64,
+    },
+    Path {
+        id: String,
+        path: PathBuf,
+    },
+    Read {
+        at: u64,
+    },
+    Heard {
+        id: String,
+        text: String,
+    },
 }
 
 /// Cosa si guarda di una conversazione.
@@ -315,11 +332,11 @@ impl Thread {
                 }
             }
             Line::Read { at } => self.read = self.read.max(at),
-            Line::Said { said } => self.said(me, ring, said),
+            Line::Said { said, far } => self.said(me, ring, said, far),
         }
     }
 
-    fn said(&mut self, me: &str, ring: &Ring, said: Said) {
+    fn said(&mut self, me: &str, ring: &Ring, said: Said, far: bool) {
         let sealed = matches!(said.body, Body::Sealed(_));
         let (body, locked) = match ring.unwrap(&said) {
             Ok(b) => (b, None),
@@ -361,6 +378,7 @@ impl Thread {
             content,
             mine,
             sealed,
+            far,
             tick: Tick::Waiting,
             error: None,
             heard: None,
@@ -407,6 +425,11 @@ fn touch(m: &mut Message, said: &Said, body: &Body) {
     let who = &said.from.tag;
     let his = *who == m.from.tag;
     if m.content == Content::Gone {
+        return;
+    }
+    // Il server può scrivere in chiaro quello che vuole: non deve cambiare quello che era cifrato.
+    let open = !matches!(said.body, Body::Sealed(_));
+    if m.sealed && open && matches!(body, Body::Edit { .. } | Body::React { .. } | Body::Vote { .. }) {
         return;
     }
     match body {
@@ -499,13 +522,14 @@ pub fn size(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use video::chat::{Card, Office};
 
     fn who(tag: &str) -> Contact {
         Contact { tag: tag.into(), name: tag.to_uppercase() }
     }
 
     fn line(id: &str, from: &str, at: u64, body: Body) -> Line {
-        Line::Said { said: Said { id: id.into(), from: who(from), to: "io".into(), at, body } }
+        Line::Said { said: Said { id: id.into(), from: who(from), to: "io".into(), at, body }, far: true }
     }
 
     #[test]
@@ -584,5 +608,32 @@ mod tests {
         t.apply("io", &ring, line("2", "a", 1, Body::Sealed(video::chat::Sealed { letter: false, ..s })));
         assert!(matches!(&t.messages[..], [Message { content: Content::Locked(_), sealed: true, .. }]));
         assert_eq!(t.unread(), 1);
+    }
+
+    #[test]
+    fn in_chiaro_non_si_tocca_un_messaggio_cifrato() {
+        let key = |tag: &str| {
+            let mut r = Ring::new(tag);
+            r.unlock(&crate::new_code());
+            r
+        };
+        let (mut a, mut b) = (key("a"), key("io"));
+        let card = |r: &Ring, tag: &str| Card { tag: tag.into(), key: r.public().unwrap(), ..Card::default() };
+        let o = Office { cards: vec![card(&a, "a"), card(&b, "io")], ..Office::default() };
+        a.learn(&o);
+        b.learn(&o);
+        let mut t = Thread::default();
+        let wrap = |id: &str, b: Body| a.wrap(&o, "io", id, &b).unwrap();
+        t.apply("io", &b, line("1", "a", 1, wrap("1", Body::text("vero"))));
+        let edit = |s: &str| Body::Edit { to: "1".into(), text: s.into() };
+        t.apply("io", &b, line("2", "a", 2, edit("falso")));
+        t.apply("io", &b, line("3", "a", 3, Body::React { to: "1".into(), emoji: "👍".into() }));
+        assert_eq!((&t.messages[0].content, t.messages[0].reactions.len()), (&Content::Text("vero".into()), 0));
+        t.apply("io", &b, line("4", "a", 4, wrap("4", edit("corretto"))));
+        assert_eq!(t.messages[0].content, Content::Text("corretto".into()));
+        // Anche con la cifratura spenta la risposta a un messaggio cifrato resta cifrata.
+        let r = Body::React { to: "1".into(), emoji: "👍".into() };
+        assert!(matches!(b.dress(&o, Some(&t), "a", "5", &r), Ok(Body::Sealed(_))));
+        assert_eq!(b.dress(&o, None, "a", "5", &r), Ok(r));
     }
 }

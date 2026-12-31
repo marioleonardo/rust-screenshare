@@ -6,6 +6,9 @@ static FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/files.rs"))
 const MISSING: &str = "<!doctype html><meta charset=utf-8><title>Relay</title>\
 <p>Il relay funziona, ma la pagina web non è inclusa: esegui <code>scripts/web.sh</code> e ricompila.";
 
+/// Nella pagina girano solo i nostri file: un testo o un nome non può diventare codice.
+const RULES: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 pub async fn file(uri: Uri) -> Response {
     let path = match uri.path().trim_start_matches('/') {
         "" => "index.html",
@@ -33,6 +36,8 @@ pub async fn file(uri: Uri) -> Response {
         (header::CACHE_CONTROL, "no-cache"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "same-origin"),
+        (header::CONTENT_SECURITY_POLICY, RULES),
     ];
     (headers, *data).into_response()
 }

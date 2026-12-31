@@ -142,7 +142,7 @@ pub fn stop() {
     drop(CASTER.take());
 }
 
-/// I timer della pagina rallentano quando è in secondo piano; quelli di un worker no.
+/// Il tempo tra un'immagine e l'altra, anche con la pagina in secondo piano.
 struct Clock {
     worker: Worker,
     _keep: Closure<dyn FnMut()>,
@@ -150,10 +150,7 @@ struct Clock {
 
 impl Clock {
     fn new(fps: u32) -> Result<Self, JsValue> {
-        let code = format!("setInterval(()=>postMessage(0),{})", 1000 / fps);
-        let blob = web_sys::Blob::new_with_str_sequence(&js_sys::Array::of1(&code.into()))?;
-        let url = web_sys::Url::create_object_url_with_blob(&blob)?;
-        let worker = Worker::new(&url)?;
+        let worker = Worker::new("tick.js")?;
         let tick = Closure::<dyn FnMut()>::new(|| {
             CASTER.with_borrow_mut(|c| {
                 if let Some(c) = c {
@@ -164,6 +161,7 @@ impl Clock {
             });
         });
         worker.set_onmessage(Some(tick.as_ref().unchecked_ref()));
+        worker.post_message(&(1000 / fps).into())?;
         Ok(Self { worker, _keep: tick })
     }
 }

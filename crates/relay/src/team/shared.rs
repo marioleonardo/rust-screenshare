@@ -7,7 +7,8 @@ use video::ally::{Bond, Outside};
 
 /// Quante room di un'altra azienda si tengono.
 const MAX_COPIES: usize = 200;
-const MAX_OUT: usize = 5000;
+/// Uscite da raccontare a ogni azienda: oltre, si perdono le più vecchie.
+const MAX_OUT: usize = 1000;
 
 /// Una nostra room, come la vede l'altra azienda.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,7 +40,7 @@ pub struct Seats {
 /// Una persona di qui uscita da una room di un'altra azienda, finché l'altra non lo sa.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Left {
-    host: String,
+    pub(super) host: String,
     room: String,
     tag: String,
     at: u64,
@@ -64,7 +65,11 @@ impl Circle {
 impl Fed {
     pub(super) fn leave(&mut self, host: &str, room: &str, tag: &str) {
         self.left.retain(|l| l.host != host || l.room != room || l.tag != tag);
-        if self.left.len() < MAX_OUT {
+        if self.left.iter().filter(|l| l.host == host).count() >= MAX_OUT {
+            let first = self.left.iter().position(|l| l.host == host);
+            first.into_iter().for_each(|n| drop(self.left.remove(n)));
+        }
+        {
             let at = self.left.iter().map(|l| l.at + 1).max().unwrap_or(0).max(now());
             self.left.push(Left { host: host.into(), room: room.into(), tag: tag.into(), at });
         }
@@ -163,7 +168,7 @@ impl Inner {
         self.fed.left.retain(|l| l.host != host || l.room != r.id || l.at > r.heard);
         let led = members.contains(&r.by);
         let mut inside = 0;
-        for t in r.yours.into_iter().filter(|t| t.len() == 24) {
+        for t in r.yours.into_iter().filter(|t| fed::plain_tag(t)) {
             let was = at.is_some_and(|n| self.circles[n].group.members.contains(&t));
             let bond = self.fed.bond(&t, &r.by);
             // La prima volta ci mette solo chi si è accettato.
@@ -191,7 +196,7 @@ impl Inner {
         } else {
             self.dirty |= old.is_some();
         }
-        if old.is_some() {
+        if old.is_some() || inside == 0 {
             self.evict();
         }
     }
@@ -264,6 +269,7 @@ impl Inner {
         self.dirty |= circles.len() != before;
         let hosts: HashSet<String> = fed.hosts().collect();
         fed.left.retain(|l| hosts.contains(&l.host));
+        fed.prune(circles.iter().flat_map(|c| &c.group.members));
         (self.circles, self.fed) = (circles, fed);
     }
 

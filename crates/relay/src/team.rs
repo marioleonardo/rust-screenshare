@@ -43,6 +43,8 @@ const VOICE_QUEUE: usize = 25;
 const MAX_SHARES: usize = 4;
 const MESSAGES_PER_SECOND: u32 = 400;
 /// Per i messaggi che costano a tutti gli altri: elenchi da rimandare, domande, disegni.
+/// Indirizzi di fuori che una persona può invitare in un giorno.
+const MAX_INVITES: usize = 200;
 const COSTLY_PER_SECOND: f32 = 10.0;
 const COSTLY_BURST: f32 = 30.0;
 const MAX_SESSIONS: usize = 8;
@@ -289,6 +291,8 @@ enum Way {
 
 #[derive(Default)]
 struct Inner {
+    /// Inviti per posta mandati oggi da ognuno.
+    invited: HashMap<(String, String), (u64, usize)>,
     /// Dove si scopre il proprio indirizzo; `None` se il collegamento diretto è spento.
     stun: Option<Vec<String>>,
     next: u64,
@@ -393,6 +397,9 @@ fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().into()
 }
 
+/// Le caselle delle altre aziende cominciano così.
+pub const OUTSIDE: &str = "fuori.";
+
 /// Dieci lettere: indovinarlo a caso non è pratico, e i tentativi sono contati.
 fn new_code() -> String {
     let c: String = (0..10).map(|_| rand::random_range(b'a'..=b'z') as char).collect();
@@ -433,7 +440,12 @@ fn proper(said: &String, body: &Body) -> Result<(), String> {
         Body::New => false,
         Body::Vote { to, picks } => id_ok(to) && picks.len() <= 10,
         Body::Sealed(s) => {
-            !s.to.is_empty() && s.to.len() <= 2000 && s.about.iter().all(id_ok) && s.file.iter().all(|f| f.len() == 32)
+            let long: usize = s.to.iter().map(|(t, k)| t.len() + k.len()).sum();
+            s.data.len() + s.key.len() + s.sign.len() + long <= video::team::MAX_TEXT
+                && !s.to.is_empty()
+                && s.to.len() <= 2000
+                && s.about.iter().all(id_ok)
+                && s.file.iter().all(|f| f.len() == 32)
         }
     };
     if !fine || !id_ok(said) {
@@ -479,12 +491,21 @@ impl Live {
         }
     }
 
-    fn visible(&self, org: &str, me: &Person) -> bool {
+    fn admits(&self, org: &str, me: &Person) -> bool {
         let chosen = match guest_of(&me.tag) {
             Some(m) => self.meeting.as_deref() == Some(m) || self.away.as_deref() == Some(m),
-            None => self.only.is_empty() || self.only.contains(&me.tag) || self.share.by.id == me.id,
+            // In una room o in una riunione conta solo chi ne fa parte adesso, anche se ha cominciato lui.
+            None => {
+                self.only.is_empty()
+                    || self.only.contains(&me.tag)
+                    || self.meeting.is_none() && self.share.by.id == me.id
+            }
         };
-        self.live && self.org == org && chosen
+        self.org == org && chosen
+    }
+
+    fn visible(&self, org: &str, me: &Person) -> bool {
+        self.live && self.admits(org, me)
     }
 
     fn owned(&self, s: &Session) -> bool {
@@ -647,7 +668,11 @@ impl Inner {
         let found = all.filter_map(|(n, s)| Some((*n, guest_of(&s.me.tag)?.to_string(), s.device.clone())));
         for (n, room, device) in found.collect::<Vec<_>>() {
             if self.hosts(id, &room) {
-                self.met.insert((room, device), false);
+                self.met.insert((room.clone(), device), false);
+                // Cambiando browser sarebbe di nuovo uno qualunque: da adesso si bussa.
+                let door = self.circles.iter_mut().find(|c| c.group.id == room).and_then(|c| c.group.door.as_mut());
+                door.into_iter().for_each(|d| d.ask = true);
+                self.dirty = true;
                 self.tickets.retain(|_, t| t.org != org || t.me.id != person);
                 self.forget(n);
                 self.refresh();
@@ -827,11 +852,7 @@ impl Inner {
                 let Some(p) = self.meetings.iter().filter(|p| p.meeting.id == *m).find(inside) else {
                     return self.send(id, &Tell::Refused { message: "questa riunione non c'è più".into() });
                 };
-                let mut only = p.meeting.invited.clone();
-                if !only.is_empty() {
-                    only.push(p.meeting.by.tag.clone());
-                }
-                (p.meeting.title.clone(), only)
+                (p.meeting.title.clone(), p.meeting.only())
             }
         };
         let open = self
@@ -1172,15 +1193,24 @@ impl Inner {
                 let used = if back { at / 1000 } else { old.used };
                 Door { code, used, once: new.once && !(back && new.end() < at / 1000), ..new }
             });
+            let gone = c.group.members.iter().any(|m| !members.contains(m));
+            if let Some(d) = c.group.door.as_mut().filter(|_| gone) {
+                // Chi è stato tolto conosce il codice.
+                d.code = new_code();
+            }
             c.since.retain(|t, _| members.contains(t));
             members.iter().for_each(|m| _ = c.since.entry(m.clone()).or_insert(at));
             (c.group.name, c.group.members) = (name, members);
             c.group.direct = g.direct.or(c.group.direct);
+            let moved = gone && c.group.door.is_some();
             if out {
                 self.close_room(&g.id);
             }
             self.align(&g.id);
             self.evict();
+            if moved {
+                self.notice(id, "Chi hai tolto conosceva il link: ora ce n'è uno nuovo.");
+            }
         }
         self.dirty = true;
         self.refresh();
@@ -1194,6 +1224,9 @@ impl Inner {
             let open = g.members.is_empty();
             if let Some(h) = c.host.as_ref().filter(|_| g.members.iter().any(|m| m == gone)) {
                 self.fed.leave(h, &g.id, gone);
+            }
+            if let Some(d) = g.door.as_mut().filter(|_| g.members.iter().any(|m| m == gone)) {
+                d.code = new_code();
             }
             g.members.retain(|m| m != gone);
             c.since.remove(gone);
@@ -1362,8 +1395,13 @@ impl Inner {
             }
             // Chi non si vede da un mese potrebbe non essere più nel team.
             let on = h.devices.iter().filter(|d| today.saturating_sub(d.seen) < 30 * DAY);
-            let bell = |p: &Push| Bell { to: p.clone(), note: p.show.dress(note.clone()), with: with.into() };
-            self.bells.extend(on.filter_map(|d| d.push.as_ref()).map(bell));
+            let bell = |d: &Plugged| {
+                let p = d.push.as_ref()?;
+                // Dopo un po' che non si vede, si dice solo che c'è qualcosa.
+                let show = if today.saturating_sub(d.seen) < 3 * DAY { p.show } else { video::look::Show::Nothing };
+                Some(Bell { to: p.clone(), note: show.dress(note.clone()), with: with.into() })
+            };
+            self.bells.extend(on.filter_map(bell));
         }
         let many = self.bells.len().saturating_sub(MAX_BELLS);
         self.bells.drain(..many);
@@ -1407,11 +1445,14 @@ impl Inner {
         }
     }
 
-    /// Chi non fa più parte del team non riceve più avvisi.
+    /// Chi non fa più parte del team non riceve più avvisi, e non scrive più nemmeno in ritardo.
     fn silence(&mut self, org: &str, tag: &str) {
         for h in self.homes.iter_mut().filter(|h| h.org == org && h.tag == tag) {
             h.devices.iter_mut().for_each(|d| d.push = None);
+            // Se torna, la dice di nuovo entrando.
+            h.email = None;
         }
+        self.later.retain(|p| p.org != org || p.said.from.tag != tag);
         self.dirty = true;
     }
 
@@ -1439,6 +1480,16 @@ impl Inner {
         }
     }
 
+    /// Quanti indirizzi di fuori può ancora invitare oggi: il server non è fatto per spedire pubblicità.
+    fn post_to(&mut self, org: &str, tag: &str, n: usize) -> bool {
+        let today = now() / 1000 / DAY;
+        self.invited.retain(|_, (day, _)| *day == today);
+        let sum = &mut self.invited.entry((org.into(), tag.into())).or_insert((today, 0)).1;
+        let fits = *sum + n <= MAX_INVITES;
+        *sum += if fits { n } else { 0 };
+        fits
+    }
+
     /// Vero se il messaggio sta nel limite di chi lo manda.
     fn afford(&mut self, id: u64, cost: f32) -> bool {
         let Some(s) = self.sessions.get_mut(&id) else { return false };
@@ -1449,6 +1500,11 @@ impl Inner {
     }
 
     fn refresh(&mut self) {
+        // Chi è stato tolto esce anche dalla chiamata in corso.
+        for s in self.sessions.values_mut() {
+            let Session { org, me, joined, .. } = s;
+            joined.retain(|j, _| self.shares.get(j).is_none_or(|l| l.admits(org, me)));
+        }
         // Il controllo decade se chi lo aveva se n'è andato.
         let mut guests: HashMap<u32, Vec<Guest>> = HashMap::new();
         let mut names: HashMap<u32, String> = HashMap::new();
@@ -1853,8 +1909,11 @@ impl Inner {
             Ask::Direct { share, on } => self.set_direct(id, share, on),
             Ask::Peer { share, token, news } => {
                 let Some(p) = self.shares.get_mut(&share).and_then(|l| l.pair.as_mut()) else { return };
+                if !p.two.contains(&id) || !crate::room::same(&p.token, &token) {
+                    return;
+                }
                 p.said += news.len();
-                if p.two.contains(&id) && crate::room::same(&p.token, &token) && p.said <= MAX_NEWS {
+                if p.said <= MAX_NEWS {
                     let other = p.two[(p.two[0] == id) as usize];
                     self.send(other, &Tell::Peer { share, token, news });
                 }
@@ -1952,7 +2011,9 @@ impl Inner {
                 }
             }
             Ask::Input { share, input }
-                if joined(&share) && self.shares.get(&share).is_some_and(|l| l.share.control.contains(&me.id)) =>
+                if joined(&share)
+                    && self.shares.get(&share).is_some_and(|l| l.share.control.contains(&me.id))
+                    && !self.hands_off(me.id) =>
             {
                 // Comandando in più di uno, ognuno vede dov'è l'altro.
                 if let Input::Move { at } = input {
@@ -1986,6 +2047,18 @@ impl Inner {
         let mut all = Vec::new();
         for p in self.meetings.iter().filter(|p| p.meeting.id != except && people.iter().any(|t| p.visible(org, t))) {
             let mut m = p.meeting.clone();
+            if matches!(m.every, Every::Day | Every::Workday) && m.start + 7 * DAY < from {
+                // Quelle passate da un pezzo non servono: si riparte da pochi giorni prima, alla stessa ora.
+                m.start += (from - m.start) / DAY * DAY - 3 * DAY;
+                let zone = if local(&m.zone, m.start).is_some() { &m.zone } else { "UTC" };
+                let hour = local(zone, p.meeting.start).zip(local(zone, m.start));
+                let exact = hour
+                    .and_then(|(a, b)| b.date().to_datetime(a.time()).to_zoned_datetime(b.time_zone().clone()).ok());
+                m.start = exact.map_or(m.start, |z| z.timestamp().as_second() as u64);
+                if again(&mut m).is_none() {
+                    continue;
+                }
+            }
             while m.start < to {
                 all.push((m.start, m.end()));
                 if again(&mut m).is_none() {
@@ -2051,9 +2124,11 @@ impl Inner {
             }
             let (Some([a, b]), Some(stun)) = (two, self.stun.clone()) else { continue };
             let token = self.shares[&share].pair.as_ref().unwrap().token.clone();
-            let web = self.sessions[&a].web || self.sessions[&b].web;
-            for (me, other, lead) in [(a, b, true), (b, a, false)] {
-                let with = self.sessions[&other].joined[&share].seat;
+            // Mandando si può scoprire che uno se n'è andato: quello che serve si legge prima.
+            let look = |id: &u64| self.sessions.get(id).and_then(|s| Some((s.web, s.joined.get(&share)?.seat)));
+            let (Some((x, first)), Some((y, second))) = (look(&a), look(&b)) else { continue };
+            let web = x || y;
+            for (me, with, lead) in [(a, second, true), (b, first, false)] {
                 self.send(me, &Tell::Meet { share, token: token.clone(), stun: stun.clone(), lead, with, web });
             }
         }
@@ -2511,9 +2586,17 @@ impl Team {
         if m.link.is_some() && !guests {
             return Err("questo server non accetta ospiti senza account".into());
         }
-        // Chi è invitato per posta entra dal link, se gli ospiti sono ammessi.
+        let fresh = before.as_ref().map_or(emails.len(), |b| emails.iter().filter(|e| !b.emails.contains(e)).count());
+        if !i.post_to(&org, &by.tag, fresh) {
+            return Err(format!("oggi hai già invitato troppe persone per posta: al massimo {MAX_INVITES} al giorno"));
+        }
+        // Chi è invitato per posta entra dal link, se gli ospiti sono ammessi. Chi è stato tolto lo conosce.
         let link = guests && (m.link.is_some() || !emails.is_empty());
-        let link = link.then(|| before.as_ref().and_then(|b| b.link.clone()).unwrap_or_else(secret));
+        let less = |b: &&Meeting| {
+            b.emails.iter().all(|e| emails.contains(e))
+                && (m.invited.is_empty() || !b.invited.is_empty() && b.invited.iter().all(|t| m.invited.contains(t)))
+        };
+        let link = link.then(|| before.as_ref().filter(less).and_then(|b| b.link.clone()).unwrap_or_else(secret));
         let new = Meeting {
             id: before.as_ref().map_or_else(secret, |b| b.id.clone()),
             title,
@@ -2532,6 +2615,9 @@ impl Team {
         if new.link.is_none() {
             i.dismiss(&new.id);
         }
+        let only = new.only();
+        let running = i.shares.values_mut().filter(|l| l.meeting.as_ref() == Some(&new.id));
+        running.for_each(|l| l.only.clone_from(&only));
         match old {
             Some(o) => i.meetings[o].meeting = new.clone(),
             None => i.meetings.push(Planned { org, meeting: new.clone() }),
@@ -2705,6 +2791,11 @@ impl Team {
             l.watching.remove(&person);
         }
         i.refresh();
+    }
+
+    /// Se qualcosa si è rotto mentre lo si cambiava, meglio farsi riavviare che rispondere a metà.
+    pub fn well(&self) -> bool {
+        !self.inner.is_poisoned()
     }
 
     /// Accesso tolto davvero, non linea caduta: finisce subito anche il video.
@@ -3347,5 +3438,69 @@ mod tests {
         m.every = Every::Never;
         assert!(again(&mut m).is_none());
         assert!(local("Marte/Olimpo", 0).is_none() && local("../../etc/passwd", 0).is_none());
+    }
+
+    fn team(cfg: crate::Config) -> Team {
+        Team::new(&crate::Config { oidc: Some(crate::oidc::Oidc::default()), ..cfg })
+    }
+
+    fn enter(t: &Team, who: &str, device: &str) -> (u64, tokio::sync::mpsc::Receiver<Message>) {
+        let (tx, rx) = channel(QUEUE);
+        let u = User {
+            sub: who.into(),
+            name: who.into(),
+            org: "o".into(),
+            org_name: String::new(),
+            email: None,
+            expires: 0,
+            since: 0,
+            rank: Rank::Member,
+        };
+        let g = Gadget { code: device.into(), name: String::new(), web: false, level: 7 };
+        (t.enter(u, g, Kind::Window, tx), rx)
+    }
+
+    #[test]
+    fn chi_cade_mentre_ci_si_incontra_non_ferma_il_server() {
+        let t = team(crate::Config { direct: true, ..crate::Config::default() });
+        let ((a, gone), (b, _b), (c, _c)) = (enter(&t, "a", "1"), enter(&t, "b", "2"), enter(&t, "c", "3"));
+        {
+            let mut i = t.inner.lock().unwrap();
+            i.handle(a, Ask::Call { title: "x".into(), only: vec![], meeting: None });
+            let share = *i.shares.keys().next().unwrap();
+            i.handle(a, Ask::Direct { share, on: true });
+            i.handle(b, Ask::Join { share });
+            i.handle(c, Ask::Join { share });
+            assert_eq!(i.members(share).len(), 3);
+        }
+        // Il primo è caduto ma il server non lo sa ancora: esce il terzo, e lui va avvisato.
+        drop(gone);
+        t.leave(c);
+        assert!(t.well());
+        let i = t.inner.lock().unwrap();
+        assert!(!i.sessions.contains_key(&a) && i.sessions.contains_key(&b));
+    }
+
+    #[test]
+    fn una_riunione_vecchia_si_ritrova_lo_stesso() {
+        let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second() as u64;
+        for every in [Every::Day, Every::Workday] {
+            let zone = "Europe/Rome".to_string();
+            let id = "m".to_string();
+            let m =
+                Meeting { id, start: at("2025-01-07T09:00:00+01:00"), minutes: 30, every, zone, ..Meeting::default() };
+            let i = Inner { meetings: vec![Planned { org: "o".into(), meeting: m }], ..Inner::default() };
+            let (from, to) = (at("2027-03-25T00:00:00+01:00"), at("2027-03-30T00:00:00+02:00"));
+            let all = i.busy("o", &["x".into()], from, to, "");
+            assert_eq!(all.len(), if every == Every::Day { 5 } else { 3 });
+            assert_eq!(all[0].0, at("2027-03-25T09:00:00+01:00"));
+            assert_eq!(all.last().unwrap().0, at("2027-03-29T09:00:00+02:00"));
+        }
+    }
+
+    #[test]
+    fn gli_inviti_di_un_giorno_hanno_un_limite() {
+        let mut i = Inner::default();
+        assert!(i.post_to("o", "a", MAX_INVITES) && !i.post_to("o", "a", 1) && i.post_to("o", "b", 1));
     }
 }

@@ -877,6 +877,11 @@ await test("una room col suo link, e un ospite alla porta", async () => {
   assert.ok(!(await guest.isVisible("#rail")) && !(await anna.isVisible("#knocks")));
   await anna.click("#ring");
   await anna.waitForFunction(() => /Gina \(ospite\)/.test(document.getElementById("cpeople").textContent));
+  // Mandato via, la sua pagina glielo dice.
+  await anna.click("text=Fai uscire Gina");
+  await anna.waitForFunction(() => !/Gina/.test(document.getElementById("cpeople").textContent));
+  await guest.waitForSelector("#callbar", { state: "hidden" });
+  assert.match(await guest.textContent("#notice"), /fatto uscire/);
   await anna.click("#hangup");
   // Un collega entra scrivendo il codice nella ricerca, e decide se le trasmissioni si aprono da sole.
   await bruno.click("#hangup").catch(() => {});
@@ -894,6 +899,8 @@ await test("una room col suo link, e un ospite alla porta", async () => {
   for (const p of [guest, anna, bruno]) await p.close();
 });
 await test("pagina installabile, avvisi a pagina chiusa, resta collegato", async () => {
+  const rules = (await fetch(tbase)).headers.get("content-security-policy");
+  assert.match(rules, /script-src 'self' 'wasm-unsafe-eval';/, "un testo non può diventare codice");
   // Il Chromium ridotto nega sempre le notifiche.
   const whole = await chromium.launch({ channel: "chromium" });
   const anna = await member("anna", whole);
@@ -1222,7 +1229,7 @@ await test("faccine, sottotitoli, tasti veloci e un orario per tutti", async () 
   const share = await bruno.evaluate(() => new Promise((done) => {
     window.team.addEventListener("message", (m) => {
       const t = typeof m.data === "string" && JSON.parse(m.data);
-      if (t.t === "calls") done(t.calls[0].id);
+      if (t.t === "calls" && t.calls.length) done(t.calls[0].id);
     });
     document.getElementById("hand").click();
   }));

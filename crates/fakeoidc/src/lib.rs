@@ -12,6 +12,7 @@ use rsa::pkcs1v15::SigningKey;
 use rsa::sha2::{Digest, Sha256};
 use rsa::signature::{SignatureEncoding, Signer};
 use rsa::traits::PublicKeyParts;
+use rsa::Generate;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -61,11 +62,11 @@ impl Fake {
     pub async fn start(port: u16) -> Arc<Fake> {
         let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let issuer = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let key = rsa::PrivateKey::generate();
         let fake = Arc::new(Fake {
             issuer,
-            n: b64(key.n().to_bytes_be()),
-            e: b64(key.e().to_bytes_be()),
+            n: b64(key.n_bytes()),
+            e: b64(key.e_bytes()),
             key: SigningKey::new(key),
             codes: Mutex::default(),
             refresh: Mutex::default(),

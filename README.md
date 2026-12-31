@@ -179,7 +179,10 @@ Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scor
 - L'audio del computer è provato con PulseAudio; su macOS serve la versione 14.6 o successiva. La webcam è provata solo con una finta. Dal browser l'audio c'è se il browser permette di condividerlo: di solito Chrome ed Edge, su Windows anche per tutto lo schermo.
 - Mentre un collega parla l'audio del computer tace, o si sentirebbe da solo.
 - Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì. Messaggi e file li può leggere, se la chat non è cifrata.
-- La cifratura delle chat non è stata controllata da esperti esterni. Se qualcuno ruba il codice di recupero legge anche i messaggi vecchi. Il server vede comunque chi scrive a chi e quando. Dal browser bisogna fidarsi del server, che manda la pagina: per cose riservate usa l'app.
+- La cifratura delle chat l'abbiamo controllata noi, non esperti esterni. Se qualcuno ruba il codice di recupero legge anche i messaggi vecchi, e una chiave sostituita vale ancora per quelli di prima. Il server vede comunque chi scrive a chi, quando, quanto pesa, e può eliminare o ritardare un messaggio.
+- La prima chiave di una persona si prende per buona: per essere sicuri confrontate le cifre a voce. Se cambia, l'app si ferma e lo dice; se in una room cifrata entra qualcuno, pure.
+- File aperti e trascrizioni restano in chiaro sul tuo computer. Le chiamate, il controllo remoto e il collegamento diretto si fidano del server: chi lo gestisce potrebbe mettersi in mezzo.
+- Dal browser bisogna fidarsi del server, che manda la pagina: per cose riservate usa l'app.
 - Senza RabbitMQ i messaggi non ancora consegnati si perdono se il server si riavvia. L'app rimanda da sola quelli diretti a una persona, non quelli al team.
 - Dal browser si registra, ma non si trascrive e non si riassume. Chi lo usa sceglie microfono e webcam e può sfocare lo sfondo; il conto lo fa la pagina, con [MediaPipe](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape) di Google (licenza Apache 2.0). I vocali si sentono solo nei browser che leggono Ogg Opus.
 - Le webcam arrivano a 360p e passano dal server; in tanti diventano più piccole. Al massimo 16 accese insieme.

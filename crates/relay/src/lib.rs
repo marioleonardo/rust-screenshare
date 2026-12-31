@@ -196,15 +196,24 @@ fn router(cfg: Config, team: Arc<team::Team>) -> Router {
         .route("/away/{ticket}/ws", get(team::away::screen))
         .route("/app", get(apps::page))
         .route("/app/{name}", get(apps::file))
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .route("/metrics", get(metrics))
         .fallback(web::file)
         .with_state(app)
 }
 
+async fn health(State(app): State<Arc<App>>) -> Response {
+    if app.team.well() {
+        "ok".into_response()
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
+
 /// L'indirizzo di chi chiama, ridotto alla sua rete se è IPv6.
 fn caller(app: &App, addr: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    let forwarded = || address(headers.get("x-forwarded-for")?.to_str().ok()?.rsplit(',').next()?);
+    let last = || headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next();
+    let forwarded = || address(last()?);
     gate::network(if app.cfg.trust_proxy { forwarded() } else { None }.unwrap_or(addr.ip()))
 }
 

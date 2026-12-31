@@ -249,13 +249,6 @@
     <button id="leave" class="danger">Esci</button>
   </nav>
 </section>
-<script type="module">
-  import init from "./web.js";
-  init().catch((e) => {
-    const n = document.getElementById("notice");
-    n.hidden = false;
-    n.textContent = "Questo browser non riesce ad avviare la pagina: " + e;
-  });
-</script>
+<script type="module" src="start.js"></script>
 </body>
 </html>

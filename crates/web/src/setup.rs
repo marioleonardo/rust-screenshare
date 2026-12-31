@@ -483,9 +483,10 @@ fn privacy() -> Vec<Element> {
         out.push(hint(&t));
     }
     out.push(label("Cifratura completa"));
-    ruled(&mut out, o.rules.seal, "Cifra tutte le mie conversazioni", "Cifratura", o.mine.seal_all, |on| {
-        chat::prefer(|w| w.seal_all = on)
-    });
+    // Accesa qui: si deve poter spegnere anche se il server intanto l'ha vietata.
+    let all = chat::seals_all();
+    let rule = if all && o.rules.seal == Rule::Off { Rule::Choice } else { o.rules.seal };
+    ruled(&mut out, rule, "Cifra tutte le mie conversazioni", "Cifratura", all, |on| chat::prefer(|w| w.seal_all = on));
     if o.rules.seal == Rule::Off {
         return out;
     }

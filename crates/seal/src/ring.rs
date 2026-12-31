@@ -1,11 +1,12 @@
 //! Il portachiavi di una persona: la sua chiave, quelle degli altri e quali conversazioni vanno cifrate.
 //! Lo usano allo stesso modo l'app e il browser.
 
+use crate::talk::Thread;
 use crate::{compare, open, seal, Keys, Result, Seen};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use video::chat::{is_group, Body, Office, Said, EVERYONE};
+use video::chat::{is_group, Body, Office, Said, Wishes, EVERYONE};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +18,11 @@ pub struct Ring {
     changed: BTreeMap<String, String>,
     /// Conversazioni cifrate almeno una volta: qui non si torna in chiaro nemmeno se lo dice il server.
     sealed: BTreeSet<String>,
+    /// «Cifra tutte», scelto qui: il server non la può spegnere.
+    all: bool,
+    /// Chi legge le room cifrate, e chi si è aggiunto senza che lo si sia ancora visto.
+    readers: BTreeMap<String, BTreeSet<String>>,
+    fresh: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     keys: Option<Keys>,
     /// Messaggi già aperti: rileggere una conversazione lunga non deve rifare tutti i conti.
@@ -85,7 +91,8 @@ impl Ring {
 
     /// Ricorda le chiavi viste per la prima volta. Vero se è cambiato qualcosa da salvare.
     pub fn learn(&mut self, o: &Office) -> bool {
-        let before = (self.known.clone(), self.changed.clone(), self.sealed.clone());
+        let all = |r: &Ring| (r.known.clone(), r.changed.clone(), r.sealed.clone(), r.readers.clone());
+        let before = all(self);
         for c in
             o.cards.iter().chain(o.outside.iter().map(|x| &x.card)).filter(|c| c.tag != self.me && crate::valid(&c.key))
         {
@@ -100,7 +107,45 @@ impl Ring {
             }
         }
         self.sealed.extend(o.sealed.iter().cloned());
-        before != (self.known.clone(), self.changed.clone(), self.sealed.clone())
+        for g in o.groups.iter().filter(|g| !g.members.is_empty()) {
+            if !self.must(o, &g.id) {
+                continue;
+            }
+            let now: BTreeSet<String> = g.members.iter().filter(|m| **m != self.me).cloned().collect();
+            if let Some(old) = self.readers.insert(g.id.clone(), now.clone()) {
+                let new = self.fresh.entry(g.id.clone()).or_default();
+                new.extend(now.difference(&old).cloned());
+                new.retain(|m| now.contains(m));
+            }
+        }
+        self.fresh.retain(|_, f| !f.is_empty());
+        before != all(self)
+    }
+
+    /// Chi si è aggiunto a questa room cifrata e da adesso legge.
+    pub fn fresh(&self, with: &str) -> Vec<String> {
+        self.fresh.get(with).into_iter().flatten().cloned().collect()
+    }
+
+    pub fn noted(&mut self, with: &str) {
+        self.fresh.remove(with);
+    }
+
+    /// Tutte cifrate, per quanto ne sa questo computer.
+    pub fn all(&self, o: &Office) -> bool {
+        self.all || o.mine.seal_all
+    }
+
+    /// Una scelta fatta qui vale subito qui, qualunque cosa risponda il server.
+    pub fn choose(&mut self, o: &mut Office, f: impl FnOnce(&mut Wishes)) -> Wishes {
+        let old = Wishes { seal_all: self.all(o), ..o.mine.clone() };
+        o.mine = old.clone();
+        f(&mut o.mine);
+        if o.mine.seal_all != old.seal_all {
+            self.all = o.mine.seal_all;
+        }
+        self.sealed.extend(o.mine.seal.iter().filter(|s| !old.seal.contains(s)).cloned());
+        o.mine.clone()
     }
 
     /// Chi ha cambiato chiave.
@@ -108,10 +153,15 @@ impl Ring {
         self.changed.contains_key(tag)
     }
 
-    pub fn trust(&mut self, tag: &str) {
+    /// Si approva la chiave di cui si sono confrontate le cifre, non una arrivata nel frattempo.
+    pub fn trust(&mut self, tag: &str, digits: &str) -> bool {
+        if self.digits(tag).as_deref() != Some(digits) {
+            return false;
+        }
         if let Some(k) = self.changed.remove(tag) {
             self.known.entry(tag.into()).or_default().push(k);
         }
+        true
     }
 
     /// Le cifre da confrontare a voce con questa persona.
@@ -128,7 +178,7 @@ impl Ring {
     /// Lo vuole chi usa questo computer. Il canale di tutti resta in chiaro, salvo regola del server.
     fn wants(&self, o: &Office, with: &str) -> bool {
         let open = with == EVERYONE || o.groups.iter().any(|g| g.id == with && g.members.is_empty());
-        !open && o.rules.seal != video::chat::Rule::Off && o.mine.seals(with)
+        !open && (self.all || o.rules.seal != video::chat::Rule::Off && o.mine.seals(with))
     }
 
     /// Torna in chiaro qui, se nessuno chiede più il contrario.
@@ -150,6 +200,16 @@ impl Ring {
         all.sort();
         all.dedup();
         all
+    }
+
+    /// Come va mandato: cifrato se la conversazione lo è, o se parla di un messaggio che lo era.
+    pub fn dress(&self, o: &Office, t: Option<&Thread>, to: &str, id: &str, body: &Body) -> Result<Body> {
+        let about = body.target().and_then(|x| t?.find(x)).is_some_and(|m| m.sealed);
+        if about || self.must(o, to) {
+            self.wrap(o, to, id, body)
+        } else {
+            Ok(body.clone())
+        }
     }
 
     /// Chiude un messaggio per chi lo deve leggere. Nel team e nei gruppi chi non ha ancora una
@@ -225,7 +285,7 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use video::chat::{Card, Contact, Wishes};
+    use video::chat::{Card, Contact, Group};
 
     fn office(all: &[&Ring]) -> Office {
         let card = |r: &&Ring| Card { tag: r.me.clone(), key: r.public().unwrap_or_default(), ..Card::default() };
@@ -274,7 +334,13 @@ mod tests {
         false_b.learn(&o);
         let new = false_b.wrap(&o, "a", "3", &Body::text("sono io")).unwrap();
         assert!(a.unwrap(&said("b", "a", "3", new.clone())).is_err(), "prima di approvarla non vale");
-        a.trust("b");
+        let read = a.digits("b").unwrap();
+        // Mentre si confrontano le cifre il server ne mette un'altra.
+        let thief = person("b");
+        a.learn(&office(&[&a, &thief]));
+        assert!(!a.trust("b", &read) && a.changed("b"));
+        a.learn(&o);
+        assert!(a.trust("b", &read) && !a.changed("b"));
         assert_eq!(a.unwrap(&said("b", "a", "3", new)), Ok(Body::text("sono io")));
         // Il messaggio di prima non era per Anna, ma la firma vecchia vale ancora.
         assert!(matches!(a.unwrap(&said("b", EVERYONE, "1", old)), Err(Mystery::Broken(_))));
@@ -291,5 +357,32 @@ mod tests {
         o.mine = Wishes { seal_all: true, ..Wishes::default() };
         assert!(a.must(&o, "b") && !a.relax(&o, "b") && !a.must(&o, EVERYONE));
         assert!(a.wrap(&o, "b", "1", &Body::text("x")).unwrap_err().contains("non ha ancora"));
+        // Scelto qui: il server che dice il contrario non conta, chi usa il computer sì.
+        let mut o = Office::default();
+        assert!(a.choose(&mut o, |w| w.seal.push("c".into())).seal == ["c"]);
+        a.choose(&mut o, |w| w.seal_all = true);
+        o = Office::default();
+        assert!(a.must(&o, "b") && a.must(&o, "c") && a.choose(&mut o, |w| w.mute.push("b".into())).seal_all);
+        assert!(!a.choose(&mut o, |w| w.seal_all = false).seal_all && !a.must(&o, "b") && a.must(&o, "c"));
+    }
+
+    #[test]
+    fn chi_si_aggiunge_a_una_room_cifrata_si_vede() {
+        let mut a = person("a");
+        let id = format!("g{}", "0".repeat(32));
+        let mut o = Office { sealed: vec![id.clone()], ..Office::default() };
+        let mut see = |a: &mut Ring, all: &[&str]| {
+            let members = all.iter().map(|m| m.to_string()).collect();
+            o.groups = vec![Group { id: id.clone(), members, ..Group::default() }];
+            a.learn(&o);
+            a.fresh(&id)
+        };
+        assert!(see(&mut a, &["a", "b"]).is_empty());
+        assert_eq!(see(&mut a, &["a", "b", "x"]), ["x"]);
+        assert_eq!(see(&mut a, &["a", "b", "x"]), ["x"], "resta finché non lo si è visto");
+        a.noted(&format!("g{}", "0".repeat(32)));
+        assert!(see(&mut a, &["a", "b", "x"]).is_empty());
+        see(&mut a, &["a", "b", "x", "y"]);
+        assert!(see(&mut a, &["a", "b"]).is_empty(), "è già uscito");
     }
 }

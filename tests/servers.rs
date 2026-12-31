@@ -33,6 +33,8 @@ fn tre_server_e_due_dispositivi() {
     for s in [&a, &b, &c] {
         h.sees(&format!("Tutto il team, {s}"));
     }
+    // Chi entra dopo non riceve quello che si è scritto prima: Bruno si vede solo da dentro.
+    h.sees(&format!("Bruno Prova, {b}"));
     rt.block_on(write(&mut there, "x1", "Dal secondo server"));
     h.click(&format!("Tutto il team, {b} (1)"));
     h.sees("Dal secondo server");

@@ -56,14 +56,16 @@ pub fn file_name(name: &str) -> String {
     }
 }
 
-/// Questi file fanno qualcosa appena aperti: meglio mostrare solo dove sono.
+/// Aprendoli potrebbero fare qualcosa: meglio mostrare solo dove sono. Si aprono solo i tipi che si conoscono.
 pub fn risky(name: &str) -> bool {
-    const BAD: [&str; 26] = [
-        "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "js", "jse", "wsf", "hta", "lnk", "reg", "jar", "app",
-        "dmg", "pkg", "command", "sh", "desktop", "run", "appimage", "deb", "rpm", "url",
+    const GOOD: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "pdf", "txt", "md", "csv", "log",
+        "json", "docx", "xlsx", "pptx", "odt", "ods", "odp", "mp3", "wav", "ogg", "opus", "flac", "m4a", "aac", "mp4",
+        "mov", "mkv", "webm", "avi", "zip", "7z", "rar", "gz", "tar", "ics", "vcf",
     ];
-    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase());
-    ext.is_none_or(|e| BAD.contains(&e.as_str()))
+    // Lo stesso nome con cui è finito sul disco.
+    let ext = Path::new(&file_name(name)).extension().map(|e| e.to_string_lossy().to_lowercase());
+    ext.is_none_or(|e| !GOOD.contains(&e.as_str()))
 }
 
 /// Lo sostituisce tutto insieme, leggibile solo da chi usa il computer.
@@ -257,10 +259,26 @@ impl Book {
     }
 
     /// La chiave nuova di questa persona è davvero la sua: i messaggi in attesa si aprono.
-    pub fn trust(&mut self, tag: &str) {
-        self.ring.trust(tag);
+    pub fn trust(&mut self, tag: &str, digits: &str) -> bool {
+        let yes = self.ring.trust(tag, digits);
+        if yes {
+            self.save_ring();
+            self.reload();
+        }
+        yes
+    }
+
+    /// Le proprie preferenze, da mandare al server.
+    pub fn choose(&mut self, f: impl FnOnce(&mut Wishes)) -> Wishes {
+        let w = self.ring.choose(&mut self.office, f);
         self.save_ring();
-        self.reload();
+        w
+    }
+
+    /// Si è visto chi si è aggiunto.
+    pub fn noted(&mut self, with: &str) {
+        self.ring.noted(with);
+        self.save_ring();
     }
 
     /// Si torna in chiaro, se nessuno chiede il contrario.
@@ -278,10 +296,7 @@ impl Book {
 
     /// Come va mandato un messaggio: cifrato, se in questa conversazione si deve.
     pub fn dress(&self, to: &str, id: &str, body: &Body) -> Result<Body, String> {
-        match self.ring.must(&self.office, to) {
-            true => self.ring.wrap(&self.office, to, id, body),
-            false => Ok(body.clone()),
-        }
+        self.ring.dress(&self.office, self.threads.get(to), to, id, body)
     }
 
     pub fn sealed(&self, with: &str) -> bool {
@@ -350,8 +365,17 @@ impl Book {
         self.threads.values().map(Thread::unread).sum()
     }
 
-    /// Un messaggio arrivato, o scritto da qui. Falso se c'era già.
+    /// Un messaggio arrivato. Falso se c'era già.
     pub fn add(&mut self, said: Said) -> bool {
+        self.insert(said, true)
+    }
+
+    /// Scritto da qui.
+    pub fn own(&mut self, said: Said) -> bool {
+        self.insert(said, false)
+    }
+
+    fn insert(&mut self, said: Said, far: bool) -> bool {
         let with = said.with(&self.me.tag).to_string();
         if !(with == EVERYONE || plain(&with)) {
             return false;
@@ -367,7 +391,7 @@ impl Book {
         if self.recent.len() > 500 {
             self.recent.pop_front();
         }
-        self.write(&with, Line::Said { said });
+        self.write(&with, Line::Said { said, far });
         true
     }
 
@@ -436,7 +460,11 @@ impl Book {
             _ => false,
         };
         let all = self.threads.iter().flat_map(|(w, t)| t.messages.iter().map(move |m| (w, m)));
-        all.filter(|(w, m)| m.mine && m.at > old && due(w, m)).map(|(w, m)| (w.clone(), m.clone())).collect()
+        // Un testo in chiaro che il server dice mio non va firmato e cifrato: potrebbe averlo scritto lui.
+        let known = |w: &str, m: &Message| m.sealed || !m.far && !m.edited || !self.sealed(w);
+        all.filter(|(w, m)| m.mine && m.at > old && due(w, m) && known(w, m))
+            .map(|(w, m)| (w.clone(), m.clone()))
+            .collect()
     }
 
     /// Vero se il server non è più quello dell'ultima volta.
@@ -449,9 +477,10 @@ impl Book {
         !old.is_empty() && old != boot
     }
 
-    /// Dove mettere un file ricevuto.
-    pub fn place_for(&self, id: &str, name: &str) -> PathBuf {
-        let id: String = id.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+    /// Dove mettere un file ricevuto. Il numero lo sceglie chi scrive: da solo non basta a distinguerli.
+    pub fn place_for(&self, with: &str, id: &str, name: &str) -> PathBuf {
+        let hash = ring::digest::digest(&ring::digest::SHA256, format!("{with}\n{id}").as_bytes());
+        let id: String = hash.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
         self.dir.join("file").join(format!("{id}-{}", file_name(name)))
     }
 
@@ -699,11 +728,32 @@ mod tests {
     }
 
     #[test]
+    fn non_si_firma_quello_che_dice_il_server() {
+        let dir = std::env::temp_dir().join(format!("proj-firma-{}", std::process::id()));
+        let mut b = Book::at(dir.clone(), "prova", who("io"), false);
+        let t = now();
+        b.own(said("1", "io", "anna", t, text("mio")));
+        b.add(said("2", "io", "anna", t + 1, text("lo dice il server")));
+        assert_eq!(b.pending(false).len(), 2);
+        b.office.sealed = vec!["anna".into()];
+        let all: Vec<String> = b.pending(false).into_iter().map(|(_, m)| m.id).collect();
+        assert_eq!(all, ["1"]);
+        b.add(said("3", "io", "anna", t + 2, Body::Edit { to: "1".into(), text: "cambiato".into() }));
+        assert!(b.pending(false).is_empty());
+        assert_ne!(b.place_for("anna", "12345678a", "x"), b.place_for("anna", "12345678b", "x"));
+        assert_ne!(b.place_for("anna", "1", "x"), b.place_for("bruno", "1", "x"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn nomi_di_file_innocui() {
         assert_eq!(file_name("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(file_name("..."), "file");
         assert_eq!(file_name("a:b?.txt"), "a_b_.txt");
-        assert!(risky("foto.jpg.EXE") && risky("senza") && !risky("foto.jpg"));
+        for no in ["foto.jpg.EXE", "senza", "a.exe.", "a.exe ", "a.pif", "a.svg", "a.html", "a.docm", "a.library-ms"] {
+            assert!(risky(no), "{no}");
+        }
+        assert!(!risky("foto.jpg") && !risky("Conti.XLSX"));
     }
 
     #[test]

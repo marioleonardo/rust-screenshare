@@ -454,7 +454,10 @@ impl App {
             ), cx));
         }
         let name = "Cifra tutte le mie conversazioni";
-        let seal = ruled(rules.seal, mine.seal_all, name, "Cifratura", cx, |a, on| {
+        let all = self.with(|l| l.book(|b| b.ring.all(&s.office))).flatten().unwrap_or(mine.seal_all);
+        // Accesa qui: si deve poter spegnere anche se il server intanto l'ha vietata.
+        let rule = if all && rules.seal == Rule::Off { Rule::Choice } else { rules.seal };
+        let seal = ruled(rule, all, name, "Cifratura", cx, |a, on| {
             a.with(|l| l.prefer(|w| w.seal_all = on));
         });
         let sealed = kit::column().gap_2().child(strong("Cifratura completa")).child(seal);

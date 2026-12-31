@@ -302,17 +302,7 @@ async fn tap(
     send: impl Fn(Vec<u8>) + 'static,
 ) -> Result<Mic, JsValue> {
     let ctx = AUDIO.with_borrow_mut(context)?;
-    let block = SAMPLES * channels as usize;
-    // I campioni escono dal thread audio a blocchi di 20 ms.
-    let code = format!(
-        "registerProcessor('mic',class extends AudioWorkletProcessor{{constructor(){{super();this.b=new Float32Array({block});this.n=0;this.port.onmessage=()=>this.end=1}}process(i){{const c=i[0];if(c[0])for(let s=0;s<c[0].length;s++){{for(let k=0;k<{channels};k++)this.b[this.n++]=c[Math.min(k,c.length-1)][s];if(this.n=={block}){{this.port.postMessage(this.b);this.b=new Float32Array({block});this.n=0}}}}return !this.end}}}})"
-    );
-    let bag = BlobPropertyBag::new();
-    bag.set_type("text/javascript");
-    let blob = Blob::new_with_str_sequence_and_options(&js_sys::Array::of1(&code.into()), &bag)?;
-    let url = Url::create_object_url_with_blob(&blob)?;
-    JsFuture::from(ctx.audio_worklet()?.add_module(&url)?).await?;
-    let _ = Url::revoke_object_url(&url);
+    JsFuture::from(ctx.audio_worklet()?.add_module("mic.js")?).await?;
 
     let output = Closure::<dyn FnMut(EncodedAudioChunk)>::new(move |c: EncodedAudioChunk| {
         let mut b = vec![0; c.byte_length() as usize];
@@ -349,7 +339,7 @@ async fn tap(
             d.close();
         }
     });
-    let node = AudioWorkletNode::new(&ctx, "mic")?;
+    let node = AudioWorkletNode::new(&ctx, &format!("mic{channels}"))?;
     node.port()?.set_onmessage(Some(take.as_ref().unchecked_ref()));
     let source = ctx.create_media_stream_source(&stream)?;
     source.connect_with_audio_node(&node)?;

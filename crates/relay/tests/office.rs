@@ -771,6 +771,10 @@ async fn una_room_temporanea_e_i_suoi_ospiti() {
     bruno.ask(Ask::Oust { person: ugo_id }).await;
     while let Some(Ok(_)) = timeout(Duration::from_secs(5), ugo.ws.next()).await.expect("è ancora dentro") {}
     assert!(knock(&s, "Ugo", &code).await.answer().await.contains("fatto uscire"));
+    // Nemmeno da un altro dispositivo: da adesso si bussa.
+    assert_eq!(knock(&s, "Ugo due", &code).await.answer().await, "aspetta");
+    anna.knocks(1).await;
+    anna.knocks(0).await;
 
     // Solo chi la gestisce si occupa degli ospiti, e accetta uno per uno.
     room.members = vec![anna.tag.clone(), bruno.tag.clone()];
@@ -804,6 +808,32 @@ async fn una_room_temporanea_e_i_suoi_ospiti() {
     anna.ask(Ask::Group { group: room.clone() }).await;
     anna.office(|o| !o.groups[0].door.as_ref().unwrap().closed).await;
     bruno.say("m2", &room.id, Body::text("ciao")).await.unwrap();
+}
+
+#[tokio::test]
+async fn chi_viene_tolto_esce_anche_dalla_chiamata() {
+    let s = server(Config { guests: true, ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut room = anna.create(Some(Door::default()), vec![bruno.tag.clone()]).await;
+    let code = room.door.clone().unwrap().code;
+    bruno.office(|o| !o.groups.is_empty()).await;
+    // Ha cominciato lui, ma non conta.
+    let c = call(&mut bruno, Some(room.id.clone())).await;
+    anna.ask(Ask::Join { share: c }).await;
+    calls(&mut anna, |c| c.people.len() == 2).await;
+    room.members = vec![anna.tag.clone()];
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    assert!(anna.notice().await.contains("nuovo"));
+    bruno.calls(|c| c.is_empty()).await;
+    bruno.ask(Ask::Join { share: c }).await;
+    // Il codice che conosceva non vale più, con o senza account.
+    bruno.ask(Ask::Room { code: code.clone() }).await;
+    assert!(bruno.notice().await.contains("non vale"));
+    assert!(knock(&s, "Bruno", &code).await.answer().await.contains("non vale"));
+    anna.ask(Ask::Mic { share: c, on: true }).await;
+    let c = calls(&mut anna, |c| c.people.iter().any(|p| p.mic)).await;
+    assert_eq!(c.people.len(), 1, "{c:?}");
 }
 
 #[tokio::test]
@@ -1279,6 +1309,11 @@ async fn due_aziende_si_parlano_solo_se_lo_vogliono_tutte_e_due() {
         anna.say(&format!("m{n}"), &bt, Body::text("buongiorno")).await.unwrap();
     }
     assert!(anna.say("m3", &bt, Body::text("ci sei?")).await.unwrap_err().contains("accettato"));
+    let more = Body::Edit { to: "m0".into(), text: "e questo?".into() };
+    assert!(
+        anna.say("e", &bt, more).await.unwrap_err().contains("accettato"),
+        "correggere non è un modo per insistere"
+    );
     let first = fabio.letter().await;
     assert_eq!((first.id.as_str(), &first.from.tag, first.with(&fabio.tag)), ("m0", &anna.tag, anna.tag.as_str()));
     assert!(first.from.name.ends_with("(Alfa)"), "{}", first.from.name);
@@ -1382,6 +1417,8 @@ async fn se_l_altra_azienda_e_spenta_i_messaggi_aspettano() {
     linked(&mut dario, true).await;
     let address = dario.state(|o| !o.address.is_empty()).await.address;
     let dt = anna.find(&address).await.unwrap();
+    let mut bruno = One::enter(&a, "bruno", true).await;
+    bruno.find(&address).await.unwrap();
     // Di là la cifratura è obbligata: vale anche qui.
     anna.state(|o| o.sealed == [dt.clone()]).await;
     assert!(anna.say("1", &dt, Body::text("in chiaro")).await.unwrap_err().contains("cifrata"));
@@ -1393,6 +1430,9 @@ async fn se_l_altra_azienda_e_spenta_i_messaggi_aspettano() {
     sleep(Duration::from_millis(500)).await;
     anna.say("2", &dt, sealed("2")).await.unwrap();
     linked(&mut anna, false).await;
+    // Bruno ha scritto, ma prima che parta chi amministra non glielo permette più.
+    bruno.say("3", &dt, sealed("3")).await.unwrap();
+    anna.deal(Deal::Allow { allow: Allow { only: Some(vec![anna.tag.clone()]), ..Allow::default() } }).await;
     // Torna, sulla stessa porta e con la stessa chiave.
     let l = TcpListener::bind(&b.addr).await.unwrap();
     let (_stop, end) = oneshot::channel::<()>();
@@ -1401,6 +1441,7 @@ async fn se_l_altra_azienda_e_spenta_i_messaggi_aspettano() {
     let mut dario = One::enter(&b2, "dario", true).await;
     let l = dario.letter().await;
     assert_eq!((l.id.as_str(), l.body), ("2", sealed("2")));
+    assert!(bruno.unsent().await.contains("non puoi più"));
     for s in [a.cfg, b.cfg] {
         std::fs::remove_dir_all(s.data.unwrap()).unwrap();
     }
@@ -1533,6 +1574,7 @@ async fn due_aziende_si_chiamano_e_ognuno_passa_dal_suo_server() {
     let mut far = cross(&a, &ticket).await.unwrap();
     fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: false }).await;
     closed(&mut far).await;
+    calls_gone(&mut anna).await;
     fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
     let ticket = calls(&mut anna, |c| c.away.as_ref().is_some_and(|t| *t != ticket)).await.away.unwrap();
     let mut far = cross(&a, &ticket).await.unwrap();
