@@ -1163,6 +1163,11 @@ fn set(f: impl FnOnce(&mut Chat)) {
     draw();
 }
 
+/// Le room di cui non si aprono da sole le trasmissioni, in questo browser.
+pub fn closed() -> Vec<String> {
+    kept("chiuse").unwrap_or_default()
+}
+
 fn header(w: &str) {
     let (office, me, name) = with(|c| (c.office.clone(), c.me.tag.clone(), c.name(w)));
     let (head, digits, sealed, changed) = with(|c| (c.head, c.digits, c.sealed(w), c.ring.changed(w)));
@@ -1236,6 +1241,17 @@ fn header(w: &str) {
                 draw();
             }
         };
+        if w == EVERYONE || is_group(w) {
+            let w = w.to_string();
+            add(toggle("Apri da sole le trasmissioni", !closed().contains(&w), move |on| {
+                let mut all = closed();
+                all.retain(|k| *k != w);
+                if !on {
+                    all.push(w.clone());
+                }
+                keep("chiuse", &all);
+            }));
+        }
         let (rules, mine) = (&office.rules, &office.mine);
         add(toggle("Silenziosa", mine.mute.iter().any(|k| k == w), flip(|x| &mut x.mute)));
         if rules.history == Rule::Choice && !mine.keep_all {

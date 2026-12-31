@@ -35,7 +35,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Organizzazioni**: chi le amministra invita, disattiva ed elimina le persone dalle impostazioni, e la modifica arriva in Zitadel. [Come si attiva](docs/server.md#organizzazioni).
 - **Ctrl+K** cerca persone, room, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
 - **Notifiche** anche a finestra chiusa: nell'app se è attiva l'attesa, nel browser accendendole. Scegli tu cosa mostrano: di base il testo, tranne nelle chat cifrate. Se sei davanti a un dispositivo gli altri non suonano, e "Non disturbare" le spegne tutte.
-- **Pagina installabile** su telefono e computer. Su iPhone le notifiche arrivano solo dopo averla aggiunta alla schermata Home.
+- **Dal browser** quasi tutto quello che fa l'app: si trasmette con audio e webcam, si disegnano frecce e cerchi, e lo schermo di un collega può restare in una finestrella sopra le altre. La pagina si installa su telefono e computer. Su iPhone le notifiche arrivano solo dopo averla aggiunta alla schermata Home.
 
 Dal browser i file arrivano a 20 MB. Quello che resta nel browser si cancella uscendo dal team.
 
@@ -169,7 +169,7 @@ Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scor
 
 - Provato dal vivo solo su Linux e nel browser. Su Windows e macOS la CI prova test e cattura dello schermo; voce, icona e controllo remoto vanno provati su macchine vere.
 - L'accesso è provato con Zitadel 4.23. Gli altri provider seguono lo stesso standard ma non sono provati; quelli che per le app desktop vogliono un segreto, come Google, non funzionano.
-- L'audio del computer è provato con PulseAudio; su macOS serve la versione 14.6 o successiva. La webcam è provata solo con una finta. Trasmettendo dal browser non ci sono né audio del computer né webcam.
+- L'audio del computer è provato con PulseAudio; su macOS serve la versione 14.6 o successiva. La webcam è provata solo con una finta. Dal browser l'audio c'è se il browser permette di condividerlo: di solito Chrome ed Edge, su Windows anche per tutto lo schermo.
 - Mentre un collega parla l'audio del computer tace, o si sentirebbe da solo.
 - Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì. Messaggi e file li può leggere, se la chat non è cifrata.
 - La cifratura delle chat non è stata controllata da esperti esterni. Se qualcuno ruba il codice di recupero legge anche i messaggi vecchi. Il server vede comunque chi scrive a chi e quando. Dal browser bisogna fidarsi del server, che manda la pagina: per cose riservate usa l'app.

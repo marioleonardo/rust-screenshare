@@ -43,6 +43,7 @@ pub fn start(room: &str, pin: &str, link: bool) {
     if link {
         set_link(room, pin);
     }
+    draw_shapes(&[]);
     text("stats", "");
     text("message", "Collegamento…");
     VIEWER.set(Some(Viewer {
@@ -211,7 +212,7 @@ pub fn resize(w: u32, h: u32) {
         let o: HtmlCanvasElement = get("overlay");
         o.set_width(w);
         o.set_height(h);
-        SHAPES.with_borrow(|s| draw_shapes(s));
+        redraw(None);
     }
 }
 
@@ -219,7 +220,27 @@ thread_local! {
     static SHAPES: RefCell<Vec<Shape>> = const { RefCell::new(Vec::new()) };
 }
 
-fn draw_shapes(shapes: &[Shape]) {
+/// L'immagine di prima, uguale: serve a chi la copia da un'altra parte.
+pub fn again() {
+    let c = context("screen");
+    let _ = c.draw_image_with_html_canvas_element(&c.canvas().unwrap(), 0.0, 0.0);
+}
+
+/// I disegni di adesso, più quello che si sta facendo.
+pub fn redraw(new: Option<&Shape>) {
+    let old = SHAPES.with_borrow(|s| s.clone());
+    match new {
+        Some(n) => paint(&[&old[..], std::slice::from_ref(n)].concat()),
+        None => paint(&old),
+    }
+}
+
+pub fn draw_shapes(shapes: &[Shape]) {
+    SHAPES.set(shapes.to_vec());
+    paint(shapes);
+}
+
+fn paint(shapes: &[Shape]) {
     let c = context("overlay");
     let canvas = c.canvas().unwrap();
     let (w, h) = (canvas.width() as f64, canvas.height() as f64);
@@ -264,11 +285,6 @@ fn draw_shapes(shapes: &[Shape]) {
             c.stroke();
         }
     }
-    SHAPES.with(|s| {
-        if let Ok(mut s) = s.try_borrow_mut() {
-            *s = shapes.to_vec();
-        }
-    });
 }
 
 /// H.264 passa dal decoder del browser, che di solito usa la scheda video.

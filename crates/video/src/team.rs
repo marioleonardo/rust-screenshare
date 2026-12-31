@@ -626,3 +626,16 @@ pub fn pack_camera(v: Voice, jpeg: &[u8]) -> Vec<u8> {
 pub fn unpack_camera(b: &[u8]) -> Result<(Voice, &[u8])> {
     unpack(CAMERA, MAX_CAMERA, b)
 }
+
+/// Il colore di una persona, per puntatori e disegni.
+pub fn ink(person: u32) -> [u8; 4] {
+    const ALL: [[u8; 4]; 6] = [
+        [255, 120, 80, 255],
+        [90, 190, 255, 255],
+        [120, 220, 120, 255],
+        [240, 190, 60, 255],
+        [210, 140, 255, 255],
+        [255, 130, 190, 255],
+    ];
+    ALL[person as usize % ALL.len()]
+}

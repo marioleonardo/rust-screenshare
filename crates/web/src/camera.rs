@@ -11,7 +11,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::*;
 
-struct Mine {
+pub struct Mine {
     stream: MediaStream,
     video: HtmlVideoElement,
     canvas: HtmlCanvasElement,
@@ -24,6 +24,26 @@ impl Drop for Mine {
             t.unchecked_into::<MediaStreamTrack>().stop();
         }
         self.video.set_src_object(None);
+    }
+}
+
+impl Mine {
+    /// Nell'angolo in basso a destra, come fa l'app.
+    pub fn corner(&self, c: &CanvasRenderingContext2d, w: f64, h: f64) -> Result<(), JsValue> {
+        let (vw, vh) = (self.video.video_width() as f64, self.video.video_height() as f64);
+        let high = (h / 5.0).max(90.0).min(h / 2.0);
+        let wide = (high * vw / vh.max(1.0)).min(w / 2.0);
+        if wide < 16.0 || high < 16.0 {
+            return Ok(());
+        }
+        let (x, y) = (w - wide - h / 40.0, h - high - h / 40.0);
+        c.save();
+        c.begin_path();
+        c.round_rect_with_f64(x, y, wide, high, high / 10.0)?;
+        c.clip();
+        let done = c.draw_image_with_html_video_element_and_dw_and_dh(&self.video, x, y, wide, high);
+        c.restore();
+        done
     }
 }
 
@@ -73,7 +93,7 @@ pub fn start(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
     });
 }
 
-async fn open() -> Result<Mine, String> {
+pub async fn open() -> Result<Mine, String> {
     if !window().is_secure_context() {
         return Err("serve una pagina HTTPS".into());
     }

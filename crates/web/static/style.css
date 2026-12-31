@@ -86,6 +86,8 @@ label.check input { min-height: 0; width: 1.2rem; height: 1.2rem; }
 #pointers { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
 #pointers span { position: absolute; background: #ffd24d; color: #000; font-size: .8rem; padding: .1rem .45rem; border-radius: 0 8px 8px 8px; }
 #stage.driving #screen { cursor: none; outline: 2px solid var(--danger); }
+#stage.drawing:not(.driving) #screen { cursor: crosshair; touch-action: none; }
+#pens { display: contents; }
 #staff { display: grid; gap: .9rem; }
 h3 { font-size: 1rem; margin: 0; }
 #calls, #meetings, #people { display: grid; gap: .5rem; }

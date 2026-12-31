@@ -142,7 +142,16 @@ const fakeScreen = () => {
       g.font = "60px monospace";
       g.fillText("frame " + n++, 80, 300);
     }, 40);
-    return c.captureStream(25);
+    const s = c.captureStream(25);
+    if (window.tone) {
+      const a = new AudioContext();
+      const o = a.createOscillator();
+      const d = a.createMediaStreamDestination();
+      o.connect(d);
+      o.start();
+      s.addTrack(d.stream.getAudioTracks()[0]);
+    }
+    return s;
   };
 };
 for (const codec of ["Riquadri", "H.264", "MJPEG"]) {
@@ -360,6 +369,61 @@ await test("team: accesso, apertura automatica, voce, puntatore", async () => {
   await bruno.reload();
   await sleep(500);
   assert.ok(await bruno.isVisible("#signin"));
+});
+await test("frecce, webcam nell'angolo, audio e finestrella dal browser", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.evaluate(() => (window.tone = true));
+  await anna.click("#tab-cast");
+  await anna.click("#tshare");
+  await waitPicture(bruno);
+
+  // Bruno disegna una freccia: la vedono tutti e due, e Anna la toglie.
+  const inks = (p) => p.evaluate(() => {
+    const c = document.getElementById("overlay");
+    return c.getContext("2d").getImageData(0, 0, c.width, c.height).data.some((v) => v);
+  });
+  const until = async (p, want) => {
+    for (let i = 0; i < 50 && (await inks(p)) !== want; i++) await sleep(100);
+    assert.equal(await inks(p), want);
+  };
+  assert.ok(!(await bruno.isVisible("#wipe")));
+  await bruno.click("#arrow");
+  const at = await bruno.locator("#screen").boundingBox();
+  await bruno.mouse.move(at.x + 100, at.y + 100);
+  await bruno.mouse.down();
+  await bruno.mouse.move(at.x + 260, at.y + 200, { steps: 4 });
+  await bruno.mouse.up();
+  await until(anna, true);
+  await until(bruno, true);
+  if (shots) await bruno.screenshot({ path: `${shots}/freccia.png` });
+  await anna.click("#undo");
+  await until(anna, false);
+  await until(bruno, false);
+
+  // La webcam sta in basso a destra.
+  const corner = (p) => p.evaluate(() => {
+    const c = document.getElementById("screen");
+    return [...c.getContext("2d").getImageData(c.width - 80, c.height - 70, 1, 1).data].join();
+  });
+  const plain = await corner(bruno);
+  await anna.click("#face");
+  await anna.waitForSelector("#face[aria-pressed=true]");
+  for (let i = 0; i < 50 && (await corner(bruno)) === plain; i++) await sleep(100);
+  assert.notEqual(await corner(bruno), plain, "la webcam non si vede");
+  if (shots) await bruno.screenshot({ path: `${shots}/webcam-angolo.png` });
+  await anna.click("#face");
+
+  await bruno.waitForSelector("#sound:not([hidden])");
+  await anna.click("#sound");
+  await anna.waitForFunction(() => document.getElementById("sound").textContent === "Audio spento");
+
+  await bruno.click("#small");
+  await bruno.waitForFunction(() => document.pictureInPictureElement?.videoWidth > 100);
+  await anna.click("#leave");
+  await bruno.waitForSelector("#home:not([hidden])");
+  await bruno.waitForFunction(() => !document.pictureInPictureElement);
+  for (const p of [anna, bruno]) await p.close();
 });
 await test("messaggi programmati, promemoria e vocali", async () => {
   const anna = await member("anna");
@@ -587,6 +651,19 @@ await test("una room col suo link, e un ospite alla porta", async () => {
   await anna.click("#ring");
   await anna.waitForFunction(() => /Gina \(ospite\)/.test(document.getElementById("cpeople").textContent));
   await anna.click("#hangup");
+  // Un collega entra scrivendo il codice nella ricerca, e decide se le trasmissioni si aprono da sole.
+  await bruno.click("#hangup").catch(() => {});
+  await bruno.click("#chead >> [aria-label=Altro]");
+  await bruno.click("text=Esci dalla room");
+  await bruno.click("text=Sì, esci");
+  await bruno.waitForFunction(() => !/Lancio/.test(document.getElementById("talks").textContent));
+  await bruno.click("#palette");
+  await bruno.fill("#where", link.split("=")[1]);
+  await bruno.click("text=/Entra nella room/");
+  await bruno.waitForSelector('#chead:has-text("Lancio")');
+  await bruno.click("#chead >> [aria-label=Altro]");
+  await bruno.click("text=Apri da sole le trasmissioni");
+  assert.equal(await bruno.evaluate(() => JSON.parse(localStorage.chiuse).length), 1);
   for (const p of [guest, anna, bruno]) await p.close();
 });
 await test("pagina installabile, avvisi a pagina chiusa, resta collegato", async () => {

@@ -4,7 +4,9 @@ use crate::chat;
 use crate::dom::*;
 use crate::look::{go, look};
 use std::cell::Cell;
+use video::chat::room_code;
 use video::look::{rank, Tab};
+use video::team::Ask;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlDialogElement, HtmlElement, KeyboardEvent};
@@ -97,6 +99,10 @@ fn draw() {
         if let Some(r) = rank(&q, t.label()) {
             all.push((r, place(t.label(), "Sezione", Some(crate::look::icon(t.icon())), move || go(t))));
         }
+    }
+    if let Some(code) = room_code(&q) {
+        let name = format!("Entra nella room {code}");
+        all.push((0, place(&name, "Codice", None, move || crate::team::ask(Ask::Room { code: code.clone() }))));
     }
     all.sort_by_key(|a| a.0);
     all.truncate(8);

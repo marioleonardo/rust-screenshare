@@ -818,6 +818,9 @@ fn event(r: Raw) {
             }
         }
         Tell::Refused { message } => state(&format!("Impossibile trasmettere: {message}")),
+        Tell::Drawn { share, shape, .. } if with(|t| t.mine && t.now == Some(share)) => {
+            caster::draw(|all| all.push(shape));
+        }
         Tell::VoiceAsked { by, .. } => {
             text("question2", &format!("{} ti invita a parlare. Aprire il microfono?", by.name));
             show("ask", true);
@@ -832,6 +835,23 @@ fn event(r: Raw) {
     }
 }
 
+/// Lo schermo del team che sto guardando.
+pub fn watching() -> Option<u32> {
+    with(|t| t.now.filter(|_| !t.mine))
+}
+
+/// Il colore dei miei disegni, lo stesso che ho nell'app.
+pub fn ink() -> [u8; 4] {
+    video::team::ink(me())
+}
+
+/// Dov'è il mouse sull'immagine, da 0 a 1.
+pub fn place(e: &MouseEvent) -> [f32; 2] {
+    let r = get::<HtmlCanvasElement>("screen").get_bounding_client_rect();
+    let v = |p: f64, from: f64, size: f64| ((p - from) / size.max(1.0)).clamp(0.0, 1.0) as f32;
+    [v(e.client_x(), r.left(), r.width()), v(e.client_y(), r.top(), r.height())]
+}
+
 fn driving() -> bool {
     with(|t| t.now.and_then(|n| t.shares.iter().find(|s| s.id == n)).is_some_and(|s| s.control.contains(&t.me)))
 }
@@ -839,12 +859,13 @@ fn driving() -> bool {
 /// Allinea la pagina a chi trasmette adesso, e apre gli schermi nuovi se si vuole così.
 pub fn update() {
     recording();
-    let auto = crate::setup::auto();
+    let (auto, closed) = (crate::setup::auto(), chat::closed());
     let (open, own) = with(|t| {
         let mut open = None;
         for s in &t.shares {
             let mine = s.by.id == t.me;
-            if t.seen.insert(s.room.clone()) && !mine && auto && t.now.is_none() && !t.mine {
+            let quiet = s.group.as_ref().is_some_and(|g| closed.contains(g));
+            if t.seen.insert(s.room.clone()) && !mine && auto && !quiet && t.now.is_none() && !t.mine {
                 open.get_or_insert(s.id);
             }
         }
@@ -889,6 +910,7 @@ fn tools(on: bool) {
     show("listen", on && voice::supported());
     show("control", on && !mine);
     show("open", on && mine);
+    crate::draw::tools(on || caster::on(), caster::on());
     if !on {
         with(|t| t.open = false);
         pressed("open", false);
@@ -1026,17 +1048,15 @@ pub fn listen<E: JsCast + 'static>(target: &web_sys::EventTarget, name: &str, f:
 /// Puntatore per gli altri, oppure mouse e tastiera se il controllo è concesso.
 fn input() {
     let screen: HtmlCanvasElement = get("screen");
-    let place = |e: &MouseEvent| {
-        let r = get::<HtmlCanvasElement>("screen").get_bounding_client_rect();
-        let v = |p: f64, from: f64, size: f64| ((p - from) / size.max(1.0)).clamp(0.0, 1.0) as f32;
-        [v(e.client_x(), r.left(), r.width()), v(e.client_y(), r.top(), r.height())]
-    };
     let send = |input: Input| {
         if let Some(share) = with(|t| t.now) {
             ask(Ask::Input { share, input });
         }
     };
     listen(&screen, "pointermove", move |e: MouseEvent| {
+        if crate::draw::on() && !driving() {
+            return;
+        }
         let Some(share) = with(|t| t.now.filter(|_| now() - t.last > 33.0)) else { return };
         with(|t| t.last = now());
         let at = place(&e);

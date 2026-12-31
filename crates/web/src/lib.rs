@@ -6,6 +6,7 @@ mod camera;
 mod caster;
 mod chat;
 mod dom;
+mod draw;
 mod home;
 mod jump;
 mod look;
@@ -26,5 +27,6 @@ pub fn start() {
     jump::setup();
     home::setup();
     push::setup();
+    draw::setup();
     team::setup();
 }
