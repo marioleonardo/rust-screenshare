@@ -112,6 +112,10 @@ pub struct Config {
     pub minute: Duration,
     /// Dove stanno i file di una release da offrire a chi usa l'app. Senza, `app` dentro `data`.
     pub apps: Option<std::path::PathBuf>,
+    /// Indirizzo pubblico di questo server, se può collegarsi ad altre aziende. Serve anche `data`.
+    pub federation: Option<String>,
+    /// Le altre aziende possono stare anche in rete privata o senza HTTPS: per una VPN, e per le prove.
+    pub federation_private: bool,
     /// Un altro servizio per gli avvisi a pagina chiusa, oltre a quelli dei browser: serve alle prove.
     pub push: Option<String>,
     /// Senza, HTTP in chiaro.
@@ -144,6 +148,8 @@ impl Default for Config {
             guests: false,
             minute: Duration::from_secs(60),
             apps: None,
+            federation: None,
+            federation_private: false,
             push: None,
             tls: None,
         }
@@ -182,6 +188,8 @@ fn router(cfg: Config, team: Arc<team::Team>) -> Router {
         .route("/team/config", get(login))
         .route("/team/file", post(upload).layer(DefaultBodyLimit::disable()))
         .route("/team/file/{id}", get(download))
+        .route("/federation", get(team::fed::card).post(team::fed::hear))
+        .route("/federation/file/{id}", post(team::fed::file).layer(DefaultBodyLimit::disable()))
         .route("/app", get(apps::page))
         .route("/app/{name}", get(apps::file))
         .route("/health", get(|| async { "ok" }))
@@ -369,6 +377,7 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
     let files = cfg.tls.take();
     let team = Arc::new(team::Team::new(&cfg));
     let chores = tokio::spawn(team::chores(team.clone()));
+    let fed = tokio::spawn(team.clone().federate());
     let service = router(cfg, team.clone()).into_make_service_with_connect_info::<Peer>();
     let serve = async {
         match files {
@@ -382,6 +391,7 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
         _ = stop => Ok(()),
     };
     chores.abort();
+    fed.abort();
     team.close().await;
     r
 }

@@ -435,6 +435,22 @@ pub struct Office {
     pub admin: bool,
     /// I miei computer e browser, dall'ultimo usato.
     pub devices: Vec<Device>,
+    /// Il mio indirizzo per le altre aziende; vuoto se non posso parlarci.
+    pub address: String,
+    pub outside: Vec<crate::ally::Outside>,
+    /// Solo se le posso gestire.
+    pub links: Option<crate::ally::Links>,
+}
+
+impl Office {
+    /// Lo stato e la chiave di una persona, anche di un'altra azienda.
+    pub fn card(&self, tag: &str) -> Option<&Card> {
+        self.cards.iter().find(|c| c.tag == tag).or_else(|| self.outsider(tag).map(|o| &o.card))
+    }
+
+    pub fn outsider(&self, tag: &str) -> Option<&crate::ally::Outside> {
+        self.outside.iter().find(|o| o.card.tag == tag)
+    }
 }
 
 /// Da dove entra una persona.

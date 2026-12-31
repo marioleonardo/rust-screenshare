@@ -1,6 +1,7 @@
 //! Moduli di compressione e protocollo, condivisi da app desktop, relay e versione web.
 
 pub mod admin;
+pub mod ally;
 pub mod board;
 pub mod chat;
 #[cfg(feature = "native")]

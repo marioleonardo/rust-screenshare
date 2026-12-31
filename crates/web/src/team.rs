@@ -193,6 +193,7 @@ pub fn setup() {
     board::setup();
     rooms::setup();
     crate::together::setup();
+    crate::abroad::setup();
     on("cdirect", "click", || {
         let c = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
         if let Some(c) = c {
@@ -880,6 +881,7 @@ fn event(r: Raw) {
         | Tell::Past { .. }
         | Tell::Later { .. }
         | Tell::Notice { .. }
+        | Tell::Found { .. }
         | Tell::Unsent { .. }) => chat::event(m),
         Tell::Granted { share, room, pin, key } => {
             with(|t| (t.asked, t.mine) = (Some(share), true));

@@ -275,7 +275,13 @@ pub const KEYS: [(&str, &str); 7] = [
 
 /// "Anna Prova" → "AP".
 pub fn initials(name: &str) -> String {
-    let mut w = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
+    // Il nome dell'azienda, tra parentesi, non conta.
+    let mut w = name
+        .split(" (")
+        .next()
+        .unwrap_or(name)
+        .split_whitespace()
+        .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
     let first = w.next().unwrap_or('?');
     first.to_uppercase().chain(w.next_back().into_iter().flat_map(char::to_uppercase)).collect()
 }
@@ -381,6 +387,7 @@ pub enum Icon {
     Hand,
     Emoji,
     Captions,
+    Contact,
     Clip,
     Poll,
     Send,
@@ -503,6 +510,13 @@ impl Icon {
                 Line(&[(13.0, 11.5), (17.5, 11.5)]),
                 Line(&[(6.5, 15.0), (12.5, 15.0)]),
                 Line(&[(15.5, 15.0), (17.5, 15.0)]),
+            ],
+            Icon::Contact => &[
+                Line(&[(4.0, 4.0), (20.0, 4.0), (20.0, 20.0), (4.0, 20.0), (4.0, 4.0)]),
+                Ring(12.0, 10.0, 2.8),
+                Line(&[(7.5, 20.0), (8.0, 17.0), (10.0, 15.6), (14.0, 15.6), (16.0, 17.0), (16.5, 20.0)]),
+                Line(&[(9.0, 1.8), (9.0, 4.0)]),
+                Line(&[(15.0, 1.8), (15.0, 4.0)]),
             ],
             Icon::Clip => &[Line(&[
                 (19.5, 11.0),

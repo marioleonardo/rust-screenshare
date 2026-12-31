@@ -79,7 +79,7 @@ fn org() -> String {
 }
 
 /// Un campo col suo nome. Ridisegnando resta quello che si era scritto.
-fn field(id: &str, name: &str, most: u32) -> Element {
+pub fn field(id: &str, name: &str, most: u32) -> Element {
     let old = document().get_element_by_id(id).filter(|_| !with(|p| p.clean));
     let old = old.map(|e| e.unchecked_into::<HtmlInputElement>().value());
     let l = el("label", "", name);
@@ -92,10 +92,15 @@ fn field(id: &str, name: &str, most: u32) -> Element {
     l
 }
 
-fn row(all: impl IntoIterator<Item = Element>) -> Element {
+pub fn row(all: impl IntoIterator<Item = Element>) -> Element {
     let r = el("div", "chips", "");
     all.into_iter().for_each(|e| drop(r.append_child(&e)));
     r
+}
+
+/// I campi disegnati adesso si possono di nuovo riempire.
+pub fn cleaned() {
+    with(|p| p.clean = false);
 }
 
 pub fn draw() -> Vec<Element> {

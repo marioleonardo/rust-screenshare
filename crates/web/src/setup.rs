@@ -19,7 +19,7 @@ use web_sys::{
 };
 
 /// L'ultima è solo per gli amministratori.
-const TOPICS: [&str; 8] = [
+const TOPICS: [&str; 9] = [
     "Profilo",
     "Aspetto",
     "Messaggi e avvisi",
@@ -28,6 +28,7 @@ const TOPICS: [&str; 8] = [
     "I miei dispositivi",
     "Scorciatoie",
     "Organizzazione",
+    "Altre aziende",
 ];
 const KEYS_TOPIC: usize = 6;
 
@@ -136,9 +137,14 @@ fn pick<T: PartialEq + Copy + 'static>(
 }
 
 pub fn draw() {
-    let last = TOPICS.len() - !chat::office().0.admin as usize;
-    let now = TOPIC.with_borrow(|t| t.0.min(last - 1));
-    let topics = TOPICS[..last].iter().enumerate().map(|(i, t)| {
+    let (o, me, _) = chat::office();
+    let shown = |i: usize| match i {
+        7 => o.admin,
+        8 => o.links.is_some(),
+        _ => true,
+    };
+    let now = TOPIC.with_borrow(|t| if shown(t.0) { t.0 } else { 0 });
+    let topics = TOPICS.iter().enumerate().filter(|t| shown(t.0)).map(|(i, t)| {
         let b = button("", t, move || {
             TOPIC.set((i, false));
             text("sstate", "");
@@ -162,6 +168,7 @@ pub fn draw() {
         5 => devices(),
         KEYS_TOPIC => keys(),
         7 => crate::people::draw(),
+        8 => o.links.as_ref().map_or(vec![], |k| crate::abroad::draw(k, &me.tag, chat::everybody())),
         _ => privacy(),
     };
     fill(&get("topic"), all);

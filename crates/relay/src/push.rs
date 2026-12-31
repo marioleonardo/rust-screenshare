@@ -116,7 +116,7 @@ fn pair(data: Option<&Path>) -> Option<EcdsaKeyPair> {
 }
 
 /// La legge solo chi fa girare il server.
-fn private(to: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn private(to: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(to.parent().unwrap_or(Path::new(".")))?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);

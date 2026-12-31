@@ -25,10 +25,11 @@ enum Topic {
     Screens,
     Keys,
     People,
+    Allies,
     About,
 }
 
-const TOPICS: [(Topic, &str, &str); 10] = [
+const TOPICS: [(Topic, &str, &str); 11] = [
     (Topic::Profile, "Profilo", "user-round"),
     (Topic::Devices, "I miei dispositivi", "monitor-smartphone"),
     (Topic::Look, "Aspetto", "palette"),
@@ -38,6 +39,7 @@ const TOPICS: [(Topic, &str, &str); 10] = [
     (Topic::Screens, "Schermi", "monitor-up"),
     (Topic::Keys, "Scorciatoie", "keyboard"),
     (Topic::People, "Organizzazione", "building-2"),
+    (Topic::Allies, "Altre aziende", "handshake"),
     (Topic::About, "Informazioni", "info"),
 ];
 
@@ -67,6 +69,7 @@ pub struct Setup {
     naming: Option<(String, String)>,
     cutting: Option<String>,
     pub people: super::people::People,
+    pub abroad: super::abroad::Abroad,
 }
 
 impl Setup {
@@ -74,6 +77,7 @@ impl Setup {
     pub fn other_server(&mut self) {
         (self.note, self.code, self.show_code, self.sure) = (None, String::new(), false, false);
         (self.naming, self.cutting, self.message, self.people) = (None, None, None, Default::default());
+        self.abroad = Default::default();
     }
 }
 
@@ -98,7 +102,13 @@ impl App {
     pub(super) fn settings_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
         let s = self.with(|l| l.state());
         let admin = s.as_ref().is_some_and(|s| s.office.admin);
-        if !admin && self.setup.topic == Topic::People {
+        let links = s.as_ref().and_then(|s| s.office.links.clone());
+        let shown = |t: Topic| match t {
+            Topic::People => admin,
+            Topic::Allies => links.is_some(),
+            _ => true,
+        };
+        if !shown(self.setup.topic) {
             self.setup.topic = Topic::Profile;
         }
         let c = colors(cx);
@@ -108,7 +118,7 @@ impl App {
         if wide {
             list = list.child(kit::title("Impostazioni").px_2().pb_2());
         }
-        for (t, name, drawing) in TOPICS.into_iter().filter(|t| admin || t.0 != Topic::People) {
+        for (t, name, drawing) in TOPICS.into_iter().filter(|t| shown(t.0)) {
             let on = self.setup.topic == t;
             let ink = if on { c.accent } else { c.text };
             let b = div().id(name).role(Role::Button).aria_label(name).aria_selected(on).test_support();
@@ -133,6 +143,7 @@ impl App {
             Topic::Privacy => self.privacy(s, w, cx),
             Topic::Screens => self.screens(cx),
             Topic::People => s.map_or(div(), |s| self.show_people(&s, w, cx)),
+            Topic::Allies => s.zip(links.clone()).map_or(div(), |(s, k)| self.show_allies(&s, &k, w, cx)),
             Topic::Keys => self.shortcuts_form(cx),
             Topic::About => self.info(s, w, cx),
         };

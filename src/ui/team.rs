@@ -391,6 +391,7 @@ impl App {
         }
         self.tidy_offers();
         self.arrived();
+        self.met();
         self.record.tidy(self.squad.live().as_deref());
         self.tend_captions();
         let sharing = self.sharing();

@@ -128,6 +128,21 @@ impl Post {
         Ok(())
     }
 
+    /// Butta quello che c'è dentro.
+    pub async fn clear(&self, name: &str) -> Result<(), String> {
+        match self {
+            Post::Rabbit(r) => {
+                let c = r.channel().await?;
+                let clear = c.queue_delete(name.into(), QueueDeleteOptions::default());
+                tokio::time::timeout(WAIT, clear).await.map_err(|_| "RabbitMQ non risponde")?.map_err(text).map(|_| ())
+            }
+            Post::Memory(m) => {
+                m.0.lock().unwrap().remove(name);
+                Ok(())
+            }
+        }
+    }
+
     pub async fn open(&self, name: &str) -> Result<Inbox, String> {
         match self {
             Post::Rabbit(r) => r.open(name).await,

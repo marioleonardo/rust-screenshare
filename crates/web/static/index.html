@@ -93,7 +93,12 @@
 
   <section id="p-chat" class="wide" hidden>
     <aside id="list">
-      <div class="row"><h1>Chat</h1> <button id="newgroup" class="tool" aria-label="Crea una room"></button></div>
+      <div class="row"><h1>Chat</h1> <button id="faraway" class="tool" aria-label="Cerca una persona di un'altra azienda" hidden></button> <button id="newgroup" class="tool" aria-label="Crea una room"></button></div>
+      <form id="find" class="stack" hidden>
+        <label>Indirizzo di una persona di un'altra azienda <input id="fwho" maxlength="300" autocomplete="off" placeholder="mario.rossi@chat.example.com"></label>
+        <div class="chips"><button class="primary">Cerca</button> <span id="fstate" class="hint" role="status"></span></div>
+        <span class="hint">Il tuo, da dare agli altri: <code id="fmine"></code></span>
+      </form>
       <div id="filters" class="chips"></div>
       <ul id="talks"></ul>
     </aside>
