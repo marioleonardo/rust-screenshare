@@ -57,6 +57,67 @@ pub struct Opening {
     pub sound: bool,
 }
 
+choices!(
+    /// Cosa si vede in una notifica.
+    Show {
+        Open = "Il testo, tranne nelle chat cifrate",
+        Text = "Sempre il testo",
+        Who = "Solo chi scrive",
+        Nothing = "Solo che c'è una novità",
+    }
+);
+
+impl Show {
+    /// Accetta anche il vecchio sì o no.
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Show, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Old {
+            Text(bool),
+            Show(Show),
+        }
+        Ok(match Old::deserialize(d)? {
+            Old::Text(true) => Show::Open,
+            Old::Text(false) => Show::Who,
+            Old::Show(s) => s,
+        })
+    }
+
+    /// La notifica come la vuole chi la legge.
+    pub fn dress(self, n: Note) -> Note {
+        let hidden = |title: String| Note { title, text: "Nuovo messaggio".into(), about: n.about };
+        match (self, n.about) {
+            (Show::Nothing, _) => Note { title: "Rustrovo".into(), text: "C'è una novità".into(), about: n.about },
+            (Show::Open, About::Sealed) => Note { text: "Messaggio cifrato".into(), ..n },
+            (Show::Who, About::Letter | About::Sealed) => hidden(n.title),
+            _ => n,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    Letter,
+    Sealed,
+    Call,
+    /// Promemoria, riunioni, ospiti alla porta.
+    Event,
+}
+
+/// Una notifica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub title: String,
+    pub text: String,
+    pub about: About,
+}
+
+impl Note {
+    pub fn new(title: impl Into<String>, text: impl Into<String>, about: About) -> Note {
+        Note { title: title.into(), text: text.into(), about }
+    }
+}
+
 impl Filter {
     pub fn keeps(self, group: bool, unread: usize, called: bool) -> bool {
         match self {
@@ -93,8 +154,9 @@ pub struct Look {
     pub hidden: Vec<Part>,
     /// Invio manda il messaggio; altrimenti va a capo e manda Ctrl+Invio.
     pub enter: bool,
-    /// Il testo dei messaggi nelle notifiche.
-    pub preview: bool,
+    /// Cosa si vede nelle notifiche.
+    #[serde(alias = "preview", deserialize_with = "Show::read")]
+    pub show: Show,
 }
 
 impl Default for Look {
@@ -108,7 +170,7 @@ impl Default for Look {
             zoom: 100,
             hidden: Vec::new(),
             enter: true,
-            preview: true,
+            show: Show::default(),
         }
     }
 }

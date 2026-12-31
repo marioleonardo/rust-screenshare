@@ -11,6 +11,7 @@ mod mail;
 pub mod oidc;
 mod past;
 mod post;
+mod push;
 mod room;
 mod session;
 mod team;
@@ -111,6 +112,8 @@ pub struct Config {
     pub minute: Duration,
     /// Dove stanno i file di una release da offrire a chi usa l'app. Senza, `app` dentro `data`.
     pub apps: Option<std::path::PathBuf>,
+    /// Un altro servizio per gli avvisi a pagina chiusa, oltre a quelli dei browser: serve alle prove.
+    pub push: Option<String>,
     /// Senza, HTTP in chiaro.
     pub tls: Option<tls::Files>,
 }
@@ -141,6 +144,7 @@ impl Default for Config {
             guests: false,
             minute: Duration::from_secs(60),
             apps: None,
+            push: None,
             tls: None,
         }
     }

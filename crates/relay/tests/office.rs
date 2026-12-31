@@ -846,3 +846,138 @@ async fn chi_trasmette_in_una_room_lo_vede_solo_chi_c_e() {
     bruno.ask(Ask::Quit { group: room.id.clone() }).await;
     bruno.hear(|t| matches!(t, Tell::Shares { shares } if shares.is_empty()).then_some(())).await;
 }
+
+mod push {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use ring::{aead, agreement::*, hkdf, rand::SystemRandom};
+
+    pub struct Browser {
+        key: EphemeralPrivateKey,
+        public: Vec<u8>,
+    }
+
+    struct Len(usize);
+    impl hkdf::KeyType for Len {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+
+    fn expand(salt: &[u8], from: &[u8], info: &[&[u8]], n: usize) -> Vec<u8> {
+        let mut out = vec![0; n];
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(from);
+        prk.expand(info, Len(n)).unwrap().fill(&mut out).unwrap();
+        out
+    }
+
+    impl Browser {
+        /// Una chiave vale per un avviso solo.
+        pub fn new(url: String) -> (Browser, video::team::Push) {
+            let key = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new()).unwrap();
+            let public = key.compute_public_key().unwrap().as_ref().to_vec();
+            let site = "https://rustrovo.example.com".into();
+            let p = video::team::Push {
+                url,
+                key: B64.encode(&public),
+                auth: B64.encode([7; 16]),
+                site,
+                show: Default::default(),
+            };
+            (Browser { key, public }, p)
+        }
+
+        pub fn open(self, body: &[u8]) -> serde_json::Value {
+            let (salt, theirs, data) = (&body[..16], &body[21..86], &body[86..]);
+            let key = agree_ephemeral(self.key, &UnparsedPublicKey::new(&ECDH_P256, theirs), |shared| {
+                expand(&[7; 16], shared, &[b"WebPush: info\0", &self.public, theirs], 32)
+            });
+            let ikm = key.unwrap();
+            let k = expand(salt, &ikm, &[b"Content-Encoding: aes128gcm\0"], 16);
+            let n = expand(salt, &ikm, &[b"Content-Encoding: nonce\0"], 12);
+            let k = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &k).unwrap());
+            let mut data = data.to_vec();
+            let n = aead::Nonce::try_assume_unique_for_key(&n).unwrap();
+            let text = k.open_in_place(n, aead::Aad::empty(), &mut data).unwrap();
+            assert_eq!(text.last(), Some(&2));
+            serde_json::from_slice(&text[..text.len() - 1]).unwrap()
+        }
+    }
+}
+
+#[tokio::test]
+async fn avvisi_a_pagina_chiusa() {
+    use axum::{body::Bytes, extract::Path, http::HeaderMap, http::StatusCode, routing::post, Router};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = format!("http://{}/", l.local_addr().unwrap());
+    let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel::<(String, HeaderMap, Bytes)>();
+    let take = move |Path(p): Path<String>, h: HeaderMap, b: Bytes| async move {
+        let gone = p == "chiuso";
+        tx.send((p, h, b)).unwrap();
+        if gone {
+            StatusCode::GONE
+        } else {
+            StatusCode::CREATED
+        }
+    };
+    tokio::spawn(async move { axum::serve(l, Router::new().route("/{id}", post(take))).await });
+
+    let s = server(Config { push: Some(service.clone()), data: Some(folder("push")), ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", false).await;
+    let subscribe = |id: &str| push::Browser::new(format!("{service}{id}"));
+
+    // Un indirizzo qualunque non si può far chiamare.
+    let (_, evil) = push::Browser::new("https://example.com/x".into());
+    bruno.ask(Ask::Push { push: Some(evil) }).await;
+    assert!(bruno.notice().await.contains("non conosce"));
+
+    let (browser, p) = subscribe("uno");
+    bruno.ask(Ask::Push { push: Some(p) }).await;
+    // Con la pagina davanti non serve.
+    bruno.ask(Ask::Front { on: true }).await;
+    bruno.ask(Ask::Read { with: "x".into(), at: 1 }).await;
+    bruno.office(|_| true).await;
+    anna.say("a", &bruno.tag, Body::text("sei qui?")).await.unwrap();
+    bruno.letter().await;
+    sleep(Duration::from_millis(1500)).await;
+    assert!(calls.try_recv().is_err(), "non doveva suonare");
+
+    drop(bruno.ws);
+    sleep(Duration::from_millis(200)).await;
+    anna.say("b", &bruno.tag, Body::text("riunione alle 9")).await.unwrap();
+    let (id, head, body) = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+    let auth = head["authorization"].to_str().unwrap();
+    assert!(id == "uno" && auth.starts_with("vapid t=") && head["content-encoding"] == "aes128gcm");
+    let page = browser.open(&body);
+    assert_eq!((page["title"].as_str(), page["text"].as_str()), (Some("Anna Prova"), Some("riunione alle 9")));
+    assert_eq!(page["with"], anna.tag);
+
+    // Chi silenzia una chat, o vuole vedere solo chi scrive.
+    let mut bruno = One::enter(&s, "bruno", false).await;
+    let (browser, mut p) = subscribe("due");
+    p.show = video::look::Show::Who;
+    bruno.ask(Ask::Push { push: Some(p) }).await;
+    bruno.ask(Ask::Prefer { wishes: Wishes { mute: vec![EVERYONE.into()], ..Wishes::default() } }).await;
+    bruno.office(|o| !o.mine.mute.is_empty()).await;
+    drop(bruno.ws);
+    sleep(Duration::from_millis(200)).await;
+    anna.say("c", EVERYONE, Body::text("a tutti")).await.unwrap();
+    anna.say("d", &bruno.tag, Body::text("segreto")).await.unwrap();
+    let (id, _, body) = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+    let page = browser.open(&body);
+    assert_eq!((id.as_str(), page["text"].as_str()), ("due", Some("Nuovo messaggio")));
+
+    // Un'iscrizione che non vale più si dimentica.
+    let mut bruno = One::enter(&s, "bruno", false).await;
+    let (_, p) = subscribe("chiuso");
+    bruno.ask(Ask::Push { push: Some(p) }).await;
+    drop(bruno.ws);
+    sleep(Duration::from_millis(200)).await;
+    anna.ask(Ask::Call { title: String::new(), only: vec![bruno.tag.clone()], meeting: None }).await;
+    let (id, head, _) = timeout(Duration::from_secs(5), calls.recv()).await.unwrap().unwrap();
+    assert!(id == "chiuso" && head["ttl"] == "45", "una chiamata suona");
+    sleep(Duration::from_millis(300)).await;
+    anna.say("e", &bruno.tag, Body::text("ci sei?")).await.unwrap();
+    sleep(Duration::from_millis(1500)).await;
+    assert!(calls.try_recv().is_err());
+}

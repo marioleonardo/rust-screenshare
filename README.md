@@ -34,7 +34,8 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Messaggi vocali**, che l'app sa mettere per iscritto. **Messaggi programmati** e promemoria, che partono anche a computer spento.
 - **Organizzazioni**: chi le amministra invita, disattiva ed elimina le persone dalle impostazioni, e la modifica arriva in Zitadel. [Come si attiva](docs/server.md#organizzazioni).
 - **Ctrl+K** cerca persone, room, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
-- **Notifiche** del sistema anche a finestra chiusa, se è attiva l'attesa. "Non disturbare" le spegne.
+- **Notifiche** anche a finestra chiusa: nell'app se è attiva l'attesa, nel browser accendendole. Scegli tu cosa mostrano: di base il testo, tranne nelle chat cifrate. Se sei davanti a un dispositivo gli altri non suonano, e "Non disturbare" le spegne tutte.
+- **Pagina installabile** su telefono e computer. Su iPhone le notifiche arrivano solo dopo averla aggiunta alla schermata Home.
 
 Dal browser i file arrivano a 20 MB. Quello che resta nel browser si cancella uscendo dal team.
 

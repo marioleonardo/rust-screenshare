@@ -421,6 +421,9 @@ impl App {
 
     /// Le novità di un server: notifiche, riunioni, e la mia trasmissione lì.
     fn news(&mut self, l: &Rc<Lobby>, s: &team::State, focused: bool, w: &mut Window) {
+        if s.post.is_some() && s.level >= 4 && s.front != focused {
+            l.front(focused);
+        }
         let mut notes = l.take_notes();
         let soon = crate::chat::remind(&s.meetings, &mut self.squad.told);
         let bell = !soon.is_empty();

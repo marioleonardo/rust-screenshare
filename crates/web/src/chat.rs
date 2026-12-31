@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use video::chat::*;
-use video::look::{Clock, Filter, Icon, Part, Tab};
+use video::look::{About, Clock, Filter, Icon, Note, Part, Tab};
 use video::team::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -21,8 +21,6 @@ use web_sys::*;
 const KEEP: usize = 2000;
 const PAGE: usize = 150;
 const MAX_FILE: f64 = 20e6;
-/// Come cominciano gli id dei promemoria, gli stessi dell'app.
-const REMINDER: &str = "promemoria-";
 /// Un vocale dura al massimo dieci minuti.
 const LONG: f64 = 600e3;
 const QUICK: [&str; 4] = ["👍", "❤", "😂", "🎉"];
@@ -781,7 +779,7 @@ fn received(n: Option<u64>, said: Said) {
         let text = with(|c| Some(c.threads.get(&w)?.find(&id)?.preview()));
         let busy = with(|c| c.card(&me).status == Status::Quiet);
         if let Some(t) = text.filter(|_| n.is_some() && !busy && id.starts_with(REMINDER)) {
-            crate::setup::notify("Promemoria", if look().preview { &t } else { "Hai un promemoria" });
+            crate::setup::notify(Note::new("Promemoria", t, About::Letter));
         }
         return;
     }
@@ -799,17 +797,19 @@ fn received(n: Option<u64>, said: Said) {
         let called = m.names_me(&me);
         let place = if w == EVERYONE || is_group(&w) { format!(" in {}", c.name(&w)) } else { String::new() };
         let show = !quiet && (called || !c.office.mine.mute.contains(&w));
-        show.then(|| (format!("{}{place}", m.from.name), m.preview()))
+        let about = if m.sealed { About::Sealed } else { About::Letter };
+        show.then(|| Note::new(format!("{}{place}", m.from.name), m.preview(), about))
     });
-    if let Some((title, body)) = note.filter(|_| document().hidden()) {
-        crate::setup::notify(&title, if look().preview { &body } else { "Nuovo messaggio" });
+    if let Some(n) = note.filter(|_| document().hidden()) {
+        crate::setup::notify(n);
     }
 }
 
 pub fn event(m: Tell) {
     match m {
-        Tell::Ready { pass, .. } => {
+        Tell::Ready { pass, push, .. } => {
             with(|c| c.pass = pass);
+            crate::push::ready(push);
             // Quello che non era partito parte adesso.
             let old: Vec<(String, String, Body)> = with(|c| {
                 let said = |id: &str| {

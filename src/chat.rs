@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use video::chat::*;
+use video::look::{About, Note};
 use video::team::Ask;
 
 pub use seal::talk::{mentions, reactions, size, Content, Line, Message, Thread, Tick};
@@ -428,7 +429,7 @@ pub fn again(m: &Message) -> Option<Body> {
 }
 
 /// Avvisa per tempo delle riunioni, una volta sola: cinque minuti prima e all'inizio.
-pub fn remind(all: &[Meeting], told: &mut HashSet<(String, u64, bool)>) -> Vec<(String, String)> {
+pub fn remind(all: &[Meeting], told: &mut HashSet<(String, u64, bool)>) -> Vec<Note> {
     let now = now() / 1000;
     let mut out = Vec::new();
     for m in all {
@@ -436,8 +437,9 @@ pub fn remind(all: &[Meeting], told: &mut HashSet<(String, u64, bool)>) -> Vec<(
         if !soon || now > m.start + 120 || !told.insert((m.id.clone(), m.start, started)) {
             continue;
         }
-        let text = if started { "Inizia adesso".into() } else { format!("Tra {} min", (m.start - now).div_ceil(60)) };
-        out.push((m.title.clone(), text));
+        let text: String =
+            if started { "Inizia adesso".into() } else { format!("Tra {} min", (m.start - now).div_ceil(60)) };
+        out.push(Note::new(m.title.clone(), text, About::Event));
     }
     out
 }
@@ -655,10 +657,10 @@ mod tests {
         let start = now() / 1000 + 200;
         let mut m = Meeting { id: "a".into(), title: "Punto".into(), start, ..Meeting::default() };
         let mut told = HashSet::new();
-        assert_eq!(remind(&[m.clone()], &mut told), [("Punto".to_string(), "Tra 4 min".to_string())]);
+        assert_eq!(remind(&[m.clone()], &mut told), [Note::new("Punto", "Tra 4 min", About::Event)]);
         assert!(remind(&[m.clone()], &mut told).is_empty());
         m.start -= 210;
-        assert_eq!(remind(&[m.clone()], &mut told)[0].1, "Inizia adesso");
+        assert_eq!(remind(&[m.clone()], &mut told)[0].text, "Inizia adesso");
         m.start -= 1000;
         assert!(remind(&[m], &mut told).is_empty());
     }
