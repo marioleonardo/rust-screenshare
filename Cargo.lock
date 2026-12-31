@@ -8323,6 +8323,7 @@ dependencies = [
  "futures-util",
  "global-hotkey",
  "gpui-kit",
+ "gpui_platform_apple",
  "igd-next",
  "image",
  "jiff 1.1.1",

@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use gpui_kit::base::test_support::texts;
-use gpui_kit::platform::{current_headless_renderer, current_platform};
+use gpui_kit::platform::current_headless_renderer;
 use gpui_kit::test::{ElementSnapshot, TestEventExt, TestQueryExt, TestWindowExt};
 use gpui_kit::*;
 use screenshare::ui;
@@ -20,11 +20,18 @@ fn shots() -> Option<std::path::PathBuf> {
     std::env::var_os("SHOTS").map(Into::into)
 }
 
+/// Sul Mac il resto della piattaforma vuole il thread principale, che le prove non hanno.
+fn fonts() -> Arc<dyn PlatformTextSystem> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(gpui_platform_apple::AppleTextSystem::new());
+    #[cfg(not(target_os = "macos"))]
+    gpui_kit::platform::current_platform(true).text_system()
+}
+
 impl Hand {
     pub fn new(wide: f32, high: f32) -> Hand {
-        let fonts = current_platform(true).text_system();
         let draw = || if shots().is_some() { current_headless_renderer() } else { Ok(None) };
-        let mut cx = HeadlessAppContext::with_platform(fonts, Arc::new(gpui_kit::assets::AllAssets), draw);
+        let mut cx = HeadlessAppContext::with_platform(fonts(), Arc::new(gpui_kit::assets::AllAssets), draw);
         cx.allow_parking();
         cx.update(gpui_kit::init);
         let mut app = None;
