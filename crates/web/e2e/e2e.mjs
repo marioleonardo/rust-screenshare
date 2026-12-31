@@ -501,7 +501,8 @@ await test("in due senza passare dal server, anche con un ospite", async () => {
   await anna.evaluate(() => document.getElementById("cdirect").click());
   await bruno.waitForFunction(() => !/diretto/.test(document.getElementById("stats").textContent), null, { timeout: 15000 });
   await moves(bruno, "#screen");
-  assert.ok(bruno.screen > seen + 4);
+  for (let i = 0; i < 100 && bruno.screen <= seen + 4; i++) await sleep(100);
+  assert.ok(bruno.screen > seen + 4, "lo schermo non torna dal server");
   await anna.click("#leave");
   await anna.click("#hangup");
   await bruno.click("#hangup");
