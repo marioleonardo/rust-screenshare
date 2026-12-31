@@ -15,6 +15,8 @@ pub enum Bond {
     /// Mi ha scritto: tocca a me accettare o bloccare.
     Asking,
     Open,
+    /// Siamo solo nella stessa room: per scriverle da sola va cercata.
+    Room,
     Blocked,
     /// Le due aziende non sono collegate, o io non posso parlare con l'esterno.
     #[default]
@@ -57,6 +59,8 @@ pub struct Allow {
     pub files: bool,
     /// Chiamarsi, e in chiamata mostrare lo schermo.
     pub calls: bool,
+    /// Room con dentro anche persone loro.
+    pub rooms: bool,
     /// Dare a loro il controllo di un nostro computer.
     pub control: bool,
 }
@@ -65,16 +69,17 @@ pub struct Allow {
 type Switch = (&'static str, fn(&mut Allow) -> &mut bool);
 
 impl Allow {
-    pub const RULES: [Switch; 3] = [
+    pub const RULES: [Switch; 4] = [
         ("Scambiarsi file", |a| &mut a.files),
         ("Chiamarsi e mostrarsi lo schermo", |a| &mut a.calls),
+        ("Avere room in comune", |a| &mut a.rooms),
         ("Far controllare a loro un nostro computer", |a| &mut a.control),
     ];
 }
 
 impl Default for Allow {
     fn default() -> Self {
-        Allow { only: None, files: true, calls: true, control: false }
+        Allow { only: None, files: true, calls: true, rooms: true, control: false }
     }
 }
 

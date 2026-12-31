@@ -413,7 +413,7 @@ pub fn places() -> Vec<(String, String, &'static str)> {
         let people =
             c.contacts.iter().filter(|p| p.tag != c.me.tag).map(|p| (p.tag.clone(), p.name.clone(), "Persona"));
         let groups = c.office.groups.iter().map(|g| (g.id.clone(), g.name.clone(), "Room"));
-        let far = c.office.outside.iter().map(|o| (o.card.tag.clone(), o.name.clone(), "Altra azienda"));
+        let far = c.office.friends().map(|o| (o.card.tag.clone(), o.name.clone(), "Altra azienda"));
         people.chain(far).chain(groups).chain([(EVERYONE.into(), "Tutto il team".into(), "Room")]).collect()
     })
 }
@@ -735,7 +735,7 @@ fn submit(at: Option<u64>) {
         }
         return;
     }
-    let mentions = with(|c| mentions(&t, &c.contacts));
+    let mentions = with(|c| mentions(&t, &[&c.contacts[..], &c.office.visitors(&w)].concat()));
     let body = match with(|c| c.answer.clone()) {
         Some(Answer::Edit(to)) => Body::Edit { to, text: t },
         Some(Answer::Reply(to, _)) => with(|c| c.view.text(t, Some(to), mentions)),
@@ -780,7 +780,9 @@ fn typing() {
     let word = word.filter(|(_, w)| !w.contains([' ', '\n']) && w.chars().count() < 30);
     let found: Vec<(usize, String)> = word.map_or(Vec::new(), |(i, w)| {
         with(|c| {
-            let all = c.contacts.iter().filter(|p| p.tag != c.me.tag).map(|p| p.name.clone()).chain(["tutti".into()]);
+            let far = c.with.as_ref().map(|w| c.office.visitors(w)).unwrap_or_default();
+            let here = c.contacts.iter().filter(|p| p.tag != c.me.tag).cloned();
+            let all = here.chain(far).map(|p| p.name).chain(["tutti".into()]);
             all.filter(|n| n.to_lowercase().starts_with(&w)).take(5).map(|n| (i, n)).collect()
         })
     });
@@ -1147,8 +1149,11 @@ fn edit_group(g: Group) {
 }
 
 fn members() {
-    let all = contacts();
     let Some(g) = with(|c| c.group.clone()) else { return };
+    let far = |(tag, name): (&String, &String)| Contact { tag: tag.clone(), name: name.clone() };
+    let mut all = contacts();
+    all.extend(with(|c| c.office.invitable(&g).map(far).collect::<Vec<_>>()));
+    show("lgdirect", with(|c| c.office.partner(&g).is_none()));
     // Una room già aperta resta aperta.
     let fixed = !g.id.is_empty() && g.members.is_empty();
     let chips = all.into_iter().filter(|_| !fixed).map(|p| {
@@ -1251,7 +1256,7 @@ fn talks() {
     let all = with(|c| {
         let mut tags: HashSet<String> = c.contacts.iter().map(|p| p.tag.clone()).collect();
         tags.extend(c.office.groups.iter().map(|g| g.id.clone()));
-        tags.extend(c.office.outside.iter().map(|o| o.card.tag.clone()));
+        tags.extend(c.office.friends().map(|o| o.card.tag.clone()));
         tags.extend(c.threads.keys().cloned());
         tags.insert(EVERYONE.into());
         tags.insert(c.me.tag.clone());
@@ -1399,6 +1404,7 @@ fn header(w: &str) {
         let t =
             if g.members.is_empty() { "aperta a tutto il team".into() } else { format!("{} persone", g.members.len()) };
         all.push(el("span", "hint", &t));
+        all.extend(office.partner(g).map(|p| el("span", "hint", &format!("con {p}"))));
     }
     if sealed {
         let e = el("span", "hint pill", "");
@@ -1459,7 +1465,7 @@ fn header(w: &str) {
                 draw();
             }
         };
-        if w == EVERYONE || is_group(w) {
+        if w == EVERYONE || group.as_ref().is_some_and(|g| office.partner(g).is_none()) {
             let w = w.to_string();
             add(toggle("Apri da sole le trasmissioni", !closed().contains(&w), move |on| {
                 let mut all = closed();
@@ -1515,6 +1521,14 @@ fn header(w: &str) {
             }));
         }
         if let Some(g) = group {
+            if !g.members.is_empty() {
+                let mut names = with(|c| {
+                    let own = |m: &String| if *m == me { c.me.name.clone() } else { c.name(m) };
+                    g.members.iter().map(own).collect::<Vec<_>>()
+                });
+                names.sort_by_key(|n| n.to_lowercase());
+                add(el("span", "hint", &format!("Ci sono {}.", names.join(", "))));
+            }
             if g.by == me {
                 add(button("small", "Modifica room", move || edit_group(g.clone())));
             }

@@ -65,7 +65,7 @@ impl App {
             for c in state.contacts.iter().filter(|c| c.tag != me.tag) {
                 add(&c.name, &kind("Persona"), To::Talk(l.server.clone(), c.tag.clone()));
             }
-            for o in &state.office.outside {
+            for o in state.office.friends() {
                 add(&o.name, &kind("Altra azienda"), To::Talk(l.server.clone(), o.card.tag.clone()));
             }
             for g in &state.office.groups {

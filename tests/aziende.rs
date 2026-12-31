@@ -92,6 +92,27 @@ fn due_aziende_dall_app() {
     assert_eq!(away.len(), 32);
     h.click("Esci dalla chiamata");
 
+    // Una room con dentro anche lui.
+    h.click("Crea una room");
+    h.write("Nome della room", "Lancio");
+    h.click("Fabio Prova (Beta)");
+    h.shot("room-fuori-nuova");
+    h.click("Crea");
+    h.sees("Anna Prova, Fabio Prova (Beta)");
+    h.shot("room-fuori-chi");
+    h.click("Torna ai messaggi");
+    h.sees("con Beta");
+    let room = rt.block_on(hear(&mut fabio, |t| match t {
+        Tell::Office { office } => office.groups.first().map(|g| g.id.clone()),
+        _ => None,
+    }));
+    let (id, body) = ("f2".to_string(), Body::text("Eccomi nella room"));
+    rt.block_on(say(&mut fabio, Ask::Say { id, to: room, body }));
+    h.sees("Eccomi nella room");
+    h.gone("Trasmetti qui");
+    h.shot("room-fuori");
+    h.click("Fabio Prova (Beta)");
+
     // Bloccare e tornare indietro.
     h.click("Altro");
     h.menu("Blocca");

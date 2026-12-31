@@ -528,7 +528,7 @@ impl App {
         for c in s.contacts.iter().filter(|c| c.tag != me) {
             all.insert(c.tag.clone(), line(&c.tag, c.name.clone()));
         }
-        for o in &s.office.outside {
+        for o in s.office.friends() {
             all.insert(o.card.tag.clone(), line(&o.card.tag, o.name.clone()));
         }
         for g in &s.office.groups {
@@ -737,7 +737,7 @@ impl App {
             page = page.child(weak(format!("{} sta scrivendo…", t.0.name), cx).px_4().py_1());
             self.later(1000);
         }
-        let shut = |o: &Outside| matches!(o.bond, Bond::Cut | Bond::Blocked);
+        let shut = |o: &Outside| matches!(o.bond, Bond::Cut | Bond::Blocked | Bond::Room);
         let foot = match view {
             View::Files => div(),
             _ if s.office.outsider(with).is_some_and(shut) => div(),
@@ -819,6 +819,7 @@ impl App {
                 0 => "aperta a tutto il team".into(),
                 n => format!("{n} persone"),
             });
+            notes.extend(s.office.partner(g).map(|p| format!("con {p}")));
         }
         let mut under = div().flex().items_center().gap_2().overflow_hidden();
         under = under.children(notes.into_iter().map(|n| weak(n, cx).truncate()));
@@ -840,7 +841,7 @@ impl App {
         })));
         let closed = group.and_then(|g| g.door.as_ref()).is_some_and(|d| d.closed);
         if s.level >= 3 && group.is_some() {
-            if !closed {
+            if !closed && group.is_some_and(|g| s.office.partner(g).is_none()) {
                 let id = with.to_string();
                 bar = bar.child(tool("monitor-up", "Trasmetti qui", false, cx).on_click(does(cx, move |a, _, _| {
                     (a.squad.room, a.tab) = (Some(id.clone()), Tab::Cast);
@@ -1023,21 +1024,25 @@ impl App {
         let mut form = kit::column().gap_4().w_full().max_w(u(560.0)).p_5();
         form = form.child(kit::title(if new { "Nuova room" } else { "Modifica room" })).child(name);
         form = form.children(self.door_form(s, &g, w, cx));
+        let partner = s.office.partner(&g);
         let near = "In due, collegatevi direttamente senza passare dal server";
         let near = kit::check(near, g.direct == Some(true), cx, |a, on, _, _| change(a, |g| g.direct = Some(on)));
         let why = weak("È più veloce, ma i due si mostrano l'indirizzo di rete. Vale anche con un ospite.", cx);
-        form = form.child(kit::column().gap_1().child(near).child(why));
+        if partner.is_none() {
+            form = form.child(kit::column().gap_1().child(near).child(why));
+        }
         if new || !g.members.is_empty() {
             let mut all = row();
-            for c in s.contacts.iter().filter(|c| c.tag != me) {
-                let (on, tag) = (g.members.contains(&c.tag), c.tag.clone());
-                all =
-                    all.child(kit::pick(SharedString::from(c.tag.clone()), c.name.clone(), on, cx, move |a, _, _| {
-                        change(a, |g| match on {
-                            true => g.members.retain(|t| *t != tag),
-                            false => g.members.push(tag.clone()),
-                        })
-                    }));
+            for (tag, name) in
+                s.contacts.iter().filter(|c| c.tag != me).map(|c| (&c.tag, &c.name)).chain(s.office.invitable(&g))
+            {
+                let (on, tag) = (g.members.contains(tag), tag.clone());
+                all = all.child(kit::pick(SharedString::from(tag.clone()), name.clone(), on, cx, move |a, _, _| {
+                    change(a, |g| match on {
+                        true => g.members.retain(|t| *t != tag),
+                        false => g.members.push(tag.clone()),
+                    })
+                }));
             }
             let t = match g.door {
                 Some(_) => "Chi ne fa parte da subito. Gli altri del team possono entrare col codice.",
@@ -1099,7 +1104,8 @@ impl App {
         let word = draft.rfind('@').map(|i| (i, draft[i + 1..].to_lowercase()));
         if let Some((i, q)) = word.filter(|(_, w)| !w.contains(['\n', ' ']) && w.chars().count() < 30) {
             let me = s.me.as_ref().map_or("", |m| &*m.tag);
-            let known = s.contacts.iter().filter(|c| c.tag != me).map(|c| c.name.as_str()).chain(["tutti"]);
+            let far = s.office.visitors(with);
+            let known = s.contacts.iter().filter(|c| c.tag != me).chain(&far).map(|c| c.name.as_str()).chain(["tutti"]);
             let found = known.filter(|n| n.to_lowercase().starts_with(&q)).take(5).map(|n| {
                 let (with, text) = (with.to_string(), format!("{}@{n} ", &draft[..i]));
                 button(format!("@{n}")).small().on_click(does(cx, move |a, _, _| {
@@ -1190,7 +1196,11 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let mentions = self.with(|l| chat::mentions(&text, &l.state().contacts)).unwrap_or_default();
+        let named = |l: &Lobby| {
+            let s = l.state();
+            chat::mentions(&text, &[&s.contacts[..], &s.office.visitors(&with)].concat())
+        };
+        let mentions = self.with(named).unwrap_or_default();
         let body = match &self.talk.answer {
             Some(Answer::Edit(to)) => Body::Edit { to: to.clone(), text },
             Some(Answer::Reply(to, _)) => self.talk.view.text(text, Some(to.clone()), mentions),

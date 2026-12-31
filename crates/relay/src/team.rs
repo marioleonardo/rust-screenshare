@@ -4,6 +4,7 @@
 
 pub(crate) mod away;
 pub(crate) mod fed;
+mod shared;
 
 use crate::admin::{Admin, Change};
 use crate::apps::Apps;
@@ -166,12 +167,21 @@ struct Cut {
     since: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Circle {
     org: String,
     group: Group,
     /// Da quando ognuno è dentro.
     since: HashMap<String, u64>,
+    /// È di un'altra azienda: questa è la copia.
+    #[serde(default)]
+    host: Option<String>,
+    /// L'altra azienda la vuole cifrata.
+    #[serde(default)]
+    seal: bool,
+    /// L'ultima uscita di una persona dell'altra azienda.
+    #[serde(default)]
+    heard: u64,
 }
 
 /// Un avviso per posta da mandare se intanto non torna.
@@ -931,7 +941,12 @@ impl Inner {
     fn sealed(&self, org: &str, me: &str, to: &str, readers: &[&Home]) -> bool {
         let open = to == EVERYONE || self.circle(org, me, to).is_some_and(|c| c.group.members.is_empty());
         let rule = if open && self.rules.seal == Rule::Choice { Rule::Off } else { self.rules.seal };
-        Self::wanted(rule, Wishes::seals, me, to, readers) || self.fed.sealed(me, to)
+        Self::wanted(rule, Wishes::seals, me, to, readers) || self.fed.sealed(me, to) || self.sealed_room(org, me, to)
+    }
+
+    fn sealed_room(&self, org: &str, me: &str, to: &str) -> bool {
+        let c = self.circle(org, me, to);
+        c.is_some_and(|c| c.seal || c.partner(&self.fed).is_some_and(|h| self.fed.strict(h)))
     }
 
     fn office(&self, s: &Session, homes: &HashMap<(&str, &str), &Home>) -> Office {
@@ -958,7 +973,8 @@ impl Inner {
             look(&g.id, &inside);
         }
         team.iter().filter(|h| h.tag != me).for_each(|h| look(&h.tag, &[mine, h]));
-        let outside = self.fed.outside(&s.org, me);
+        let mut outside = self.fed.outside(&s.org, me);
+        outside.extend(self.neighbours(&s.org, me));
         outside.iter().for_each(|o| look(&o.card.tag, &[mine]));
         Office {
             rules: self.rules,
@@ -1101,8 +1117,10 @@ impl Inner {
         if name.is_empty() {
             return self.notice(id, "scrivi un nome per la room");
         }
-        let known = |t: &String| self.homes.iter().any(|h| h.org == org && h.tag == *t);
-        let mut members: Vec<String> = g.members.into_iter().filter(known).collect();
+        let mut members = match self.invited(&org, &me, &g) {
+            Ok(m) => m,
+            Err(e) => return self.notice(id, &e),
+        };
         if g.door.is_some() && !self.rules.guests {
             return self.notice(id, "questo server non accetta ospiti senza account");
         }
@@ -1127,7 +1145,8 @@ impl Inner {
             let door = g.door.map(|d| Door { code: new_code(), closed: false, used: at / 1000, ..d });
             let group = Group { id: format!("g{}", secret()), name, by: me, members, door, direct: g.direct };
             let new = Tell::Room { group: group.id.clone() };
-            self.circles.push(Circle { org, group, since });
+            self.circles.push(Circle { org, group, since, ..Circle::default() });
+            self.fed.nudge.notify_waiters();
             self.dirty = true;
             self.refresh();
             return self.send(id, &new);
@@ -1161,6 +1180,7 @@ impl Inner {
                 self.close_room(&g.id);
             }
             self.align(&g.id);
+            self.evict();
         }
         self.dirty = true;
         self.refresh();
@@ -1172,10 +1192,20 @@ impl Inner {
         for c in self.circles.iter_mut().filter(|c| c.org == org) {
             let g = &mut c.group;
             let open = g.members.is_empty();
+            if let Some(h) = c.host.as_ref().filter(|_| g.members.iter().any(|m| m == gone)) {
+                self.fed.leave(h, &g.id, gone);
+            }
             g.members.retain(|m| m != gone);
             c.since.remove(gone);
             if g.by == gone {
-                let first = || c.since.iter().min_by_key(|(t, at)| (**at, (*t).clone())).map(|(t, _)| t.clone());
+                let here = |t: &&String| self.fed.far(t).is_none();
+                let first = || {
+                    c.since
+                        .iter()
+                        .filter(|(t, _)| here(t))
+                        .min_by_key(|(t, at)| (**at, (*t).clone()))
+                        .map(|(t, _)| t.clone())
+                };
                 g.by = admin.map(String::from).or_else(first).unwrap_or_default();
                 if !open && !g.by.is_empty() && !g.members.contains(&g.by) {
                     g.members.push(g.by.clone());
@@ -1188,6 +1218,7 @@ impl Inner {
             }
         }
         self.circles.retain(|c| !c.group.id.is_empty());
+        self.evict();
     }
 
     fn room_for(&self, meeting: &str) -> Result<(), (String, bool)> {
@@ -1205,6 +1236,9 @@ impl Inner {
         let Some(at) = self.circles.iter().position(|c| c.org == org && c.group.id == group && c.group.has(&me)) else {
             return;
         };
+        if let Some(h) = self.circles[at].host.clone() {
+            self.fed.leave(&h, group, &me);
+        }
         let g = &mut self.circles[at];
         if g.group.by == me {
             self.circles.remove(at);
@@ -1213,6 +1247,7 @@ impl Inner {
             g.since.remove(&me);
         }
         self.align(group);
+        self.evict();
         self.dirty = true;
         self.refresh();
     }
@@ -3250,7 +3285,7 @@ mod tests {
         let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
         let since = members.iter().zip(1..).map(|(m, n)| (m.clone(), n)).collect();
         let group = Group { id: id.into(), name: id.into(), by: by.into(), members, door, direct: None };
-        Circle { org: "o".into(), group, since }
+        Circle { org: "o".into(), group, since, ..Circle::default() }
     }
 
     #[test]

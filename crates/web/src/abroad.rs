@@ -69,6 +69,7 @@ pub fn bar(o: &Outside) -> Option<Element> {
     let (t, all) = match o.bond {
         Bond::Open => return None,
         Bond::Asked => (format!("Non ha ancora accettato. Puoi scrivere al massimo {FIRST} messaggi."), vec![]),
+        Bond::Room => (format!("Siete solo nella stessa room. Per scrivervi da soli cercala: {}", o.address), vec![]),
         Bond::Asking => (
             format!("{} ({}) vuole parlarti. Finché non accetti non sa se ci sei.", o.name, o.address),
             vec![answer("primary", "Accetta", true), answer("danger", "Blocca", false)],
@@ -88,7 +89,7 @@ pub fn bar(o: &Outside) -> Option<Element> {
 
 /// Non le si può scrivere, qualunque cosa si faccia.
 pub fn shut(o: &Outside) -> bool {
-    matches!(o.bond, Bond::Cut | Bond::Blocked)
+    matches!(o.bond, Bond::Cut | Bond::Blocked | Bond::Room)
 }
 
 fn deal(deal: Deal) {

@@ -1351,6 +1351,30 @@ await test("due aziende si parlano, ognuna dal suo server", async () => {
   await far.waitForSelector("text=La chiamata è finita.");
   await far.close();
 
+  // Una room con dentro tutte e due.
+  await anna.click("#tab-chat");
+  await anna.click("#newgroup");
+  await anna.fill("#gtopic", "Lancio");
+  await anna.click('#members >> text="Dario Prova (Beta)"');
+  await anna.waitForSelector("#lgdirect", { state: "hidden" });
+  await anna.click("#group >> text=Salva");
+  await anna.waitForSelector("#chead >> text=con Beta");
+  await anna.fill("#msg", "Partiamo lunedì");
+  await anna.keyboard.press("Enter");
+  await dario.click("#tab-chat");
+  await dario.click('#talks >> text="Lancio"');
+  await dario.waitForSelector("#log >> text=Partiamo lunedì");
+  await dario.waitForSelector("#chead >> text=con Alfa");
+  await dario.fill("#msg", "Va bene");
+  await dario.keyboard.press("Enter");
+  await anna.waitForSelector("#log >> text=Va bene");
+  assert.doesNotMatch(await anna.textContent("#p-chat"), /sta scrivendo/);
+  if (shots) await dario.screenshot({ path: `${shots}/room-fuori-la.png` });
+  await anna.click('[aria-label="Altro"]');
+  await anna.waitForSelector("text=Ci sono Anna Prova, Dario Prova (Beta).");
+  if (shots) await anna.screenshot({ path: `${shots}/room-fuori.png` });
+  await anna.click('#talks >> text="Dario Prova (Beta)"');
+
   // Un'azienda interrompe: subito, per tutte e due.
   await dario.click("#tab-settings");
   await dario.click("#topics >> text=Altre aziende");

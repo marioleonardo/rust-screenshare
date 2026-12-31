@@ -1570,3 +1570,136 @@ async fn chi_perde_l_accesso_esce_anche_dalla_chiamata_di_un_altra_azienda() {
     timeout(Duration::from_secs(20), end).await.expect("doveva uscire");
     assert!(cross(&b, &ticket).await.is_none());
 }
+
+#[tokio::test]
+async fn una_room_in_comune_tra_due_aziende() {
+    let a = company("com-a", |c| c.history = Rule::On).await;
+    let b = company("com-b", |_| ()).await;
+    let mut anna = One::enter(&a, "anna", true).await;
+    let mut bruno = One::enter(&a, "bruno", true).await;
+    let mut dario = One::enter(&b, "dario", true).await;
+    let mut fabio = One::enter(&b, "fabio", true).await;
+    anna.deal(add(&b, "Beta")).await;
+    dario.deal(add(&a, "Alfa")).await;
+    linked(&mut dario, true).await;
+    linked(&mut anna, true).await;
+    let ft = anna.find(&format!("fabio.prova@{}", b.addr)).await.unwrap();
+    let all = vec![bruno.tag.clone(), ft.clone()];
+
+    // Ci si mette solo chi si è già accettato, e mai in una room col link.
+    let lancio = Group { name: "Lancio".into(), members: all.clone(), ..Group::default() };
+    anna.ask(Ask::Group { group: lancio.clone() }).await;
+    assert!(anna.notice().await.contains("accettato"));
+    anna.say("m", &ft, Body::text("buongiorno")).await.unwrap();
+    fabio.letter().await;
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    anna.outside(|o| o.bond == Bond::Open).await;
+    let mut room = anna.create(None, all.clone()).await;
+    let g = room.id.clone();
+    let there = |o: &Office, g: &str| o.groups.iter().any(|x| x.id == g);
+
+    // Fabio la vede, sa di chi è, e conosce Bruno solo da lì.
+    let o = fabio.state(|o| there(o, &g)).await;
+    assert_eq!((o.groups[0].members.len(), o.partner(&o.groups[0])), (3, Some("Alfa")));
+    let x = o.outsider(&bruno.tag).unwrap();
+    assert_eq!((x.bond, x.name.as_str()), (Bond::Room, "Bruno Prova (Alfa)"));
+    assert!(fabio.say("no", &bruno.tag, Body::text("?")).await.is_err());
+    fabio.ask(Ask::Group { group: Group { name: "Mia".into(), ..room.clone() } }).await;
+    assert!(fabio.notice().await.contains("creata"));
+    assert!(dario.say("no", &g, Body::text("?")).await.is_err(), "non c'è dentro");
+
+    // I messaggi arrivano a tutti, con l'azienda accanto al nome.
+    bruno.state(|o| there(o, &g)).await;
+    bruno.say("1", &g, Body::text("ciao")).await.unwrap();
+    for (o, name) in [(&mut anna, "Bruno Prova"), (&mut fabio, "Bruno Prova (Alfa)")] {
+        let l = o.letter().await;
+        assert_eq!((l.id.as_str(), l.to.as_str(), l.from.name.as_str()), ("1", g.as_str(), name));
+    }
+    fabio.say("2", &g, Body::text("eccomi")).await.unwrap();
+    for o in [&mut anna, &mut bruno] {
+        let l = o.letter().await;
+        assert_eq!((l.id.as_str(), l.from.name.as_str()), ("2", "Fabio Prova (Beta)"));
+    }
+    fabio.ask(Ask::Typing { to: g.clone() }).await;
+    bruno.hear(|t| matches!(t, Tell::Typing { with, .. } if with == g).then_some(())).await;
+
+    // La cronologia è accesa solo dalla prima.
+    assert_eq!(bruno.past(&g).await, ["1", "2"]);
+    assert_ne!(fabio.past(&g).await, ["1", "2"]);
+
+    // Se uno la vuole cifrata vale per tutti.
+    bruno.ask(wishes(|w| w.seal = vec![g.clone()])).await;
+    fabio.state(|o| o.sealed == [g.clone()]).await;
+    assert!(fabio.say("no", &g, Body::text("in chiaro")).await.unwrap_err().contains("cifrata"));
+    bruno.ask(wishes(|_| ())).await;
+    fabio.state(|o| o.sealed.is_empty()).await;
+    fabio.ask(wishes(|w| w.seal = vec![g.clone()])).await;
+    bruno.state(|o| o.sealed == [g.clone()]).await;
+    fabio.ask(wishes(|_| ())).await;
+    bruno.state(|o| o.sealed.is_empty()).await;
+
+    // Ci si chiama anche tra chi si conosce solo da qui, da una parte e dall'altra.
+    let ring = |me: &One, o: &Group| {
+        let only = o.members.iter().filter(|t| **t != me.tag).cloned().collect();
+        Ask::Call { title: "Lancio".into(), only, meeting: None }
+    };
+    bruno.ask(ring(&bruno, &room)).await;
+    let call = bruno.called().await;
+    bruno.ask(Ask::Join { share: call }).await;
+    let c = calls(&mut fabio, |c| c.away.is_some()).await;
+    assert_eq!(c.by.name, "Bruno Prova (Alfa)");
+    let mut far = cross(&b, &c.away.unwrap()).await.unwrap();
+    far.called().await;
+    calls(&mut anna, |c| c.people.len() == 2).await;
+
+    // Chi esce dalla room esce anche dalla chiamata, e la prima azienda lo sa.
+    fabio.ask(Ask::Quit { group: g.clone() }).await;
+    fabio.state(|o| o.groups.is_empty()).await;
+    let o = anna.state(|o| o.groups[0].members.len() == 2).await;
+    assert_eq!(o.partner(&o.groups[0]), None);
+    closed(&mut far).await;
+    bruno.ask(Ask::Leave { share: call }).await;
+
+    // Chi l'ha creata può rimetterlo.
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    fabio.state(|o| there(o, &g)).await;
+    fabio.ask(ring(&fabio, &room)).await;
+    fabio.called().await;
+    assert!(calls(&mut bruno, |c| c.away.is_some()).await.ring);
+
+    // Chi amministra può non volerle: spariscono da lui, e di qua resta la room senza di loro.
+    dario.deal(Deal::Allow { allow: Allow { rooms: false, ..Allow::default() } }).await;
+    fabio.state(|o| o.groups.is_empty()).await;
+    anna.state(|o| o.groups[0].members.len() == 2).await;
+    dario.deal(Deal::Allow { allow: Allow::default() }).await;
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    fabio.state(|o| there(o, &g)).await;
+
+    // Bloccare chi la gestisce è uscirne.
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: false }).await;
+    fabio.state(|o| o.groups.is_empty()).await;
+    anna.state(|o| o.groups[0].members.len() == 2).await;
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    fabio.state(|o| there(o, &g)).await;
+
+    // Se chi l'ha creata la chiude, sparisce anche di là; se le aziende si lasciano, pure.
+    room.id.clear();
+    let two = anna.create_as("Due", room).await;
+    fabio.state(|o| o.groups.len() == 2).await;
+    anna.ask(Ask::Quit { group: g.clone() }).await;
+    fabio.state(|o| o.groups.len() == 1 && there(o, &two)).await;
+    dario.deal(Deal::Remove { host: a.addr.clone() }).await;
+    fabio.state(|o| o.groups.is_empty()).await;
+    anna.state(|o| o.groups.iter().all(|x| o.partner(x).is_none() && x.members.len() == 2)).await;
+    for s in [a, b] {
+        std::fs::remove_dir_all(s.cfg.data.unwrap()).unwrap();
+    }
+}
+
+impl One {
+    async fn create_as(&mut self, name: &str, group: Group) -> String {
+        self.ask(Ask::Group { group: Group { name: name.into(), ..group } }).await;
+        self.hear(|t| if let Tell::Room { group } = t { Some(group) } else { None }).await
+    }
+}

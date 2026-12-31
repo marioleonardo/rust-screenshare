@@ -451,6 +451,34 @@ impl Office {
     pub fn outsider(&self, tag: &str) -> Option<&crate::ally::Outside> {
         self.outside.iter().find(|o| o.card.tag == tag)
     }
+
+    /// Chi si conosce di persona, non solo perché è in una room.
+    pub fn friends(&self) -> impl Iterator<Item = &crate::ally::Outside> {
+        self.outside.iter().filter(|o| o.bond != crate::ally::Bond::Room)
+    }
+
+    /// Chi di un'altra azienda si può mettere in questa room, o c'è già. Una sola azienda, e mai col link.
+    pub fn invitable<'a>(&'a self, g: &'a Group) -> impl Iterator<Item = (&'a String, &'a String)> {
+        let partner = self.partner(g);
+        let fits = move |o: &&crate::ally::Outside| {
+            g.members.contains(&o.card.tag)
+                || g.door.is_none() && o.bond == crate::ally::Bond::Open && partner.is_none_or(|p| p == o.company)
+        };
+        self.outside.iter().filter(fits).map(|o| (&o.card.tag, &o.name))
+    }
+
+    /// Chi di un'altra azienda si può nominare in questa conversazione.
+    pub fn visitors(&self, with: &str) -> Vec<Contact> {
+        let group = self.groups.iter().find(|g| g.id == with);
+        let there = |t: &String| group.is_some_and(|g| g.members.contains(t));
+        let all = self.outside.iter().filter(|o| there(&o.card.tag));
+        all.map(|o| Contact { tag: o.card.tag.clone(), name: o.name.clone() }).collect()
+    }
+
+    /// L'altra azienda che è in questa room.
+    pub fn partner(&self, g: &Group) -> Option<&str> {
+        g.members.iter().find_map(|m| self.outsider(m)).map(|o| o.company.as_str())
+    }
 }
 
 /// Da dove entra una persona.

@@ -64,6 +64,9 @@ impl App {
             Bond::Asked => {
                 bar.child(say(format!("Non ha ancora accettato. Puoi scrivere al massimo {FIRST} messaggi.")))
             }
+            Bond::Room => {
+                bar.child(say(format!("Siete solo nella stessa room. Per scrivervi da soli cercala: {}", o.address)))
+            }
             Bond::Asking => bar
                 .child(say(format!("{} ({}) vuole parlarti. Finché non accetti non sa se ci sei.", o.name, o.address)))
                 .child(primary("Accetta").small().on_click(answer(true)))
