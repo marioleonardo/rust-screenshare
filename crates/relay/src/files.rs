@@ -1,5 +1,6 @@
 //! I file della chat, di passaggio: spariscono appena li hanno tutti, o dopo una settimana.
 
+use crate::team;
 use axum::body::Body;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use tokio::io::AsyncWriteExt;
 
 const WEEK: u64 = 7 * 24 * 3600;
 const HOUR: u64 = 3600;
+/// File in attesa che può avere uno solo.
+const MAX_EACH: usize = 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -89,7 +92,9 @@ impl Files {
         let mut all = self.all.lock().unwrap();
         all.retain(|id, e| {
             let age = now.saturating_sub(e.born);
-            let keep = age < if e.to.is_empty() { HOUR } else { WEEK };
+            // Da un'altra azienda il messaggio arriva subito dopo.
+            let alone = if e.from.starts_with(team::OUTSIDE) { HOUR / 6 } else { HOUR };
+            let keep = age < if e.to.is_empty() { alone } else { WEEK };
             if !keep {
                 self.forget(id);
             }
@@ -109,6 +114,12 @@ impl Files {
         self.sweep();
         let full =
             || self.all.lock().unwrap().values().map(|e| e.size).sum::<u64>() + self.coming.load(Relaxed) > self.total;
+        // Nessuno da solo può riempire lo spazio di tutti.
+        let share = |n: u64| {
+            let all = self.all.lock().unwrap();
+            let his = || all.values().filter(|e| e.from == from);
+            his().map(|e| e.size).sum::<u64>() + n > self.total / 4 || his().count() >= MAX_EACH
+        };
         // Si libera anche se chi carica se ne va a metà.
         let mut mine = Coming(&self.coming, 0);
         let io = |e: std::io::Error| {
@@ -127,10 +138,16 @@ impl Files {
                 if mine.1 > self.max {
                     return Err(format!("il file supera i {} MB", self.max >> 20));
                 }
+                if share(mine.1) {
+                    return Err("hai già troppi file in attesa che altri li prendano: riprova più tardi".into());
+                }
                 if full() {
                     return Err("il server è pieno: riprova più tardi".into());
                 }
                 f.write_all(&b).await.map_err(io)?;
+            }
+            if share(mine.1) {
+                return Err("hai già troppi file in attesa che altri li prendano: riprova più tardi".into());
             }
             f.flush().await.map_err(io)?;
             Ok(mine.1)
@@ -221,9 +238,10 @@ mod tests {
         f.got(&id, "c");
         assert!(!path.exists() && std::fs::read_dir(dir.join("file")).unwrap().next().is_none());
         // Venti file grandi al massimo, poi basta.
-        for _ in 0..20 {
-            f.put("a", Body::from(vec![0; 1000])).await.unwrap();
+        for n in 0..20 {
+            f.put(&format!("{}", n / 5), Body::from(vec![0; 1000])).await.unwrap();
         }
+        assert!(f.put("0", Body::from("x")).await.unwrap_err().contains("in attesa"), "da solo non riempie tutto");
         assert!(f.put("a", Body::from("x")).await.unwrap_err().contains("pieno"));
         assert_eq!(f.coming.load(Relaxed), 0);
         std::fs::remove_dir_all(dir).unwrap();

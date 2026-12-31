@@ -10,7 +10,7 @@ const LOCKOUT: Duration = Duration::from_secs(60);
 /// Collegamenti ancora anonimi, per indirizzo e in tutto. Chi trasmette può mandare messaggi
 /// grandi, quindi ha un limite più stretto.
 const VIEWERS: (usize, usize) = (512, 4096);
-const PUBLISHERS: (usize, usize) = (4, 16);
+const PUBLISHERS: (usize, usize) = (4, 64);
 
 #[derive(Default)]
 pub struct Gate {
@@ -46,10 +46,10 @@ impl Drop for Pass {
     }
 }
 
-/// Con IPv6 una sola persona ha miliardi di indirizzi: conta la rete.
+/// Con IPv6 una sola persona ha miliardi di indirizzi: conta la rete, che di solito è una /56.
 pub fn network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
-        IpAddr::V6(v) => IpAddr::V6((u128::from(v) >> 64 << 64).into()),
+        IpAddr::V6(v) => IpAddr::V6((u128::from(v) >> 72 << 72).into()),
         v4 => v4,
     }
 }

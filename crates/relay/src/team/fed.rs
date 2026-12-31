@@ -23,11 +23,19 @@ const DRIFT: u64 = 5 * 60 * 1000;
 const BEAT: Duration = Duration::from_secs(60);
 const GONE: Duration = Duration::from_secs(150);
 const MAX_ALLIES: usize = 50;
-const MAX_FAR: usize = 5000;
+/// Persone che si conoscono di ogni azienda.
+const MAX_FAR: usize = 2000;
 const MAX_BONDS: usize = 500;
+/// Sconosciuti di una stessa azienda in attesa che uno li accetti.
+const MAX_ASKING: usize = 20;
 /// Quante persone può cercare un'altra azienda, al minuto.
 const MAX_FINDS: usize = 30;
+/// Al posto dei primi messaggi contati: prima di essere bloccato era stato accettato.
+const TALKED: u8 = u8::MAX;
 const MAX_ITEMS: usize = 200;
+/// Quante cose può dire un'altra azienda: di colpo, e al secondo.
+const BURST: f32 = 2000.0;
+const PACE: f32 = 50.0;
 /// Quante room alla volta: una può pesare centomila byte.
 const ROOMS: usize = 10;
 const LOST: &str = "l'altra azienda non risponde: riprova più tardi";
@@ -83,6 +91,8 @@ pub(super) struct Ally {
     heard: Option<Instant>,
     #[serde(skip)]
     finds: Vec<Instant>,
+    #[serde(skip)]
+    budget: Option<(f32, Instant)>,
     /// Quello che, se non passa subito, non serve più.
     #[serde(skip)]
     quick: Vec<Item>,
@@ -200,7 +210,7 @@ pub struct Mind {
 
 /// La casella dei messaggi in partenza.
 fn queue(host: &str) -> String {
-    format!("fuori.{host}")
+    format!("{OUTSIDE}{host}")
 }
 
 /// Un nome che si può leggere a voce.
@@ -209,7 +219,7 @@ fn finger(key: &str) -> String {
     h.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ")
 }
 
-fn plain_tag(t: &str) -> bool {
+pub(super) fn plain_tag(t: &str) -> bool {
     t.len() == 24 && t.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
@@ -262,7 +272,38 @@ fn words(to: &str, from: &str, at: u64, nonce: &str, path: &str, body: &str) -> 
     format!("rustrovo-federazione-1\n{to}\n{from}\n{at}\n{nonce}\n{path}\n{body}")
 }
 
+/// La risposta è firmata anche lei: chi si prende l'indirizzo di un'azienda non si prende la sua chiave.
+fn echo(to: &str, from: &str, nonce: &str, path: &str, body: &str) -> String {
+    format!("rustrovo-risposta-1\n{to}\n{from}\n{nonce}\n{path}\n{body}")
+}
+
+const ECHO: &str = "x-rustrovo-echo";
+
+/// Quello che si è mandato, per riconoscere la risposta.
+pub(super) struct Sent {
+    pub(super) heads: [(&'static str, String); 4],
+    from: String,
+    path: String,
+}
+
+impl Sent {
+    /// Ha risposto davvero lei.
+    pub(super) fn by(&self, a: &Ally, h: &HeaderMap, body: &str) -> bool {
+        let sign = h.get(ECHO).and_then(|v| B64.decode(v.as_bytes()).ok());
+        let text = echo(&self.from, &a.host, &self.heads[2].1, &self.path, body);
+        sign.zip(B64.decode(&a.key).ok())
+            .is_some_and(|(s, k)| UnparsedPublicKey::new(&ED25519, k).verify(text.as_bytes(), &s).is_ok())
+    }
+}
+
 impl Mind {
+    /// Firma quello che si risponde a una richiesta già controllata.
+    pub(super) fn answer(&self, h: &HeaderMap, here: &str, path: &str, body: &str) -> [(&'static str, String); 1] {
+        let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let text = echo(get("x-rustrovo-from"), here, get("x-rustrovo-nonce"), path, body);
+        [(ECHO, B64.encode(self.key.sign(text.as_bytes())))]
+    }
+
     /// La chiave va tenuta: se cambia, le altre aziende devono aggiungerci di nuovo.
     pub fn new(cfg: &crate::Config, fed: &mut Fed) -> Option<Mind> {
         let here = cfg.federation.as_ref()?;
@@ -313,20 +354,22 @@ impl Mind {
     }
 
     /// Una richiesta firmata. `body` è l'impronta di quello che si manda.
-    fn post(&self, a: &Ally, from: &str, path: &str, body: &str) -> reqwest::RequestBuilder {
+    fn post(&self, a: &Ally, from: &str, path: &str, body: &str) -> (reqwest::RequestBuilder, Sent) {
         let r = self.http.post(format!("{}{path}", a.url));
-        self.sign(a, from, path, body).into_iter().fold(r, |r, (k, v)| r.header(k, v))
+        let sent = self.sign(a, from, path, body);
+        (sent.heads.iter().fold(r, |r, (k, v)| r.header(*k, v)), sent)
     }
 
-    pub(super) fn sign(&self, a: &Ally, from: &str, path: &str, body: &str) -> [(&'static str, String); 4] {
+    pub(super) fn sign(&self, a: &Ally, from: &str, path: &str, body: &str) -> Sent {
         let (at, nonce) = (now(), secret());
         let sign = self.key.sign(words(&a.host, from, at, &nonce, path, body).as_bytes());
-        [
+        let heads = [
             ("x-rustrovo-from", from.into()),
             ("x-rustrovo-at", at.to_string()),
             ("x-rustrovo-nonce", nonce),
             ("x-rustrovo-sign", B64.encode(sign)),
-        ]
+        ];
+        Sent { heads, from: from.into(), path: path.into() }
     }
 
     /// Si collega al server di un'azienda, mai a qualcosa dentro la nostra rete.
@@ -347,10 +390,14 @@ impl Mind {
     async fn send(&self, a: &Ally, from: &str, items: &[Item]) -> Result<Reply, Fail> {
         let body = serde_json::to_vec(items).unwrap();
         let sum = hex(digest(&SHA256, &body).as_ref());
-        let r = self.post(a, from, "/federation", &sum).timeout(Duration::from_secs(20)).body(body);
-        let r = r.send().await.map_err(|_| Fail::Lost)?;
+        let (r, sent) = self.post(a, from, "/federation", &sum);
+        let r = r.timeout(Duration::from_secs(20)).body(body).send().await.map_err(|_| Fail::Lost)?;
         fine(r.status())?;
+        let head = r.headers().clone();
         let t = r.text_limited(256 * 1024).await.ok_or(Fail::Lost)?;
+        if !sent.by(a, &head, &hex(digest(&SHA256, t.as_bytes()).as_ref())) {
+            return Err(Fail::Doubt);
+        }
         serde_json::from_str(&t).map_err(|_| Fail::Lost)
     }
 
@@ -358,7 +405,7 @@ impl Mind {
         let Ok(f) = tokio::fs::File::open(path).await else { return Err(Fail::Never("il file non c'è più".into())) };
         let len = f.metadata().await.map_err(|_| Fail::Lost)?.len();
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f));
-        let r = self.post(a, from, &format!("/federation/file/{id}"), &len.to_string());
+        let (r, _) = self.post(a, from, &format!("/federation/file/{id}"), &len.to_string());
         let r = r.timeout(Duration::from_secs(1800)).header("content-length", len).body(body).send().await;
         fine(r.map_err(|_| Fail::Lost)?.status())
     }
@@ -584,8 +631,28 @@ impl Fed {
         if self.nonces.iter().any(|n| n.1 == nonce) {
             return Err(StatusCode::CONFLICT);
         }
+        if !self.afford(&from, 1.0) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         self.nonces.push_back((now(), nonce));
         Ok(from)
+    }
+
+    /// Un'azienda sola non deve occupare tutto il server.
+    fn afford(&mut self, host: &str, cost: f32) -> bool {
+        let Some(a) = self.ally_mut(host) else { return false };
+        let (left, at) = a.budget.unwrap_or((BURST, Instant::now()));
+        let left = (left + at.elapsed().as_secs_f32() * PACE).min(BURST);
+        let fits = left >= cost;
+        a.budget = Some((if fits { left - cost } else { left }, Instant::now()));
+        fits
+    }
+
+    /// Si ricorda solo chi qualcuno conosce, o è in una room.
+    pub(super) fn prune<'a>(&mut self, inside: impl Iterator<Item = &'a String>) {
+        let mut used: HashSet<&String> = inside.collect();
+        used.extend(self.bonds.iter().map(|b| &b.far));
+        self.far.retain(|f| used.contains(&f.tag));
     }
 
     /// Una persona di `host`. Un'azienda non può spacciare per sua una persona di un'altra.
@@ -596,7 +663,7 @@ impl Fed {
         }
         let (name, handle) = (clean(&f.who.name, 80), clean(&f.handle, 100));
         let key = if f.key.len() <= 86 { f.key } else { String::new() };
-        let full = self.far.len() >= MAX_FAR;
+        let full = self.far.iter().filter(|f| f.host == host).count() >= MAX_FAR;
         match self.far.iter_mut().find(|x| x.tag == tag) {
             Some(x) if x.host != host => return None,
             Some(x) => (x.name, x.handle, x.key) = (name, handle, key),
@@ -652,13 +719,15 @@ impl Inner {
             return Err("non si possono mandare file ad altre aziende".into());
         }
         let p = fed.bonds.iter_mut().find(|b| b.me == me && b.far == to).unwrap();
+        let news = !matches!(body, Body::Seen { .. });
         match p.bond {
             Bond::Blocked => return Err("hai bloccato questa persona".into()),
             // Rispondere è accettare.
             Bond::Asking if body.letter() => p.bond = Bond::Open,
             Bond::Asking => return Err("prima accetta questa persona".into()),
             Bond::Asked if file => return Err("per mandare file aspetta che accetti".into()),
-            Bond::Asked if body.letter() => {
+            // Anche una correzione porta del testo: conta come un messaggio.
+            Bond::Asked if news => {
                 if p.first >= FIRST {
                     return Err("non ha ancora accettato: aspetta che ti risponda".into());
                 }
@@ -682,32 +751,36 @@ impl Inner {
         if !self.homes.iter().any(|h| h.org == org && h.tag == me) || !self.fed.may(&org, &me) {
             return Err(gone.into());
         }
+        if !self.fed.allow.files && said.body.file().is_some() {
+            return Err("la sua azienda non accetta file da fuori".into());
+        }
         let found = Found { who: said.from.clone(), key, handle };
         let tag = self.fed.meet(host, found, &self.homes).ok_or("persona non riconosciuta")?;
         if self.fed.pair(&me, &tag).is_none() {
-            if self.fed.bonds.iter().filter(|b| b.me == me).count() >= MAX_BONDS {
+            let his = || self.fed.bonds.iter().filter(|b| b.me == me);
+            let new = |b: &&Pair| b.bond != Bond::Open && self.fed.far(&b.far).is_some_and(|f| f.host == host);
+            if his().count() >= MAX_BONDS || his().filter(new).count() >= MAX_ASKING {
                 return Err(gone.into());
             }
             self.fed.bonds.push(Pair { me: me.clone(), far: tag.clone(), bond: Bond::Asking, ..Pair::default() });
         }
         let letter = said.body.letter();
         let p = self.fed.bonds.iter_mut().find(|b| b.me == me && b.far == tag).unwrap();
+        let wait = || Err("aspetta che accetti".to_string());
         match p.bond {
-            // Chi è bloccato non lo viene a sapere.
-            Bond::Blocked => return Ok(false),
-            Bond::Asked if letter => p.bond = Bond::Open,
-            Bond::Asking if said.body.file().is_some() => return Err("aspetta che accetti".into()),
-            Bond::Asking if letter => {
-                if p.first >= FIRST {
-                    return Err("aspetta che accetti".into());
-                }
+            // Chi è bloccato non lo viene a sapere: gli si risponde come prima.
+            Bond::Blocked if p.first == TALKED => return Ok(false),
+            Bond::Asking | Bond::Blocked if matches!(said.body, Body::Seen { .. }) => return Ok(false),
+            Bond::Asking | Bond::Blocked if said.body.file().is_some() || p.first >= FIRST => return wait(),
+            Bond::Asking | Bond::Blocked => {
                 p.first += 1;
+                self.dirty = true;
+                if p.bond == Bond::Blocked {
+                    return Ok(false);
+                }
             }
-            Bond::Asking if matches!(said.body, Body::Seen { .. }) => return Ok(false),
+            Bond::Asked if letter => p.bond = Bond::Open,
             _ => {}
-        }
-        if !self.fed.allow.files && said.body.file().is_some() {
-            return Err("la sua azienda non accetta file da fuori".into());
         }
         self.dirty = true;
         said.from.name = self.fed.far(&tag).map(|f| self.fed.full_name(f)).unwrap_or_default();
@@ -798,6 +871,9 @@ impl Inner {
         if yes && p.bond == Bond::Asked {
             return;
         }
+        if p.bond == Bond::Open {
+            p.first = TALKED;
+        }
         p.bond = if yes { Bond::Open } else { Bond::Blocked };
         self.evict();
         self.dirty = true;
@@ -812,6 +888,27 @@ impl Inner {
         for id in ids {
             self.send(id, &Tell::Unsent { id: said.id.clone(), message: why.into() });
         }
+    }
+
+    /// Nel frattempo il permesso può essere stato tolto, o la persona bloccata.
+    fn still(&self, host: &str, said: &Said) -> Result<(), String> {
+        let (fed, me, to) = (&self.fed, &said.from.tag, &said.to);
+        let there = if is_group(to) {
+            self.circle(&fed.org, me, to).is_some_and(|c| c.partner(fed) == Some(host))
+        } else {
+            matches!(fed.bond(me, to), Some(Bond::Open | Bond::Asked))
+        };
+        if !there || !fed.may(&fed.org, me) {
+            return Err("non puoi più scrivere a questa persona o in questa room".into());
+        }
+        if said.body.file().is_some() && !fed.allow.files {
+            return Err("non si possono mandare file ad altre aziende".into());
+        }
+        let bare = !matches!(said.body, Body::Sealed(_) | Body::Seen { .. } | Body::Delete { .. } | Body::Pin { .. });
+        if bare && fed.strict(host) {
+            return Err("adesso l'altra azienda accetta solo messaggi cifrati: scrivilo di nuovo".into());
+        }
+        fed.agree(self.rules.seal, host)
     }
 
     fn silent(&mut self, host: &str) {
@@ -841,13 +938,21 @@ pub async fn hear(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) 
         Err(s) => return s.into_response(),
     };
     let Ok(items) = serde_json::from_slice::<Vec<Item>>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
-    if items.len() > MAX_ITEMS {
+    let heavy =
+        |i: &&Item| matches!(i, Item::Room { .. } | Item::Seats { .. } | Item::Rooms { .. } | Item::Rings { .. });
+    if items.len() > MAX_ITEMS || items.iter().filter(heavy).count() > ROOMS + 2 {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match app.team.told(&host, items).await {
-        Some(r) => Json(r).into_response(),
-        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    if !app.team.inner.lock().unwrap().fed.afford(&host, items.len() as f32) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let (Some(r), Some(m)) = (app.team.told(&host, items).await, mind(&app)) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let here = app.team.inner.lock().unwrap().fed.here.clone();
+    let body = json(&r);
+    let sum = hex(digest(&SHA256, body.as_bytes()).as_ref());
+    (m.answer(&headers, &here, "/federation", &sum), [("content-type", "application/json")], body).into_response()
 }
 
 /// Un allegato, che arriva sempre prima del suo messaggio.
@@ -1070,6 +1175,10 @@ impl Team {
         if i.fed.ally(&host).is_some() {
             return Err("Questa azienda c'è già.".into());
         }
+        // Mentre si aspettava la risposta può averlo fatto un altro.
+        if i.fed.links(org).is_none() || i.fed.allies.len() >= MAX_ALLIES {
+            return Err("Nel frattempo i collegamenti sono cambiati: riprova.".into());
+        }
         i.fed.org = org.into();
         let (key, turn) = (hello.key, rand::random());
         i.fed.allies.push(Ally { host, url, name, key, turn, why: "in attesa".into(), ..Ally::default() });
@@ -1155,7 +1264,8 @@ impl Team {
             }
             // Prima le room: messaggi e chiamate valgono per chi c'è dentro.
             let new: Vec<_> = common.iter().filter(|(k, v)| rooms.get(*k) != Some(v)).collect();
-            let ready = new.len() <= ROOMS;
+            // Messaggi e file partono solo dopo che ha risposto davvero lei.
+            let ready = new.len() <= ROOMS && last.is_some() && ally.on;
             items.extend(new.into_iter().take(ROOMS).map(|(_, v)| v.clone()));
             if ready && rung.as_ref() != Some(&rings) {
                 items.push(Item::Rings { list: rings.clone() });
@@ -1179,7 +1289,10 @@ impl Team {
             }
             let mut result = Ok(());
             if let Some((_, p)) = head.as_ref().filter(|_| ready) {
-                if let Some(f) = &p.file {
+                let still = self.inner.lock().unwrap().still(&host, &p.said);
+                if let Err(e) = still {
+                    result = Err(Fail::Never(e));
+                } else if let Some(f) = &p.file {
                     result = match self.files.path(f) {
                         Some(path) => mind.file(&ally, &here, f, &path).await,
                         None => Err(Fail::Never("il file non c'è più".into())),
@@ -1195,7 +1308,7 @@ impl Team {
                     items.push(Item::Say { said: p.said.clone(), key, handle });
                 }
             }
-            if result.is_ok() && items.is_empty() && last.is_some_and(|l| l.elapsed() < BEAT) {
+            if result.is_ok() && items.is_empty() && head.is_none() && last.is_some_and(|l| l.elapsed() < BEAT) {
                 wait = Duration::ZERO;
                 continue;
             }
@@ -1204,6 +1317,8 @@ impl Team {
                 Ok(()) => mind.send(&ally, &here, &items).await,
                 Err(e) => Err(e),
             };
+            // Se non ci hanno aggiunto, il messaggio torna indietro senza essere partito.
+            let tried = ready || matches!(result, Err(Fail::Strangers));
             let (on, why) = match &result {
                 Ok(_) => (true, String::new()),
                 // Riguarda questo messaggio, non il collegamento.
@@ -1245,7 +1360,7 @@ impl Team {
                 if let (Some((_, p)), Ok(r)) = (&head, &result) {
                     refused = r.refused.iter().find(|x| x.0 == p.said.id).map(|x| clean(&x.1, 200));
                 }
-                if let (Some((_, p)), Some(why)) = (head.as_ref().filter(|_| ready), &refused) {
+                if let (Some((_, p)), Some(why)) = (head.as_ref().filter(|_| tried), &refused) {
                     i.returned(&p.said, why);
                 }
                 if new {
@@ -1279,7 +1394,7 @@ impl Team {
                     wait = (wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
                 }
             }
-            if ready && (result.is_ok() || refused.is_some()) {
+            if tried && (result.is_ok() || refused.is_some()) {
                 if let Some((n, p)) = head.take() {
                     if let Some(b) = &mut inbox {
                         b.got(n).await;
@@ -1372,5 +1487,48 @@ mod tests {
         for no in ["", EVERYONE, "ospite-1", &format!("g{}", "0".repeat(32)), &"G".repeat(24)] {
             assert!(fed.meet("b.it", who(no), &homes).is_none(), "{no}");
         }
+    }
+
+    #[test]
+    fn risponde_solo_chi_ha_la_chiave() {
+        let mind = || {
+            let k = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(k.as_ref()).unwrap();
+            Mind { key, http: reqwest::Client::builder().no_proxy().build().unwrap(), private: false }
+        };
+        crate::client::tls();
+        let (us, them, thief) = (mind(), mind(), mind());
+        let ally = Ally { host: "b.it".into(), key: them.public(), ..Ally::default() };
+        let heads = |a: &[(&'static str, String)]| -> HeaderMap {
+            a.iter().map(|(k, v)| (axum::http::HeaderName::from_static(k), v.parse().unwrap())).collect()
+        };
+        let sent = us.sign(&ally, "a.it", "/x", "");
+        let asked = heads(&sent.heads);
+        assert!(sent.by(&ally, &heads(&them.answer(&asked, "b.it", "/x", "ok")), "ok"));
+        assert!(!sent.by(&ally, &heads(&them.answer(&asked, "b.it", "/x", "ok")), "altro"));
+        assert!(!sent.by(&ally, &heads(&thief.answer(&asked, "b.it", "/x", "ok")), "ok"));
+        assert!(!sent.by(&ally, &HeaderMap::new(), "ok"));
+        let other = us.sign(&ally, "a.it", "/x", "");
+        assert!(!other.by(&ally, &heads(&them.answer(&asked, "b.it", "/x", "ok")), "ok"), "era per un'altra domanda");
+    }
+
+    #[test]
+    fn un_azienda_sola_non_occupa_tutto() {
+        let mut fed = Fed {
+            allies: ["b.it", "c.it"].map(|h| Ally { host: h.into(), ..Ally::default() }).into(),
+            ..Fed::default()
+        };
+        assert!(fed.afford("b.it", BURST) && !fed.afford("b.it", 100.0) && fed.afford("c.it", 100.0));
+        for n in 0..MAX_FAR + 10 {
+            let who = Contact { tag: format!("{n:024x}"), name: "x".into() };
+            fed.meet("b.it", Found { who, key: String::new(), handle: String::new() }, &[]);
+            fed.leave("b.it", "stanza", &format!("{n:024x}"));
+        }
+        let who = Contact { tag: "f".repeat(24), name: "x".into() };
+        assert!(fed.meet("c.it", Found { who, key: String::new(), handle: String::new() }, &[]).is_some());
+        fed.leave("c.it", "stanza", "uno");
+        assert!(fed.left.iter().any(|l| l.host == "c.it") && fed.left.len() < 1010);
+        fed.prune([].iter());
+        assert!(fed.far.is_empty(), "chi non conosce nessuno si dimentica");
     }
 }

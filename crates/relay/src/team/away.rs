@@ -11,6 +11,13 @@ use axum::response::{IntoResponse, Response};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message as Far};
+use video::proto::Msg;
+
+/// La firma della risposta, se c'è.
+fn signs(s: Option<[(&'static str, String); 1]>) -> HeaderMap {
+    let one = |(k, v): (&'static str, String)| Some((axum::http::HeaderName::from_static(k), v.parse().ok()?));
+    s.into_iter().flatten().filter_map(one).collect()
+}
 
 const MAX_RINGS: usize = 100;
 /// Finita la chiamata, l'altro server chiude da sé: oltre questo tempo si chiude da qui.
@@ -74,6 +81,11 @@ impl Inner {
                 return Err(format!("{} non ha ancora accettato di parlare con te", fed.full_name(f)));
             }
             all.push(Asked { tag: f.tag.clone(), host: f.host.clone(), key: secret() });
+        }
+        let here = only.iter().filter(|t| fed.far(t).is_none() && !fed.may(org, t));
+        if let Some(h) = here.filter_map(|t| self.homes.iter().find(|h| h.tag == *t)).next().filter(|_| !all.is_empty())
+        {
+            return Err(format!("chi amministra non permette a {} di parlare con altre aziende", h.name));
         }
         Ok(all)
     }
@@ -145,7 +157,8 @@ impl Inner {
             let company = self.fed.ally(&a.host).map_or(&a.host, |a| &a.name);
             let person = |c: &Contact| {
                 let me = c.tag == s.me.tag;
-                let name = match self.fed.far(&c.tag) {
+                // Un'azienda sa chi sono i suoi. Degli altri si dice solo che lo dice lei.
+                let name = match self.fed.far(&c.tag).filter(|f| f.host == a.host) {
                     _ if me => s.me.name.clone(),
                     Some(f) => self.fed.full_name(f),
                     None if c.tag.is_empty() => clean(&c.name, 80),
@@ -175,6 +188,24 @@ impl Inner {
     /// Le chiamate con altre aziende che non si possono più fare finiscono subito.
     pub(super) fn evict(&mut self) {
         self.mend();
+        // Restano solo le persone di qui che possono parlare con l'esterno.
+        let calls: HashSet<u32> = self.shares.values().filter(|l| l.away.is_some()).map(|l| l.share.id).collect();
+        for l in self.shares.values_mut() {
+            if calls.contains(&l.share.id) || l.within.is_some_and(|w| calls.contains(&w)) {
+                let (fed, by, org) = (&self.fed, &l.share.by.tag, &l.org);
+                if !l.only.is_empty() {
+                    l.only.retain(|t| t == by || fed.far(t).is_some() || fed.may(org, t));
+                    // Vuoto vorrebbe dire tutti.
+                    if l.only.is_empty() {
+                        l.only.push(by.clone());
+                    }
+                }
+            }
+        }
+        if !self.fed.allow.control {
+            let outer: HashSet<u32> = self.sessions.values().filter(|s| s.outer.is_some()).map(|s| s.me.id).collect();
+            self.shares.values_mut().for_each(|l| l.share.control.retain(|p| !outer.contains(p)));
+        }
         let fits = |s: &Session| {
             let Some(o) = &s.outer else { return true };
             let of = guest_of(&s.me.tag);
@@ -216,9 +247,10 @@ pub async fn call(
     ws: WebSocketUpgrade,
 ) -> Response {
     let team = app.team.clone();
-    let who = {
+    let path = format!("/federation/call/{id}");
+    let (who, here) = {
         let mut i = team.inner.lock().unwrap();
-        let (host, key) = match i.fed.signed(&headers, &format!("/federation/call/{id}")) {
+        let (host, key) = match i.fed.signed(&headers, &path) {
             Ok(x) => x,
             Err(s) => return s.into_response(),
         };
@@ -231,11 +263,14 @@ pub async fn call(
             return StatusCode::NOT_FOUND.into_response();
         }
         let name = i.fed.far(&a.tag).map(|f| i.fed.full_name(f)).unwrap_or_default();
-        (l.org.clone(), l.share.id, a.tag.clone(), name)
+        ((l.org.clone(), l.share.id, a.tag.clone(), name), i.fed.here.clone())
     };
-    ws.max_message_size(video::team::MAX_TEXT)
+    let sign = team.mind.as_ref().map(|m| m.answer(&headers, &here, &path, ""));
+    let r = ws
+        .max_message_size(video::team::MAX_TEXT)
         .max_frame_size(video::team::MAX_TEXT)
-        .on_upgrade(move |socket| sit(team, id, who, socket))
+        .on_upgrade(move |socket| sit(team, id, who, socket));
+    (signs(sign), r).into_response()
 }
 
 async fn sit(team: Arc<Team>, id: String, who: (String, u32, String, String), mut ws: WebSocket) {
@@ -265,6 +300,12 @@ async fn sit(team: Arc<Team>, id: String, who: (String, u32, String, String), mu
         if let Some(s) = i.sessions.get_mut(&n) {
             s.outer = Some(outer);
         }
+        // Mentre si presentava il permesso può essere finito.
+        i.evict();
+        if !i.sessions.contains_key(&n) {
+            drop(i);
+            return team.leave(n);
+        }
         i.enter_call(n, share);
         i.send(n, &Tell::Called { share });
         i.refresh();
@@ -282,9 +323,11 @@ pub async fn video(
     ws: WebSocketUpgrade,
 ) -> Response {
     let publisher = q.role == "publisher";
+    let path = format!("/federation/video/{id}");
+    let here = app.team.inner.lock().unwrap().fed.here.clone();
     let pass = {
         let mut i = app.team.inner.lock().unwrap();
-        let (host, key) = match i.fed.signed(&headers, &format!("/federation/video/{id}")) {
+        let (host, key) = match i.fed.signed(&headers, &path) {
             Ok(x) => x,
             Err(s) => return s.into_response(),
         };
@@ -297,7 +340,8 @@ pub async fn video(
         app.gate.enter(ip, publisher).map(|p| (ip, p))
     };
     let Some((ip, pass)) = pass else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
-    crate::screen(ws, app, ip, publisher, pass)
+    let sign = app.team.mind.as_ref().map(|m| m.answer(&headers, &here, &path, ""));
+    (signs(sign), crate::screen(ws, app, ip, publisher, pass)).into_response()
 }
 
 /// Dalla mia azienda verso quella che chiama.
@@ -379,10 +423,15 @@ async fn carry(
         loop {
             let m = tokio::select! {
                 m = timeout(SILENCE, far_in.next()) => match m {
-                    Ok(Some(Ok(Far::Text(t)))) if words => match team.passes(&host, &t) {
+                    Ok(Some(Ok(Far::Text(t)))) if words => match team.passes(&host, &ring.id, &t) {
                         Some(t) => Message::text(t),
                         None => continue,
                     },
+                    // Chi amministra non vuole che ci si scambi l'indirizzo.
+                    Ok(Some(Ok(Far::Text(t))))
+                        if !team.near() && !matches!(Msg::parse(&t), Ok(m) if !matches!(m, Msg::Meet { .. } | Msg::Peer { .. })) => {
+                            continue;
+                        }
                     Ok(Some(Ok(Far::Text(t)))) => Message::text(t.as_str()),
                     Ok(Some(Ok(Far::Binary(b)))) => Message::Binary(b),
                     Ok(Some(Ok(Far::Ping(b)))) => Message::Ping(b),
@@ -427,17 +476,20 @@ impl Team {
     }
 
     /// Dall'altra azienda passa solo quello che serve a una chiamata, e di chi parla si vede dov'è.
-    fn passes(&self, host: &str, t: &str) -> Option<String> {
+    fn passes(&self, host: &str, ring: &str, t: &str) -> Option<String> {
         let mut m = parse::<Tell>(t).ok()?;
         let i = self.inner.lock().unwrap();
         let company = i.fed.ally(host).map_or(host, |a| &a.name);
         let named = |n: &mut String| {
-            if !n.ends_with(')') {
-                *n = format!("{} ({company})", clean(n, 80));
-            }
+            // I nostri che sono in questa chiamata tornano col nome che gli dà l'altra azienda.
+            let ours = |a: &&Away| a.host == host && a.ring.id == ring;
+            let ours = i.fed.away.iter().filter(ours).filter_map(|a| i.homes.iter().find(|h| h.tag == a.ring.to));
+            let known = ours.into_iter().any(|h| n.strip_prefix(&h.name).is_some_and(|r| r.starts_with(" (")));
+            *n = if known { clean(n, 160) } else { format!("{} ({company})", clean(n, 80)) };
         };
         match &mut m {
             Tell::Did { .. } if !i.fed.allow.control => return None,
+            Tell::Meet { .. } | Tell::Peer { .. } if i.stun.is_none() => return None,
             Tell::Welcome { team, app, .. } => {
                 *team = company.to_string();
                 app.clear();
@@ -472,6 +524,11 @@ impl Team {
         Some(json(&m))
     }
 
+    /// Qui ci si può collegare senza passare dal server.
+    fn near(&self) -> bool {
+        self.inner.lock().unwrap().stun.is_some()
+    }
+
     /// Sta dando il controllo a un'altra azienda, e non si può.
     fn held(&self, t: &str) -> bool {
         let gives = matches!(parse(t), Ok(Ask::LetControl { people, .. }) if !people.is_empty());
@@ -485,8 +542,9 @@ impl Mind {
         let lost = |_| Fail::Lost;
         let url = format!("ws{}{path}{query}", a.url.trim_start_matches("http"));
         let mut r = url.into_client_request().map_err(|_| Fail::Lost)?;
-        for (k, v) in self.sign(a, from, path, key) {
-            r.headers_mut().insert(k, v.parse().map_err(|_| Fail::Lost)?);
+        let sent = self.sign(a, from, path, key);
+        for (k, v) in &sent.heads {
+            r.headers_mut().insert(*k, v.parse().map_err(|_| Fail::Lost)?);
         }
         r.headers_mut().insert("x-rustrovo-key", key.parse().map_err(|_| Fail::Lost)?);
         let tcp = timeout(Duration::from_secs(10), self.reach(&a.url)).await.map_err(lost)?.ok_or(Fail::Lost)?;
@@ -495,7 +553,8 @@ impl Mind {
         let tls = Some(tokio_tungstenite::Connector::Rustls(crate::client::tls()));
         let open = tokio_tungstenite::client_async_tls_with_config(r, tcp, Some(cfg), tls);
         match timeout(Duration::from_secs(10), open).await {
-            Ok(Ok((ws, _))) => Ok(ws),
+            Ok(Ok((ws, r))) if sent.by(a, r.headers(), "") => Ok(ws),
+            Ok(Ok(_)) => Err(Fail::Doubt),
             Ok(Err(tungstenite::Error::Http(r))) => Err(super::fed::fine(r.status()).err().unwrap_or(Fail::Lost)),
             _ => Err(Fail::Lost),
         }

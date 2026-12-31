@@ -734,6 +734,15 @@ pub fn work_hours(minutes: u32) -> &'static [(u32, u32)] {
 }
 
 impl Meeting {
+    /// Chi può entrare: tutti se è vuoto.
+    pub fn only(&self) -> Vec<String> {
+        let mut only = self.invited.clone();
+        if !only.is_empty() {
+            only.push(self.by.tag.clone());
+        }
+        only
+    }
+
     pub fn end(&self) -> u64 {
         self.start + self.minutes as u64 * 60
     }
