@@ -834,12 +834,12 @@ impl Inner {
     }
 
     /// Vero se il messaggio sta nel limite di chi lo manda.
-    fn afford(&mut self, id: u64) -> bool {
+    fn afford(&mut self, id: u64, cost: f32) -> bool {
         let Some(s) = self.sessions.get_mut(&id) else { return false };
         let (left, at) = s.budget;
         let left = (left + at.elapsed().as_secs_f32() * COSTLY_PER_SECOND).min(COSTLY_BURST);
-        s.budget = (if left >= 1.0 { left - 1.0 } else { left }, Instant::now());
-        left >= 1.0
+        s.budget = (if left >= cost { left - cost } else { left }, Instant::now());
+        left >= cost
     }
 
     fn refresh(&mut self) {
@@ -1027,7 +1027,7 @@ impl Inner {
                 | Ask::Input { .. }
         );
         free |= matches!(&ask, Ask::LetControl { people, .. } if people.is_empty());
-        if !free && !self.afford(id) {
+        if !free && !self.afford(id, 1.0) {
             return;
         }
         // Un ospite ascolta, guarda, parla e indica.
@@ -1371,7 +1371,7 @@ impl Team {
     /// La conversazione conservata, e da quando questa persona può leggerla.
     fn story(&self, id: u64, with: &str) -> Result<(String, u64), String> {
         let mut i = self.inner.lock().unwrap();
-        if !i.afford(id) {
+        if !i.afford(id, 1.0) {
             return Err("troppe richieste insieme".into());
         }
         let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;
@@ -1465,8 +1465,10 @@ impl Team {
     /// Prepara un messaggio, e dice in quali caselle va messo e se va conservato.
     fn say(&self, id: u64, said: String, to: String, body: Body) -> Result<Letter, String> {
         proper(&said, &body)?;
+        // Chi torna in linea ne manda una per ogni messaggio trovato.
+        let cost = if matches!(body, Body::Seen { .. }) { 0.1 } else { 1.0 };
         let mut i = self.inner.lock().unwrap();
-        if !i.afford(id) {
+        if !i.afford(id, cost) {
             return Err("troppi messaggi insieme: aspetta un momento".into());
         }
         let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;
@@ -1485,7 +1487,7 @@ impl Team {
             return Err("scegli un momento da adesso a un anno".into());
         }
         let mut i = self.inner.lock().unwrap();
-        if !i.afford(id) {
+        if !i.afford(id, 1.0) {
             return Err("troppi messaggi insieme: aspetta un momento".into());
         }
         let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;
@@ -1602,7 +1604,7 @@ impl Team {
     /// Crea, cambia o annulla una riunione. Restituisce la posta da spedire.
     fn plan(self: &Arc<Self>, id: u64, m: Meeting, cancel: bool) -> Result<Vec<(Meeting, Vec<String>, News)>, String> {
         let mut i = self.inner.lock().unwrap();
-        if !i.afford(id) {
+        if !i.afford(id, 1.0) {
             return Err("troppe richieste insieme".into());
         }
         let s = i.sessions.get(&id).filter(|s| s.chat.is_some()).ok_or("la posta non è aperta")?;

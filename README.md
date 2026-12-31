@@ -17,7 +17,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, anche a più persone insieme, e si riprendono con un clic. Ognuno muove il suo puntatore; il mouse vero va a chi clicca, e nessuno interrompe un trascinamento altrui.
 - Più schermi insieme, schermi per alcuni soltanto, puntatori col nome, frecce e cerchi di chi guarda.
 - **Link aperto a tutti**: mentre trasmetti puoi crearne uno per chi non ha un account. Chi lo apre guarda e basta; spegnendolo smette subito di valere.
-- Attivando l'attesa a finestra chiusa resta solo un'icona: collegato e in attesa usa al massimo 10 ms di CPU al minuto e circa 20 MB di memoria, misurati su Linux e Windows. Si rifà con `scripts/idle.py`.
+- Attivando l'attesa a finestra chiusa resta solo un'icona: collegato e in attesa usa al massimo 10 ms di CPU al minuto e circa 25 MB di memoria, misurati su Linux e Windows. Si rifà con `scripts/idle.py`.
 
 ## Chat, chiamate e riunioni
 
@@ -68,7 +68,7 @@ Se guarda una persona sola, dall'app, il video va da un computer all'altro. Si p
 
 Con Tailscale si può fare anche senza alcun server: l'app mostra il link da usare nella vostra rete.
 
-Su Linux servono `libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl-dev libgbm-dev libasound2-dev cmake nasm`.
+Su Linux servono `libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl-dev libgbm-dev libasound2-dev libfontconfig-dev cmake nasm`.
 
 ## Audio e webcam
 
@@ -114,6 +114,14 @@ App vera su Linux, schermo 1600×1000, 4 core senza scheda video:
 | In attesa | 0% |
 | Trasmette, schermo fermo, finestra ridotta a icona | 1,5% |
 | Guarda uno schermo fermo | 0,3% |
+
+L'app usa [GPUI](https://www.gpui.rs), la libreria grafica di Zed. Guardando uno schermo 1280×720 a 30 fps, sulla stessa macchina:
+
+| | CPU prima (egui) | CPU ora | Memoria prima | Memoria ora |
+|---|---|---|---|---|
+| Si scrive | 46% | 28% | 187 MB | 217 MB |
+| Testo che scorre | 126% | 77% | 191 MB | 220 MB |
+| Video in un riquadro | 129% | 75% | 190 MB | 221 MB |
 
 Da quando cambia lo schermo di chi trasmette a quando cambia quello di chi guarda, sulla stessa macchina: 70 ms di mediana, 96 ms al 90%. A 20 fotogrammi al secondo, 50 ms sono il passo della cattura.
 

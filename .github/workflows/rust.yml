@@ -7,8 +7,8 @@ concurrency:
   cancel-in-progress: true
 env:
   LINUX_LIBS: >-
-    libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev
-    libegl-dev libgbm-dev libasound2-dev cmake nasm xvfb
+    libpipewire-0.3-dev libdbus-1-dev libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
+    libegl-dev libgbm-dev libasound2-dev libfontconfig-dev cmake nasm xvfb
 
 jobs:
   web:
@@ -133,7 +133,7 @@ jobs:
           Start-Sleep 20
           $p.Refresh()
           if ($p.HasExited) { throw "caduta all'avvio: $($p.ExitCode)" }
-          if (-not ($p.Modules.ModuleName -match '^d3d12')) { throw "non usa DirectX 12" }
+          if (-not ($p.Modules.ModuleName -match '^d3d11')) { throw "non usa DirectX 11" }
           if ($p.Modules.ModuleName -match '^opengl32') { "attenzione: opengl32 caricata" }
           "finestra: $($p.MainWindowTitle)"
           if (-not $p.MainWindowTitle) { throw "nessuna finestra" }

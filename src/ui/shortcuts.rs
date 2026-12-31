@@ -1,12 +1,12 @@
+use super::kit::{self, does};
+use super::*;
 use crate::caster::Remote;
-use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use video::proto::State;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Start,
     Pause,
@@ -23,71 +23,117 @@ impl Action {
     ];
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Shortcuts([KeyboardShortcut; 4]);
+/// Una combinazione di tasti. `command`: Cmd su Mac, Ctrl altrove. `ctrl`: solo il Ctrl dei Mac.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keys {
+    pub command: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+/// Comando sul Mac, Ctrl altrove.
+pub fn command(m: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
+    }
+}
+
+impl Keys {
+    fn of(k: &Keystroke) -> Keys {
+        let m = &k.modifiers;
+        let ctrl = cfg!(target_os = "macos") && m.control;
+        Keys { command: command(m), ctrl, alt: m.alt, shift: m.shift, key: k.key.to_uppercase() }
+    }
+
+    fn function(&self) -> bool {
+        self.key.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok())
+    }
+
+    pub fn text(&self) -> String {
+        let command = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let all = [(self.ctrl, "Ctrl"), (self.command, command), (self.alt, "Alt"), (self.shift, "Maiusc")];
+        let mut t: Vec<&str> = all.iter().filter(|a| a.0).map(|a| a.1).collect();
+        t.push(&self.key);
+        t.join("+")
+    }
+
+    fn hotkey(&self) -> Option<HotKey> {
+        let command = if cfg!(target_os = "macos") { "super+" } else { "ctrl+" };
+        let all = [(self.command, command), (self.ctrl, "ctrl+"), (self.alt, "alt+"), (self.shift, "shift+")];
+        let mut text: String = all.iter().filter(|a| a.0).map(|a| a.1).collect();
+        text += &self.key;
+        text.parse().ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Shortcuts(pub [Keys; 4]);
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        let with = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
-        Self([with(Key::S), with(Key::P), with(Key::B), with(Key::X)])
+        let with = |k: &str| Keys { command: true, shift: true, key: k.into(), ..Keys::default() };
+        Self([with("S"), with("P"), with("B"), with("X")])
     }
 }
 
 impl Shortcuts {
-    pub fn pressed(&self, ctx: &egui::Context) -> Option<Action> {
-        let hit = |(a, _): &(Action, &str)| ctx.input_mut(|i| i.consume_shortcut(&self.0[*a as usize]));
-        Action::ALL.iter().find(|a| hit(a)).map(|a| a.0)
+    pub fn pressed(&self, k: &Keystroke) -> Option<Action> {
+        let keys = Keys::of(k);
+        Action::ALL.iter().map(|a| a.0).find(|a| self.0[*a as usize] == keys)
     }
 
-    pub fn text(&self, ctx: &egui::Context, a: Action) -> String {
-        ctx.format_shortcut(&self.0[a as usize])
+    pub fn text(&self, a: Action) -> String {
+        self.0[a as usize].text()
     }
 
-    pub fn edit(&mut self, ui: &mut egui::Ui, editing: &mut Option<Action>) {
-        ui.weak("Mentre trasmetti funzionano anche se stai usando un'altra app.");
-        if let Some(a) = *editing {
-            let new = ui.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-            });
-            match new {
-                Some((Key::Escape, _)) => *editing = None,
-                Some((key, m)) => {
-                    // Senza ctrl o command scatterebbe mentre si scrive.
-                    let plain = m.is_none() || m.shift_only();
-                    let function = format!("{key:?}").strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
-                    let new = KeyboardShortcut::new(Modifiers { mac_cmd: false, ctrl: m.ctrl && !m.command, ..m }, key);
-                    let taken = (0..4).any(|i| i != a as usize && self.0[i] == new);
-                    if (!plain || function) && !taken {
-                        self.0[a as usize] = new;
-                        *editing = None;
-                    }
-                }
-                None => {}
-            }
+    /// Un tasto premuto mentre si sceglie una scorciatoia nuova. Vero se la scelta è finita.
+    pub fn choose(&mut self, a: Action, k: &Keystroke) -> bool {
+        if k.key == "escape" {
+            return true;
         }
-        egui::Grid::new("scorciatoie").num_columns(3).spacing([16.0, 10.0]).show(ui, |ui| {
-            for (a, name) in Action::ALL {
-                ui.label(name);
-                let now = *editing == Some(a);
-                let keys = self.text(ui.ctx(), a);
-                ui.monospace(if now { "premi i tasti…" } else { &keys });
-                let button = ui.button(if now { "Annulla" } else { "Cambia" });
-                if button.clicked() {
-                    *editing = (!now).then_some(a);
-                }
-                ui.end_row();
-            }
-        });
-        if editing.is_some() {
-            ui.weak("Usa una combinazione con Ctrl o Alt, oppure un tasto funzione, che non sia già in uso.");
+        let new = Keys::of(k);
+        // Senza ctrl o command scatterebbe mentre si scrive.
+        let plain = !(new.command || new.ctrl || new.alt);
+        let taken = (0..4).any(|i| i != a as usize && self.0[i] == new);
+        let ok = !k.is_modifier_key() && (!plain || new.function()) && !taken;
+        if ok {
+            self.0[a as usize] = new;
         }
-        if ui.button("Ripristina").clicked() {
-            *self = Self::default();
-            *editing = None;
+        ok
+    }
+}
+
+impl App {
+    pub(super) fn shortcuts_form(&mut self, cx: &mut Cx) -> Div {
+        let mut all =
+            kit::column().child(kit::weak("Mentre trasmetti funzionano anche se stai usando un'altra app.", cx));
+        for (a, name) in Action::ALL {
+            let now = self.editing == Some(a);
+            let keys = if now { "premi i tasti…".into() } else { self.settings.shortcuts.text(a) };
+            let change = kit::button(if now { "Annulla" } else { "Cambia" });
+            all = all.child(
+                kit::row()
+                    .id(name)
+                    .child(kit::say(name).w(kit::u(180.0)))
+                    .child(kit::say(keys).w(kit::u(180.0)).font_weight(FontWeight::SEMIBOLD))
+                    .child(change.on_click(does(cx, move |s, w, cx| {
+                        s.editing = (!now).then_some(a);
+                        s.focus.focus(w, cx);
+                    }))),
+            );
         }
+        if self.editing.is_some() {
+            let t = "Usa una combinazione con Ctrl o Alt, oppure un tasto funzione, che non sia già in uso.";
+            all = all.child(kit::weak(t, cx));
+        }
+        all.child(kit::row().child(kit::button("Ripristina").on_click(does(cx, |s, _, _| {
+            (s.settings.shortcuts, s.editing) = (Shortcuts::default(), None);
+        }))))
     }
 }
 
@@ -125,7 +171,7 @@ impl Global {
         let mut ids = Vec::new();
         let mut keys = Vec::new();
         for (a, _) in Action::ALL {
-            let Some(k) = hotkey(&shortcuts.0[a as usize]) else { continue };
+            let Some(k) = shortcuts.0[a as usize].hotkey() else { continue };
             if manager.register(k).is_ok() {
                 ids.push((k.id(), a));
                 keys.push(k);
@@ -144,30 +190,26 @@ impl Drop for Global {
     }
 }
 
-fn hotkey(s: &KeyboardShortcut) -> Option<HotKey> {
-    let m = s.modifiers;
-    let mut text = String::new();
-    for (on, name) in [
-        (m.command && cfg!(target_os = "macos"), "super+"),
-        (m.ctrl || m.command && !cfg!(target_os = "macos"), "ctrl+"),
-        (m.alt, "alt+"),
-        (m.shift, "shift+"),
-    ] {
-        text += if on { name } else { "" };
-    }
-    (text + s.logical_key.name()).parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn le_scorciatoie_predefinite_sono_registrabili() {
-        for k in Shortcuts::default().0 {
-            assert!(hotkey(&k).is_some(), "{k:?}");
+        let one = |key: &str, alt| Keys { key: key.into(), alt, ..Keys::default() };
+        for k in Shortcuts::default().0.iter().chain(&[one("F6", false), one("3", true)]) {
+            assert!(k.hotkey().is_some(), "{k:?}");
         }
-        assert!(hotkey(&KeyboardShortcut::new(Modifiers::NONE, Key::F6)).is_some());
-        assert!(hotkey(&KeyboardShortcut::new(Modifiers::ALT, Key::Num3)).is_some());
+    }
+
+    #[test]
+    fn una_lettera_sola_non_basta() {
+        let main = if cfg!(target_os = "macos") { "cmd-" } else { "ctrl-" };
+        let (mut s, key) = (Shortcuts::default(), |k: &str| Keystroke::parse(k.replace("main-", main).leak()).unwrap());
+        assert!(!s.choose(Action::Pause, &key("k")) && !s.choose(Action::Pause, &key("shift-k")));
+        assert!(!s.choose(Action::Pause, &key("main-shift-s")), "già presa");
+        assert!(s.choose(Action::Pause, &key("f6")));
+        assert_eq!(s.pressed(&key("f6")), Some(Action::Pause));
+        assert_eq!(s.pressed(&key("main-shift-x")), Some(Action::Stop));
     }
 }

@@ -1,11 +1,15 @@
 //! Le persone dell'organizzazione, per chi le amministra.
 
+use super::kit::{alert, button, danger, does, go, menu, person, primary, row, strong, weak, Item, Shape};
 use super::*;
 use crate::team::State;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Disableable, Sizable};
 use video::admin::{Act, Company, Member};
 use video::team::Ask;
 
 /// Cosa si sta per eliminare, col nome da riscrivere.
+#[derive(Clone)]
 struct Doomed {
     act: fn(String, String, String) -> Act,
     id: String,
@@ -30,183 +34,176 @@ pub struct People {
     doomed: Option<Doomed>,
 }
 
-fn field(ui: &mut egui::Ui, name: &str, text: &mut String, most: usize) -> egui::Response {
-    let label = ui.weak(name);
-    ui.add(egui::TextEdit::singleline(text).char_limit(most)).labelled_by(label.id)
+fn most(n: usize) -> Shape {
+    Shape { most: n, ..Shape::default() }
 }
 
-impl People {
-    fn send(&mut self, l: &Lobby, act: Act) {
-        self.waiting = true;
-        l.forget_ruled();
-        l.ask(Ask::Admin { act });
+impl App {
+    fn admin(&mut self, act: Act) {
+        self.setup.people.waiting = true;
+        self.with(|l| {
+            l.forget_ruled();
+            l.ask(Ask::Admin { act });
+        });
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, l: &Lobby, s: &State) {
-        if !std::mem::replace(&mut self.asked, true) {
-            self.send(l, Act::List { org: String::new() });
+    pub(super) fn show_people(&mut self, s: &State, w: &mut Window, cx: &mut Cx) -> Div {
+        let mut page = kit::column().gap_4();
+        if !std::mem::replace(&mut self.setup.people.asked, true) {
+            self.admin(Act::List { org: String::new() });
         }
         if let Some((m, ok)) = &s.ruled {
-            if self.waiting && *ok {
+            let p = &mut self.setup.people;
+            if p.waiting && *ok {
                 // Fatto: si ricomincia da un modulo vuoto.
-                let (org, search) = (std::mem::take(&mut self.org), std::mem::take(&mut self.search));
-                *self = People { asked: true, org, search, ..People::default() };
+                let (org, search) = (std::mem::take(&mut p.org), std::mem::take(&mut p.search));
+                *p = People { asked: true, org, search, ..People::default() };
             }
-            self.waiting = false;
-            match ok {
-                _ if m.is_empty() => {}
-                true => drop(ui.label(m)),
-                false => alert(ui, m),
-            }
+            p.waiting = false;
+            page = match ok {
+                _ if m.is_empty() => page,
+                true => page.child(say(m.clone())),
+                false => page.child(alert(m.clone(), cx)),
+            };
         }
-        let Some(d) = &s.desk else {
-            if self.waiting {
-                ui.spinner();
-            }
-            return;
-        };
-        self.org.clone_from(&d.org);
-        if self.doomed.is_some() {
-            return self.sure(ui, l);
+        let waiting = self.setup.people.waiting;
+        let Some(d) = &s.desk else { return page.when(waiting, |p| p.child(Spinner::new())) };
+        self.setup.people.org.clone_from(&d.org);
+        if let Some(d) = self.setup.people.doomed.clone() {
+            return page.child(self.sure(&d, w, cx));
         }
-        ui.add_enabled_ui(!self.waiting, |ui| {
-            if d.owner {
-                self.companies(ui, l, &d.companies);
-                ui.separator();
-            }
-            self.add(ui, l);
-            ui.separator();
-            ui.strong(format!("Persone ({})", d.people.len()));
-            if d.people.len() > 8 {
-                field(ui, "Cerca una persona", &mut self.search, 80);
-            }
-            let q = self.search.to_lowercase();
-            let fits = |m: &&Member| m.name.to_lowercase().contains(&q) || m.email.to_lowercase().contains(&q);
-            for m in d.people.iter().filter(fits) {
-                self.one(ui, l, m);
-            }
-        });
+        if d.owner {
+            page = page.child(self.companies(&d.companies, w, cx)).child(kit::line(cx));
+        }
+        page = page.child(self.add_person(w, cx)).child(kit::line(cx));
+        page = page.child(strong(format!("Persone ({})", d.people.len())));
+        if d.people.len() > 8 {
+            let q = self.setup.people.search.clone();
+            page = page.child(
+                self.entry("persona", "Cerca una persona", &q, most(80), w, cx, |a, t| a.setup.people.search = t),
+            );
+        }
+        let q = self.setup.people.search.to_lowercase();
+        let fits = |m: &&Member| m.name.to_lowercase().contains(&q) || m.email.to_lowercase().contains(&q);
+        page.children(d.people.iter().filter(fits).map(|m| self.member(m, cx)))
     }
 
-    fn companies(&mut self, ui: &mut egui::Ui, l: &Lobby, all: &[Company]) {
-        ui.strong("Organizzazioni");
-        let mut open = None;
-        ui.horizontal_wrapped(|ui| {
-            for c in all {
-                if ui.selectable_label(c.id == self.org, &c.name).clicked() {
-                    open = Some(c.id.clone());
-                }
-            }
-        });
-        if let Some(org) = open {
-            self.send(l, Act::List { org });
+    fn companies(&mut self, all: &[Company], w: &mut Window, cx: &mut Cx) -> Div {
+        let mine = self.setup.people.org.clone();
+        let mut list = row();
+        for c in all {
+            let org = c.id.clone();
+            list = list.child(kit::pick(
+                SharedString::from(c.id.clone()),
+                c.name.clone(),
+                c.id == mine,
+                cx,
+                move |a, _, _| a.admin(Act::List { org: org.clone() }),
+            ));
         }
-        ui.horizontal_wrapped(|ui| {
-            field(ui, "Nuova organizzazione", &mut self.company, 80);
-            let ready = !self.company.trim().is_empty();
-            if ui.add_enabled(ready, egui::Button::new("Crea organizzazione")).clicked() {
-                self.send(l, Act::AddCompany { name: self.company.clone() });
-            }
-        });
-        if let Some(c) = all.iter().find(|c| c.id == self.org && !c.main) {
-            if ui.button(format!("Elimina {}…", c.name)).clicked() {
-                self.doomed = Some(Doomed {
-                    act: |org, _, confirm| Act::RemoveCompany { org, confirm },
-                    id: String::new(),
-                    name: c.name.clone(),
-                    what: "Si eliminano l'organizzazione e tutte le sue persone, anche da Zitadel.",
-                    typed: String::new(),
-                });
-            }
-        }
-    }
-
-    fn add(&mut self, ui: &mut egui::Ui, l: &Lobby) {
-        if !self.adding {
-            self.adding = ui.add(primary(ui, "Aggiungi una persona")).clicked();
-            return;
-        }
-        ui.strong("Aggiungi una persona");
-        field(ui, "Nome", &mut self.name, 80);
-        field(ui, "Cognome", &mut self.surname, 80);
-        field(ui, "Indirizzo di posta", &mut self.email, 200);
-        ui.checkbox(&mut self.admin, "È un amministratore");
-        ui.weak("Riceverà un invito per scegliere la password.");
-        ui.horizontal(|ui| {
-            let full = [&self.name, &self.surname, &self.email].iter().all(|t| !t.trim().is_empty());
-            if ui.add_enabled(full, primary(ui, "Manda l'invito")).clicked() {
-                let act = Act::AddPerson {
-                    org: self.org.clone(),
-                    name: self.name.clone(),
-                    surname: self.surname.clone(),
-                    email: self.email.clone(),
-                    admin: self.admin,
-                };
-                self.send(l, act);
-            }
-            self.adding = !ui.button("Lascia stare").clicked();
-        });
-    }
-
-    fn one(&mut self, ui: &mut egui::Ui, l: &Lobby, m: &Member) {
-        let (org, user) = (self.org.clone(), m.id.clone());
-        let c = parts::colors(ui);
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-            parts::avatar(ui.painter(), r.center(), 32.0, &m.id, &m.name, None, &c);
-            ui.vertical(|ui| {
-                let mut notes = Vec::new();
-                notes.extend(m.admin.then_some("amministratore"));
-                notes.extend((!m.active).then_some("disattivato"));
-                notes.extend((m.active && m.waiting).then_some("invito in attesa"));
-                notes.extend((!m.enters && !m.admin).then_some("senza permesso di entrare"));
-                ui.label(&m.name);
-                ui.weak([&[m.email.as_str()][..], &notes].concat().join(" · "));
-            });
-            if m.locked {
-                return;
-            }
-            ui.menu_button("Gestisci", |ui| {
-                let name = if m.admin { "Togli da amministratore" } else { "Fai amministratore" };
-                if ui.button(name).clicked() {
-                    self.send(l, Act::SetAdmin { org: org.clone(), user: user.clone(), on: !m.admin });
-                }
-                if m.waiting && ui.button("Rimanda l'invito").clicked() {
-                    self.send(l, Act::Invite { org: org.clone(), user: user.clone() });
-                }
-                if ui.button(if m.active { "Disattiva" } else { "Riattiva" }).clicked() {
-                    self.send(l, Act::Active { org: org.clone(), user: user.clone(), on: !m.active });
-                }
-                if ui.button("Elimina…").clicked() {
-                    self.doomed = Some(Doomed {
-                        act: |org, user, confirm| Act::Remove { org, user, confirm },
-                        id: user,
-                        name: m.name.clone(),
-                        what: "L'accesso si elimina anche da Zitadel, e non si può tornare indietro.",
+        let name = self.setup.people.company.clone();
+        let new = self
+            .entry("organizzazione", "Nuova organizzazione", &name, most(80), w, cx, |a, t| a.setup.people.company = t);
+        let ready = !name.trim().is_empty() && !self.setup.people.waiting;
+        let add = button("Crea organizzazione").disabled(!ready);
+        let add = add.on_click(does(cx, move |a, _, _| a.admin(Act::AddCompany { name: name.clone() })));
+        let mut page = kit::column().child(strong("Organizzazioni")).child(list).child(new).child(row().child(add));
+        if let Some(c) = all.iter().find(|c| c.id == mine && !c.main) {
+            let name = c.name.clone();
+            page =
+                page.child(row().child(button(format!("Elimina {}…", c.name)).on_click(does(cx, move |a, _, _| {
+                    a.setup.people.doomed = Some(Doomed {
+                        act: |org, _, confirm| Act::RemoveCompany { org, confirm },
+                        id: String::new(),
+                        name: name.clone(),
+                        what: "Si eliminano l'organizzazione e tutte le sue persone, anche da Zitadel.",
                         typed: String::new(),
                     });
-                }
-            })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Gestisci {}", m.name)));
-        });
+                }))));
+        }
+        page
     }
 
-    fn sure(&mut self, ui: &mut egui::Ui, l: &Lobby) {
-        let Some(d) = &mut self.doomed else { return };
-        ui.strong(format!("Eliminare {}?", d.name));
-        ui.label(d.what);
-        field(ui, &format!("Per confermare scrivi: {}", d.name), &mut d.typed, 80);
-        let (mut go, mut stop) = (false, false);
-        ui.horizontal(|ui| {
-            go = ui.add_enabled(d.typed.trim() == d.name && !self.waiting, danger("Elimina")).clicked();
-            stop = ui.button("Lascia stare").clicked();
-        });
-        if go {
-            let act = (d.act)(self.org.clone(), d.id.clone(), d.typed.clone());
-            self.send(l, act);
-        } else if stop {
-            self.doomed = None;
+    fn add_person(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let p = &self.setup.people;
+        if !p.adding {
+            let add = primary("Aggiungi una persona").disabled(p.waiting);
+            return row().child(add.on_click(does(cx, |a, _, _| a.setup.people.adding = true)));
         }
+        let (name, surname, email, admin) = (p.name.clone(), p.surname.clone(), p.email.clone(), p.admin);
+        let full = [&name, &surname, &email].iter().all(|t| !t.trim().is_empty()) && !p.waiting;
+        let form = kit::column().child(strong("Aggiungi una persona"));
+        let form = form
+            .child(self.entry("nome", "Nome", &name, most(80), w, cx, |a, t| a.setup.people.name = t))
+            .child(self.entry("cognome", "Cognome", &surname, most(80), w, cx, |a, t| a.setup.people.surname = t))
+            .child(self.entry("email", "Indirizzo di posta", &email, most(200), w, cx, |a, t| a.setup.people.email = t))
+            .child(kit::check("È un amministratore", admin, cx, |a, on, _, _| a.setup.people.admin = on))
+            .child(weak("Riceverà un invito per scegliere la password.", cx));
+        let send = primary("Manda l'invito").disabled(!full).on_click(does(cx, move |a, _, _| {
+            let (org, name, surname) = (a.setup.people.org.clone(), name.clone(), surname.clone());
+            a.admin(Act::AddPerson { org, name, surname, email: email.clone(), admin });
+        }));
+        let stop = button("Lascia stare").on_click(does(cx, |a, _, _| a.setup.people.adding = false));
+        form.child(row().child(send).child(stop))
+    }
+
+    fn member(&mut self, m: &Member, cx: &mut Cx) -> impl IntoElement {
+        let mut notes = Vec::new();
+        notes.extend(m.admin.then_some("amministratore"));
+        notes.extend((!m.active).then_some("disattivato"));
+        notes.extend((m.active && m.waiting).then_some("invito in attesa"));
+        notes.extend((!m.enters && !m.admin).then_some("senza permesso di entrare"));
+        let info = weak([&[m.email.as_str()][..], &notes].concat().join(" · "), cx);
+        let text = div().flex_1().min_w_0().child(say(m.name.clone())).child(info);
+        let line = div().id(SharedString::from(m.id.clone())).flex().items_center().gap_3();
+        let line = line.child(person(&m.id, &m.name, 34.0, None, cx)).child(text);
+        if m.locked {
+            return line;
+        }
+        let act = |name: &'static str, f: fn(String, String, bool) -> Act, on: bool| {
+            let user = m.id.clone();
+            go(name, move |a, _, _| {
+                let org = a.setup.people.org.clone();
+                a.admin(f(org, user.clone(), on));
+            })
+        };
+        let admin = if m.admin { "Togli da amministratore" } else { "Fai amministratore" };
+        let mut all = vec![act(admin, |org, user, on| Act::SetAdmin { org, user, on }, !m.admin)];
+        if m.waiting {
+            all.push(act("Rimanda l'invito", |org, user, _| Act::Invite { org, user }, true));
+        }
+        let active = if m.active { "Disattiva" } else { "Riattiva" };
+        all.push(act(active, |org, user, on| Act::Active { org, user, on }, !m.active));
+        let (id, name) = (m.id.clone(), m.name.clone());
+        let doom = kit::run(move |a, _, _| {
+            a.setup.people.doomed = Some(Doomed {
+                act: |org, user, confirm| Act::Remove { org, user, confirm },
+                id: id.clone(),
+                name: name.clone(),
+                what: "L'accesso si elimina anche da Zitadel, e non si può tornare indietro.",
+                typed: String::new(),
+            });
+        });
+        all.extend([Item::Line, Item::Red("Elimina…".into(), doom)]);
+        let b = Button::new("gestisci").label("Gestisci").outline().small().disabled(self.setup.people.waiting);
+        line.child(menu(b.accessibility_label(format!("Gestisci {}", m.name)), all, cx))
+    }
+
+    fn sure(&mut self, d: &Doomed, w: &mut Window, cx: &mut Cx) -> Div {
+        let ask = format!("Per confermare scrivi: {}", d.name);
+        let field = self.field("conferma", ask.clone(), &d.typed, most(80), w, cx, |a, t| {
+            if let Some(d) = &mut a.setup.people.doomed {
+                d.typed = t;
+            }
+        });
+        let ready = d.typed.trim() == d.name && !self.setup.people.waiting;
+        let one = d.clone();
+        let yes = danger("Elimina").disabled(!ready).on_click(does(cx, move |a, _, _| {
+            let org = a.setup.people.org.clone();
+            a.admin((one.act)(org, one.id.clone(), one.typed.clone()));
+        }));
+        let no = button("Lascia stare").on_click(does(cx, |a, _, _| a.setup.people.doomed = None));
+        let page = kit::column().child(strong(format!("Eliminare {}?", d.name))).child(say(d.what));
+        page.child(kit::named(ask, field, cx).w_full()).child(row().child(yes).child(no))
     }
 }

@@ -1,14 +1,14 @@
 //! Le impostazioni, divise per argomento.
 
-use super::parts;
-use super::team::Squad;
+use super::kit::{
+    alert, button, check, colors, danger, does, icon, named, pills, primary, row, strong, u, weak, Shape as Input,
+};
 use super::*;
 use crate::audio::Named;
 use crate::login::Auto;
 use crate::team::{Phase, State};
 use crate::voice::{self, Noise};
-use egui::ComboBox;
-use std::sync::atomic::Ordering::Relaxed;
+use gpui_kit::component::{Disableable, Sizable};
 use video::chat::{Rule, Status};
 use video::look::{Accent, Clock, Density, Look, Part, Shape, Theme};
 use video::team::Ask;
@@ -26,20 +26,22 @@ enum Topic {
     People,
 }
 
-const TOPICS: [(Topic, &str); 8] = [
-    (Topic::Profile, "Profilo"),
-    (Topic::Look, "Aspetto"),
-    (Topic::Chat, "Messaggi e avvisi"),
-    (Topic::Sound, "Audio"),
-    (Topic::Privacy, "Privacy"),
-    (Topic::Screens, "Schermi"),
-    (Topic::Keys, "Scorciatoie"),
-    (Topic::People, "Organizzazione"),
+const TOPICS: [(Topic, &str, &str); 8] = [
+    (Topic::Profile, "Profilo", "user-round"),
+    (Topic::Look, "Aspetto", "palette"),
+    (Topic::Chat, "Messaggi e avvisi", "bell"),
+    (Topic::Sound, "Audio", "headphones"),
+    (Topic::Privacy, "Privacy", "shield"),
+    (Topic::Screens, "Schermi", "monitor-up"),
+    (Topic::Keys, "Scorciatoie", "keyboard"),
+    (Topic::People, "Organizzazione", "building-2"),
 ];
 
 #[derive(Default)]
 pub struct Setup {
     topic: Topic,
+    /// I parametri della compressione, nella sezione Trasmetti.
+    pub codec: bool,
     /// Microfoni e altoparlanti, cercati quando si apre la pagina.
     devices: Option<(Vec<Named>, Vec<Named>)>,
     looking: Option<mpsc::Receiver<(Vec<Named>, Vec<Named>)>>,
@@ -50,410 +52,443 @@ pub struct Setup {
     show_code: bool,
     sure: bool,
     message: Option<(String, bool)>,
-    people: super::people::People,
-}
-
-/// Vero se è cambiata.
-fn pick<T: PartialEq + Copy>(ui: &mut egui::Ui, now: &mut T, all: &[T], name: impl Fn(T) -> &'static str) -> bool {
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        for v in all {
-            changed |= ui.selectable_value(now, *v, name(*v)).changed();
-        }
-    });
-    changed
-}
-
-/// La regola la decide chi gestisce il server; qui si spiega e, se si può, si sceglie.
-fn ruled(ui: &mut egui::Ui, rule: Rule, on: &mut bool, name: &str, what: &str) -> bool {
-    match rule {
-        Rule::Choice => return ui.checkbox(on, name).changed(),
-        Rule::Off => ui.weak(format!("{what}: spenta da chi gestisce il server.")),
-        Rule::On => ui.weak(format!("{what}: sempre attiva, lo ha deciso chi gestisce il server.")),
-    };
-    false
+    autostart: Option<bool>,
+    pub people: super::people::People,
 }
 
 impl App {
-    pub(super) fn settings_form(&mut self, ui: &mut egui::Ui) {
-        let s = self.squad.lobby.as_ref().map(|l| l.state());
+    /// Cambia le preferenze e le salva.
+    fn prefer(&mut self, f: impl FnOnce(&mut Prefs)) {
+        f(&mut self.squad.prefs);
+        self.squad.save();
+    }
+
+    fn dressed(&mut self, w: &mut Window, cx: &mut Cx, f: impl FnOnce(&mut Look)) {
+        self.prefer(|p| f(&mut p.look));
+        kit::dress(&self.squad.prefs.look, w, cx);
+    }
+
+    fn sounding(&mut self, f: impl FnOnce(&mut voice::Tuning)) {
+        self.prefer(|p| f(&mut p.sound));
+        let t = self.squad.prefs.sound.clone();
+        self.with(|l| l.tune(t));
+    }
+
+    pub(super) fn settings_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let s = self.with(|l| l.state());
         let admin = s.as_ref().is_some_and(|s| s.office.admin);
         if !admin && self.setup.topic == Topic::People {
             self.setup.topic = Topic::Profile;
         }
-        ui.horizontal_wrapped(|ui| {
-            for (t, name) in TOPICS.into_iter().filter(|t| admin || t.0 != Topic::People) {
-                if ui.selectable_label(self.setup.topic == t, name).clicked() {
-                    (self.setup.topic, self.setup.message, self.editing) = (t, None, None);
-                    self.setup.people = Default::default();
-                }
-            }
-        });
-        ui.separator();
-        match self.setup.message.clone() {
-            Some((m, true)) => drop(ui.label(m)),
-            Some((m, false)) => alert(ui, &m),
-            None => {}
+        let c = colors(cx);
+        let wide = w.viewport_size().width > px(760.0);
+        let mut list = div().flex().flex_none().gap_1().p_3().bg(c.card).border_color(c.line);
+        list = if wide { list.flex_col().w(u(220.0)).h_full().border_r_1() } else { list.flex_wrap().border_b_1() };
+        if wide {
+            list = list.child(kit::title("Impostazioni").px_2().pb_2());
         }
-        match self.setup.topic {
-            Topic::Profile => self.setup.profile(ui, &mut self.squad, s),
-            Topic::Look => looks(ui, &mut self.squad),
-            Topic::Chat => self.setup.messages(ui, &mut self.squad, s),
-            Topic::Sound => self.setup.sound(ui, &mut self.squad),
-            Topic::Privacy => self.setup.privacy(ui, &mut self.squad, s),
-            Topic::Screens => screens(ui, &mut self.squad),
-            Topic::People => {
-                if let (Some(l), Some(s)) = (&self.squad.lobby, s) {
-                    self.setup.people.show(ui, l, &s);
-                }
-            }
-            Topic::Keys => self.settings.shortcuts.edit(ui, &mut self.editing),
+        for (t, name, drawing) in TOPICS.into_iter().filter(|t| admin || t.0 != Topic::People) {
+            let on = self.setup.topic == t;
+            let ink = if on { c.accent } else { c.text };
+            let b = div().id(name).role(Role::Button).aria_label(name).aria_selected(on).test_support();
+            let b = b.flex().items_center().gap_2().px_3().h(u(36.0)).rounded_lg().cursor_pointer().text_color(ink);
+            let b = b.when(on, |b| b.bg(c.accent.opacity(0.14)).font_weight(FontWeight::SEMIBOLD));
+            let b = b.hover(move |s| s.bg(c.accent.opacity(0.08))).focusable().tab_stop(true);
+            let b = b.focus_visible(move |s| s.border_2().border_color(c.accent));
+            let b = b.child(icon(drawing, 17.0, ink)).child(name);
+            list = list.child(b.on_click(does(cx, move |a, _, _| {
+                (a.setup.topic, a.setup.message, a.editing) = (t, None, None);
+                a.setup.people = Default::default();
+            })));
         }
+        let message = self.setup.message.clone().map(|(m, ok)| if ok { say(m) } else { alert(m, cx) });
+        let error = self.squad.error.clone().map(|e| alert(e, cx));
+        let page = match self.setup.topic {
+            Topic::Profile => self.profile(s, w, cx),
+            Topic::Look => self.looks(cx),
+            Topic::Chat => self.messages(s, cx),
+            Topic::Sound => self.sounds(w, cx),
+            Topic::Privacy => self.privacy(s, w, cx),
+            Topic::Screens => self.screens(cx),
+            Topic::People => s.map_or(div(), |s| self.show_people(&s, w, cx)),
+            Topic::Keys => self.shortcuts_form(cx),
+        };
+        let name = TOPICS.iter().find(|t| t.0 == self.setup.topic).map_or("", |t| t.1);
+        let sheet =
+            kit::column().w_full().max_w(u(660.0)).p_5().gap_4().child(div().text_size(u(18.0)).child(strong(name)));
+        let sheet = sheet.children(message).children(error).child(page);
+        let scroll = div().id(name).flex_1().min_h_0().min_w_0().h_full().overflow_y_scroll().child(sheet);
+        let all = div().size_full().flex();
+        if wide { all } else { all.flex_col() }.child(list).child(scroll)
     }
-}
 
-fn looks(ui: &mut egui::Ui, q: &mut Squad) {
-    let l = &mut q.prefs.look;
-    let before = l.clone();
-    ui.strong("Tema");
-    pick(ui, &mut l.theme, Theme::ALL, Theme::label);
-    ui.strong("Colore");
-    pick(ui, &mut l.accent, Accent::ALL, Accent::label);
-    ui.strong("Spazio");
-    pick(ui, &mut l.density, Density::ALL, Density::label);
-    ui.strong("Grandezza");
-    ui.horizontal(|ui| {
+    fn looks(&mut self, cx: &mut Cx) -> Div {
+        let l = self.squad.prefs.look.clone();
+        let mut zoom = row();
         for (step, name) in [(-10, "Più piccolo"), (10, "Più grande")] {
             let to = l.zoom.saturating_add_signed(step);
-            if ui.add_enabled(Look::ZOOM.contains(&to), egui::Button::new(name)).clicked() {
-                l.zoom = to;
-            }
+            let b = button(name).small().disabled(!Look::ZOOM.contains(&to));
+            zoom = zoom.child(b.on_click(does(cx, move |a, w, cx| a.dressed(w, cx, |l| l.zoom = to))));
         }
-        ui.weak(format!("{}%", l.zoom));
-    });
-    ui.strong("Messaggi");
-    pick(ui, &mut l.shape, Shape::ALL, Shape::label);
-    ui.strong("Ora");
-    pick(ui, &mut l.clock, Clock::ALL, Clock::label);
-    ui.strong("Cosa mostrare");
-    for p in Part::ALL {
-        let mut on = l.shows(*p);
-        if ui.checkbox(&mut on, p.label()).changed() {
-            l.set(*p, on);
+        let zoom = zoom.child(weak(format!("{}%", l.zoom), cx));
+        let theme = pills(Theme::ALL, l.theme, Theme::label, cx, |a, v, w, cx| a.dressed(w, cx, |l| l.theme = v));
+        let accent = pills(Accent::ALL, l.accent, Accent::label, cx, |a, v, w, cx| a.dressed(w, cx, |l| l.accent = v));
+        let space =
+            pills(Density::ALL, l.density, Density::label, cx, |a, v, w, cx| a.dressed(w, cx, |l| l.density = v));
+        let shape = pills(Shape::ALL, l.shape, Shape::label, cx, |a, v, w, cx| a.dressed(w, cx, |l| l.shape = v));
+        let clock = pills(Clock::ALL, l.clock, Clock::label, cx, |a, v, w, cx| a.dressed(w, cx, |l| l.clock = v));
+        let mut parts = kit::column().gap_2();
+        for p in Part::ALL {
+            let on = l.shows(*p);
+            parts = parts.child(check(p.label(), on, cx, move |a, on, w, cx| a.dressed(w, cx, |l| l.set(*p, on))));
         }
+        let again = button("Torna com'era all'inizio").on_click(does(cx, |a, w, cx| {
+            a.dressed(w, cx, |l| *l = Look { enter: l.enter, preview: l.preview, ..Look::default() })
+        }));
+        kit::column()
+            .gap_4()
+            .child(part("Tema", theme))
+            .child(part("Colore", accent))
+            .child(part("Spazio", space))
+            .child(part("Grandezza", zoom))
+            .child(part("Messaggi", shape))
+            .child(part("Ora", clock))
+            .child(part("Cosa mostrare", parts))
+            .child(row().child(again))
     }
-    if ui.button("Torna com'era all'inizio").clicked() {
-        *l = Look { enter: l.enter, preview: l.preview, ..Look::default() };
-    }
-    if *l != before {
-        parts::theme(ui.ctx(), l);
-        q.save();
-    }
-}
 
-fn screens(ui: &mut egui::Ui, q: &mut Squad) {
-    ui.strong("Quando qualcuno trasmette");
-    let all = [(Auto::Everyone, "Apri subito"), (Auto::Favorites, "Solo i preferiti"), (Auto::Never, "Non aprire")];
-    let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        for (a, name) in all {
-            changed |= ui.selectable_value(&mut q.prefs.auto, a, name).changed();
-        }
-    });
-    ui.weak("I preferiti si scelgono nella sezione Team.");
-    changed |= ui.checkbox(&mut q.prefs.listen, "Fammi sentire subito la voce").changed();
-    ui.weak("Il tuo microfono resta chiuso finché non lo apri tu.");
-    let direct = ui.checkbox(&mut q.prefs.direct, "In due, collegati direttamente senza passare dal server");
-    if direct.on_hover_text("L'altro computer vede il tuo indirizzo di rete.").changed() {
-        changed = true;
-        crate::direct::ON.store(q.prefs.direct, Relaxed);
-    }
-    let start = || crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false));
-    let mut on = *q.autostart.get_or_insert_with(start);
-    if ui.checkbox(&mut on, "Resta in attesa anche a finestra chiusa, e all'avvio del computer").changed() {
-        match crate::agent::autostart().map(|a| if on { a.enable() } else { a.disable() }) {
-            Some(Ok(())) => {
-                q.autostart = Some(on);
-                if on {
-                    crate::agent::spawn();
+    fn screens(&mut self, cx: &mut Cx) -> Div {
+        let p = self.squad.prefs.clone();
+        let name = |a| match a {
+            Auto::Everyone => "Apri subito",
+            Auto::Favorites => "Solo i preferiti",
+            Auto::Never => "Non aprire",
+        };
+        let all = [Auto::Everyone, Auto::Favorites, Auto::Never];
+        let auto = pills(&all, p.auto, name, cx, |a, v, _, _| a.prefer(|p| p.auto = v));
+        let start = || crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false));
+        let on = *self.setup.autostart.get_or_insert_with(start);
+        let listen = check("Fammi sentire subito la voce", p.listen, cx, |a, on, _, _| a.prefer(|p| p.listen = on));
+        let name = "In due, collegati direttamente senza passare dal server";
+        let direct = check(name, p.direct, cx, |a, on, _, _| {
+            a.prefer(|p| p.direct = on);
+            crate::direct::ON.store(on, Relaxed);
+        });
+        let name = "Resta in attesa anche a finestra chiusa, e all'avvio del computer";
+        let stay = check(name, on, cx, |a, on, _, _| {
+            match crate::agent::autostart().map(|x| if on { x.enable() } else { x.disable() }) {
+                Some(Ok(())) => {
+                    a.setup.autostart = Some(on);
+                    if on {
+                        crate::agent::spawn();
+                    }
                 }
+                _ => a.squad.error = Some("Non riesco a cambiare l'avvio automatico.".into()),
             }
-            _ => q.error = Some("Non riesco a cambiare l'avvio automatico.".into()),
-        }
+        });
+        kit::column()
+            .gap_4()
+            .child(
+                part("Quando qualcuno trasmette", auto).child(weak("I preferiti si scelgono nella sezione Team.", cx)),
+            )
+            .child(
+                kit::column()
+                    .gap_1()
+                    .child(listen)
+                    .child(weak("Il tuo microfono resta chiuso finché non lo apri tu.", cx)),
+            )
+            .child(
+                kit::column().gap_1().child(direct).child(weak("L'altro computer vede il tuo indirizzo di rete.", cx)),
+            )
+            .child(stay)
     }
-    if changed {
-        q.save();
-    }
-}
 
-impl Setup {
-    fn profile(&mut self, ui: &mut egui::Ui, q: &mut Squad, s: Option<State>) {
+    fn profile(&mut self, s: Option<State>, w: &mut Window, cx: &mut Cx) -> Div {
+        let mut page = kit::column().gap_4();
         let Some((s, me)) = s.and_then(|s| s.me.clone().map(|m| (s, m))) else {
-            ui.label("Per il profilo entra prima nel team, dalla sezione Team.");
-            return;
+            return page.child(say("Per il profilo entra prima nel team, dalla sezione Team."));
         };
         let card = s.card(&me.tag).cloned().unwrap_or_default();
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
-            let dot = parts::state_color(s.phase == Phase::Online, card.status);
-            parts::avatar(ui.painter(), r.center(), 48.0, &me.tag, &me.name, Some(dot), &parts::colors(ui));
-            ui.vertical(|ui| {
-                ui.strong(&me.name);
-                ui.weak(if s.team.is_empty() { &q.prefs.server } else { &s.team });
-            });
+        let dot = kit::state_color(s.phase == Phase::Online, card.status);
+        let team = if s.team.is_empty() { self.squad.prefs.server.clone() } else { s.team.clone() };
+        let names = div().child(strong(me.name.clone())).child(weak(team, cx));
+        let face = kit::person(&me.tag, &me.name, 52.0, Some(dot), cx);
+        page = page.child(div().flex().items_center().gap_4().child(face).child(names));
+        let status = pills(&Status::ALL, card.status, Status::label, cx, |a, v, _, _| a.tell(Some(v)));
+        let note = self.setup.note.get_or_insert_with(|| card.note.clone()).clone();
+        let changed = note != card.note;
+        let hint = "In riunione fino alle 15".into();
+        let shape = Input { hint, most: 80, enter: Some(kit::run(|a, _, _| a.tell(None))), ..Input::default() };
+        let field = self.field("frase", "Una frase per gli altri", &note, shape, w, cx, |a, t| a.setup.note = Some(t));
+        let save = button("Salva").disabled(!changed).on_click(does(cx, |a, _, _| a.tell(None)));
+        let line = div().flex().w_full().gap_2().child(div().flex_1().child(field)).child(save);
+        page.child(part("Stato", status).child(weak("Con \"Non disturbare\" non arrivano notifiche.", cx)))
+            .child(named("Una frase per gli altri", line, cx).w_full())
+            .child(kit::line(cx))
+            .child(row().child(button("Esci dal team").on_click(does(cx, |a, _, _| a.sign_out()))))
+    }
+
+    /// Dice agli altri lo stato e la frase.
+    fn tell(&mut self, status: Option<Status>) {
+        let note = self.setup.note.clone().unwrap_or_default();
+        self.with(|l| {
+            let s = l.state();
+            let now = s.me.as_ref().and_then(|m| s.card(&m.tag)).map_or(Status::Free, |c| c.status);
+            l.ask(Ask::Status { status: status.unwrap_or(now), note });
         });
-        ui.strong("Stato");
-        let mut status = card.status;
-        let mut send = pick(ui, &mut status, &Status::ALL, Status::label);
-        ui.weak("Con \"Non disturbare\" non arrivano notifiche.");
-        let label = ui.weak("Una frase per gli altri");
-        let note = self.note.get_or_insert_with(|| card.note.clone());
-        let r = ui.add(egui::TextEdit::singleline(note).char_limit(80).hint_text("In riunione fino alle 15"));
-        send |= r.labelled_by(label.id).lost_focus() && *note != card.note;
-        if send {
-            if let Some(l) = &q.lobby {
-                l.ask(Ask::Status { status, note: note.clone() });
-            }
-        }
-        ui.separator();
-        if ui.button("Esci dal team").clicked() {
-            q.sign_out();
-        }
     }
 
-    fn messages(&mut self, ui: &mut egui::Ui, q: &mut Squad, s: Option<State>) {
-        let look = &mut q.prefs.look;
-        let mut changed = ui.checkbox(&mut look.enter, "Invio manda il messaggio").changed();
-        ui.weak(if look.enter { "Con Maiusc+Invio vai a capo." } else { "Con Ctrl+Invio mandi il messaggio." });
-        changed |= ui.checkbox(&mut look.preview, "Mostra il testo nelle notifiche").changed();
-        if changed {
-            parts::theme(ui.ctx(), look);
-            q.save();
-        }
-        let (Some(s), Some(l)) = (s, &q.lobby) else { return };
-        ui.separator();
-        ui.strong("Avvisi per posta");
+    fn messages(&mut self, s: Option<State>, cx: &mut Cx) -> Div {
+        let l = self.squad.prefs.look.clone();
+        let enter = check("Invio manda il messaggio", l.enter, cx, |a, on, w, cx| a.dressed(w, cx, |l| l.enter = on));
+        let how = if l.enter { "Con Maiusc+Invio vai a capo." } else { "Con Ctrl+Invio mandi il messaggio." };
+        let name = "Mostra il testo nelle notifiche";
+        let preview = check(name, l.preview, cx, |a, on, w, cx| a.dressed(w, cx, |l| l.preview = on));
+        let page = kit::column().gap_4();
+        let page = page.child(kit::column().gap_1().child(enter).child(weak(how, cx))).child(preview);
+        let Some(s) = s else { return page };
+        let mut mail = kit::column().gap_2().child(strong("Avvisi per posta"));
         if !s.office.rules.mail {
-            ui.weak("Il server non ha la posta configurata.");
+            mail = mail.child(weak("Il server non ha la posta configurata.", cx));
         } else if !s.office.email {
-            ui.weak("Il tuo accesso non dice un indirizzo di posta verificato.");
+            mail = mail.child(weak("Il tuo accesso non dice un indirizzo di posta verificato.", cx));
         } else {
-            let mail = s.office.mine.mail;
-            let mut on = mail.is_some();
-            let mut minutes = mail.unwrap_or(30);
-            if ui.checkbox(&mut on, "Scrivimi se non leggo un messaggio e non sono collegato").changed() {
-                l.prefer(|w| w.mail = on.then_some(minutes));
-            }
-            if on {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Dopo");
-                    for (m, name) in [(5, "5 minuti"), (30, "mezz'ora"), (120, "2 ore"), (480, "8 ore")] {
-                        if ui.selectable_value(&mut minutes, m, name).changed() {
-                            l.prefer(|w| w.mail = Some(minutes));
-                        }
-                    }
+            let now = s.office.mine.mail;
+            let name = "Scrivimi se non leggo un messaggio e non sono collegato";
+            mail = mail.child(check(name, now.is_some(), cx, |a, on, _, _| {
+                a.with(|l| l.prefer(|w| w.mail = on.then_some(30)));
+            }));
+            if let Some(now) = now {
+                let name = |m| match m {
+                    5 => "5 minuti",
+                    30 => "mezz'ora",
+                    120 => "2 ore",
+                    _ => "8 ore",
+                };
+                let after = pills(&[5, 30, 120, 480], now, name, cx, |a, m, _, _| {
+                    a.with(|l| l.prefer(|w| w.mail = Some(m)));
                 });
-                ui.weak("L'avviso dice solo chi ha scritto, non cosa.");
+                mail = mail.child(row().child(say("Dopo")).child(after));
+                mail = mail.child(weak("L'avviso dice solo chi ha scritto, non cosa.", cx));
             }
         }
+        page.child(kit::line(cx)).child(mail)
     }
 
-    fn privacy(&mut self, ui: &mut egui::Ui, q: &mut Squad, s: Option<State>) {
-        let (Some(s), Some(l)) = (s, &q.lobby) else {
-            ui.label("Queste scelte valgono nel team: entra prima dalla sezione Team.");
-            return;
+    fn privacy(&mut self, s: Option<State>, w: &mut Window, cx: &mut Cx) -> Div {
+        let mut page = kit::column().gap_4();
+        let Some(s) = s else {
+            return page.child(say("Queste scelte valgono nel team: entra prima dalla sezione Team."));
         };
         let (rules, mine) = (&s.office.rules, &s.office.mine);
-        ui.strong("Cronologia sul server");
-        let mut keep = mine.keep_all;
-        if ruled(ui, rules.history, &mut keep, "Conserva tutte le mie conversazioni", "Cronologia") {
-            l.prefer(|w| w.keep_all = keep);
-        }
+        let name = "Conserva tutte le mie conversazioni";
+        let keep = ruled(rules.history, mine.keep_all, name, "Cronologia", cx, |a, on| {
+            a.with(|l| l.prefer(|w| w.keep_all = on));
+        });
+        let mut history = kit::column().gap_2().child(strong("Cronologia sul server")).child(keep);
         if rules.history != Rule::Off {
-            ui.weak(format!(
+            history = history.child(weak(format!(
                 "Serve per ritrovare i messaggi da un altro computer o dal browser. Restano {} giorni. Si può accendere anche per una sola conversazione, dal suo menu Altro.",
                 rules.days
-            ));
+            ), cx));
         }
-        ui.separator();
-        ui.strong("Cifratura completa");
-        let mut on = mine.seal_all;
-        if ruled(ui, rules.seal, &mut on, "Cifra tutte le mie conversazioni", "Cifratura") {
-            l.prefer(|w| w.seal_all = on);
-        }
+        let name = "Cifra tutte le mie conversazioni";
+        let seal = ruled(rules.seal, mine.seal_all, name, "Cifratura", cx, |a, on| {
+            a.with(|l| l.prefer(|w| w.seal_all = on));
+        });
+        let sealed = kit::column().gap_2().child(strong("Cifratura completa")).child(seal);
+        page = page.child(history).child(kit::line(cx));
         if rules.seal == Rule::Off {
-            return;
+            return page.child(sealed);
         }
-        ui.weak("Vale anche per chi ti scrive: il server non può leggere nulla. Il canale di tutto il team resta in chiaro. Si può accendere anche per una sola conversazione.");
-        let standing = l.book(|b| (b.ring.standing(&s.office), b.code()));
-        let Some((standing, code)) = standing else { return };
-        if standing == seal::Standing::Elsewhere {
-            alert(ui, "La cifratura è stata attivata su un altro computer. Scrivi qui il tuo codice di recupero per leggere i messaggi.");
-            let label = ui.weak("Codice di recupero");
-            ui.add(egui::TextEdit::singleline(&mut self.code).desired_width(f32::INFINITY)).labelled_by(label.id);
-            if ui.add_enabled(!self.code.trim().is_empty(), primary(ui, "Usa questo codice")).clicked() {
-                self.message = l.book(|b| b.enter_code(&self.code)).map(|r| match r {
+        page = page.child(sealed.child(weak("Vale anche per chi ti scrive: il server non può leggere nulla. Il canale di tutto il team resta in chiaro. Si può accendere anche per una sola conversazione.", cx)));
+        let standing = self.with(|l| l.book(|b| (b.ring.standing(&s.office), b.code()))).flatten();
+        let Some((standing, code)) = standing else { return page };
+        let elsewhere = standing == seal::Standing::Elsewhere;
+        if elsewhere {
+            page = page.child(alert("La cifratura è stata attivata su un altro computer. Scrivi qui il tuo codice di recupero per leggere i messaggi.", cx));
+            let code = self.setup.code.clone();
+            let shape = Input::default();
+            page = page.child(self.entry("codice", "Codice di recupero", &code, shape, w, cx, |a, t| a.setup.code = t));
+            let use_it = primary("Usa questo codice").disabled(code.trim().is_empty());
+            page = page.child(row().child(use_it.on_click(does(cx, |a, _, _| {
+                let code = std::mem::take(&mut a.setup.code);
+                a.setup.message = a.with(|l| l.book(|b| b.enter_code(&code))).flatten().map(|r| match r {
                     Ok(()) => ("Fatto: adesso i messaggi cifrati si leggono anche qui.".into(), true),
                     Err(e) => (e, false),
                 });
-                self.code.clear();
-            }
+            }))));
         }
-        if let Some(c) = code.filter(|_| standing != seal::Standing::Elsewhere) {
-            ui.strong("Il tuo codice di recupero");
-            ui.weak("Serve per leggere i messaggi cifrati da un altro computer o dal browser. Scrivilo in un posto sicuro: se lo perdi non lo può recuperare nessuno.");
-            if self.show_code {
-                ui.add(egui::Label::new(RichText::new(&c).monospace().size(16.0)).selectable(true).wrap());
+        if let Some(c) = code.filter(|_| !elsewhere) {
+            let show = self.setup.show_code;
+            let mut part = kit::panel(cx).child(strong("Il tuo codice di recupero")).child(weak("Serve per leggere i messaggi cifrati da un altro computer o dal browser. Scrivilo in un posto sicuro: se lo perdi non lo può recuperare nessuno.", cx));
+            if show {
+                part = part.child(div().text_size(u(17.0)).child(kit::copyable("codice", c.clone())));
             }
-            let mut saved = false;
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(if self.show_code { "Nascondi" } else { "Mostra" }).clicked() {
-                    self.show_code = !self.show_code;
-                }
-                if ui.button("Copia").clicked() {
-                    ui.ctx().copy_text(c.clone());
-                }
-                saved = !q.prefs.code_saved && ui.add(primary(ui, "L'ho messo al sicuro")).clicked();
-            });
-            if saved {
-                q.prefs.code_saved = true;
-                q.save();
-                return;
+            let flip = button(if show { "Nascondi" } else { "Mostra" });
+            let mut foot = row().child(flip.on_click(does(cx, move |a, _, _| a.setup.show_code = !show)));
+            let copy =
+                button("Copia").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(c.clone())));
+            foot = foot.child(copy);
+            if !self.squad.prefs.code_saved {
+                let ok = primary("L'ho messo al sicuro");
+                foot = foot.child(ok.on_click(does(cx, |a, _, _| a.prefer(|p| p.code_saved = true))));
             }
+            page = page.child(part.child(foot));
         }
-        let Some(l) = &q.lobby else { return };
-        if self.sure {
-            ui.label("Con un codice nuovo i messaggi cifrati di prima non si leggono più, e gli altri dovranno ricontrollare le cifre con te. Farlo?");
-            ui.horizontal(|ui| {
-                let ok = ui.add(danger("Sì, codice nuovo")).clicked();
-                if ok {
-                    match l.book(|b| b.new_code()) {
-                        Some(Ok(a)) => {
-                            l.ask(a);
-                            (self.show_code, self.message) = (true, None);
-                        }
-                        Some(Err(e)) => self.message = Some((e, false)),
-                        None => {}
-                    }
-                }
-                if ok || ui.button("No").clicked() {
-                    self.sure = false;
-                }
-            });
-        } else if ui.button("Ho perso il codice").clicked() {
-            self.sure = true;
+        if !self.setup.sure {
+            let lost = button("Ho perso il codice").on_click(does(cx, |a, _, _| a.setup.sure = true));
+            return page.child(row().child(lost));
         }
+        let yes = danger("Sì, codice nuovo").on_click(does(cx, |a, _, _| {
+            a.setup.sure = false;
+            match a.with(|l| l.book(|b| b.new_code())).flatten() {
+                Some(Ok(ask)) => {
+                    a.with(|l| l.ask(ask));
+                    (a.setup.show_code, a.setup.message) = (true, None);
+                }
+                Some(Err(e)) => a.setup.message = Some((e, false)),
+                None => {}
+            }
+        }));
+        let no = button("No").on_click(does(cx, |a, _, _| a.setup.sure = false));
+        page.child(say("Con un codice nuovo i messaggi cifrati di prima non si leggono più, e gli altri dovranno ricontrollare le cifre con te. Farlo?"))
+            .child(row().child(yes).child(no))
     }
 
-    fn sound(&mut self, ui: &mut egui::Ui, q: &mut Squad) {
-        if self.devices.is_none() && self.looking.is_none() {
-            let (tx, rx) = mpsc::channel();
-            let ctx = ui.ctx().clone();
-            self.looking = Some(rx);
+    fn sounds(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        if self.setup.devices.is_none() && self.setup.looking.is_none() {
+            let ((tx, rx), wake) = (mpsc::channel(), self.waker.all());
+            self.setup.looking = Some(rx);
             std::thread::spawn(move || {
                 let _ = tx.send(crate::audio::devices());
-                ctx.request_repaint();
+                wake();
             });
         }
-        if let Some(d) = self.looking.as_ref().and_then(|l| l.try_recv().ok()) {
-            (self.devices, self.looking) = (Some(d), None);
+        if let Some(d) = self.setup.looking.as_ref().and_then(|l| l.try_recv().ok()) {
+            (self.setup.devices, self.setup.looking) = (Some(d), None);
         }
-        let (mics, speakers) = self.devices.clone().unwrap_or_default();
-        let t = &mut q.prefs.sound;
-        let before = t.clone();
-        device(ui, "Microfono", &mics, &mut t.mic);
-        device(ui, "Altoparlanti o cuffie", &speakers, &mut t.speaker);
-        if ui.add_enabled(self.looking.is_none(), egui::Button::new("Cerca di nuovo")).clicked() {
-            self.devices = None;
-        }
-        ui.strong("Riduzione del rumore");
-        pick(ui, &mut t.noise, &Noise::ALL, Noise::label);
-        ui.weak("Toglie ventole, tastiera e brusio. Troppo forte può rendere la voce metallica.");
-        ui.checkbox(&mut t.echo, "Togli l'eco").on_hover_text("Con le cuffie si può spegnere.");
-        ui.checkbox(&mut t.gain, "Volume automatico").on_hover_text("Alza chi parla piano, abbassa chi grida.");
-        ui.checkbox(&mut t.low_cut, "Togli i rimbombi").on_hover_text("Colpi sulla scrivania, traffico, vento.");
-        let label = ui.weak("Volume delle voci");
-        let mut v = (t.volume * 100.0).round();
-        if ui.add(egui::Slider::new(&mut v, 0.0..=200.0).suffix("%")).labelled_by(label.id).changed() {
-            t.volume = v / 100.0;
-        }
-        if ui.button("Valori consigliati").clicked() {
-            *t = voice::Tuning { mic: t.mic.take(), speaker: t.speaker.take(), ..Default::default() };
-        }
-        let cam = q.prefs.camera.clone();
-        let label = ui.weak("Webcam per le chiamate");
+        let (mics, speakers) = self.setup.devices.clone().unwrap_or_default();
+        let t = self.squad.prefs.sound.clone();
+        let mic = device("Microfono", &mics, &t.mic, cx, |a, v| a.sounding(|t| t.mic = v));
+        let speaker = device("Altoparlanti o cuffie", &speakers, &t.speaker, cx, |a, v| a.sounding(|t| t.speaker = v));
+        let again = button("Cerca di nuovo").disabled(self.setup.looking.is_some());
+        let again = again.on_click(does(cx, |a, _, _| a.setup.devices = None));
+        let noise = pills(&Noise::ALL, t.noise, Noise::label, cx, |a, v, _, _| a.sounding(|t| t.noise = v));
+        let explained = "Toglie ventole, tastiera e brusio. Troppo forte può rendere la voce metallica.";
+        let clean = kit::column()
+            .gap_2()
+            .child(check("Togli l'eco", t.echo, cx, |a, on, _, _| a.sounding(|t| t.echo = on)))
+            .child(check("Volume automatico", t.gain, cx, |a, on, _, _| a.sounding(|t| t.gain = on)))
+            .child(check("Togli i rimbombi", t.low_cut, cx, |a, on, _, _| a.sounding(|t| t.low_cut = on)));
+        let volume = (t.volume * 100.0).round();
+        let volume = self.slide("volume", "Volume delle voci", volume, (0.0, 200.0, 1.0), "%", w, cx, |a, v, _| {
+            a.sounding(|t| t.volume = v / 100.0)
+        });
+        let best = button("Valori consigliati").on_click(does(cx, |a, _, _| {
+            a.sounding(|t| *t = voice::Tuning { mic: t.mic.take(), speaker: t.speaker.take(), ..Default::default() })
+        }));
         let first = "La prima collegata";
-        let all = &q.stage.cameras;
-        let text = q.prefs.camera.as_ref().and_then(|c| all.iter().find(|x| x.0 == *c)).map_or(first, |c| &c.1);
-        let c = ComboBox::from_id_salt("webcam").selected_text(text).truncate().show_ui(ui, |ui| {
-            ui.selectable_value(&mut q.prefs.camera, None, first);
-            for (id, name) in all {
-                ui.selectable_value(&mut q.prefs.camera, Some(id.clone()), name);
-            }
-        });
-        c.response.labelled_by(label.id);
-        ui.strong("Trascrizione");
-        ui.weak("Per i messaggi vocali e le registrazioni. La fa questo computer: l'audio non va da nessuna parte.");
-        if q.lobby.is_none() {
-            q.record.tidy(None);
+        let cam = self.squad.prefs.camera.clone();
+        let now = cam.as_ref().and_then(|c| self.cameras.iter().find(|x| x.0 == *c)).map_or(first, |c| &c.1);
+        let one = |name: &str, id: Option<String>| {
+            kit::tick(name.to_string(), id == cam, move |a, _, _| a.prefer(|p| p.camera = id.clone()))
+        };
+        let mut all = vec![one(first, None)];
+        all.extend(self.cameras.iter().map(|(id, name)| one(name, Some(id.clone()))));
+        let camera = kit::choose("Webcam per le chiamate", now.to_string(), all, cx);
+        let mut page = kit::column()
+            .gap_4()
+            .child(mic)
+            .child(speaker)
+            .child(row().child(again))
+            .child(part("Riduzione del rumore", noise).child(weak(explained, cx)))
+            .child(clean)
+            .child(volume)
+            .child(self.rehearsal(cx))
+            .child(row().child(best))
+            .child(named("Webcam per le chiamate", camera, cx))
+            .child(kit::line(cx));
+        if self.squad.lobby.is_none() {
+            self.record.tidy(None);
         }
-        q.record.model(ui);
-        ui.strong("Riassunto delle riunioni");
-        ui.weak("Dalla trascrizione ricava decisioni e cose da fare, sempre su questo computer.");
-        q.record.old(ui);
-        q.record.captions(ui);
-        let t = &q.prefs.sound;
-        let (now, changed) = (t.clone(), *t != before || q.prefs.camera != cam);
-        if changed {
-            if let Some(l) = &q.lobby {
-                l.tune(now.clone());
-            }
-            q.save();
+        let (model, _) = self.model(cx);
+        let t = "Per i messaggi vocali e le registrazioni. La fa questo computer: l'audio non va da nessuna parte.";
+        page = page.child(part("Trascrizione", weak(t, cx)).child(model));
+        let t = "Dalla trascrizione ricava decisioni e cose da fare, sempre su questo computer.";
+        page.child(part("Riassunto delle riunioni", weak(t, cx)).children(self.old_summary(cx)))
+            .children(self.captions(w, cx))
+    }
+
+    fn rehearsal(&mut self, cx: &mut Cx) -> Div {
+        while let Some(r) = self.setup.trying.as_ref().and_then(|t| t.try_recv().ok()) {
+            self.setup.tried = Some(r);
         }
-        ui.separator();
-        if let Some(r) = self.trying.as_ref().and_then(|t| t.try_recv().ok()) {
-            self.tried = Some(r);
+        let busy = matches!(self.setup.tried, Some(voice::Rehearsal::Speak(_) | voice::Rehearsal::Listen));
+        let go = primary("Prova la mia voce").disabled(busy).on_click(does(cx, |a, _, _| {
+            let ((tx, rx), wake) = (mpsc::channel(), a.waker.all());
+            let now = a.squad.prefs.sound.clone();
+            (a.setup.trying, a.setup.tried) = (Some(rx), Some(voice::Rehearsal::Speak(0.0)));
+            std::thread::spawn(move || {
+                voice::rehearse(&now, |r| {
+                    let _ = tx.send(r);
+                    wake();
+                })
+            });
+        }));
+        let line = row().child(go);
+        match &self.setup.tried {
+            Some(voice::Rehearsal::Speak(level)) => {
+                let bar = div().w(u(120.0)).child(kit::progress("voce", (level * 6.0).min(1.0).sqrt()));
+                line.child(say("Parla adesso…")).child(bar)
+            }
+            Some(voice::Rehearsal::Listen) => line.child(say("Così ti sentono gli altri.")),
+            Some(voice::Rehearsal::Failed(e)) => line.child(say(format!("Non riesco: {e}"))),
+            Some(voice::Rehearsal::Done) | None => {
+                line.child(weak("Parli per 4 secondi e ti riascolti, con le scelte qui sopra.", cx))
+            }
         }
-        ui.horizontal_wrapped(|ui| {
-            let busy = matches!(self.tried, Some(voice::Rehearsal::Speak(_) | voice::Rehearsal::Listen));
-            if ui.add_enabled(!busy, primary(ui, "Prova la mia voce")).clicked() {
-                let (tx, rx) = mpsc::channel();
-                let ctx = ui.ctx().clone();
-                (self.trying, self.tried) = (Some(rx), Some(voice::Rehearsal::Speak(0.0)));
-                std::thread::spawn(move || {
-                    voice::rehearse(&now, |r| {
-                        let _ = tx.send(r);
-                        ctx.request_repaint();
-                    })
-                });
-            }
-            match &self.tried {
-                Some(voice::Rehearsal::Speak(level)) => {
-                    ui.label("Parla adesso…");
-                    ui.add(egui::ProgressBar::new((level * 6.0).min(1.0).sqrt()).desired_width(120.0));
-                }
-                Some(voice::Rehearsal::Listen) => drop(ui.label("Così ti sentono gli altri.")),
-                Some(voice::Rehearsal::Failed(e)) => drop(ui.label(format!("Non riesco: {e}"))),
-                Some(voice::Rehearsal::Done) | None => {
-                    ui.weak("Parli per 4 secondi e ti riascolti, con le scelte qui sopra.");
-                }
-            }
-        });
     }
 }
 
-fn device(ui: &mut egui::Ui, name: &str, all: &[Named], now: &mut Option<String>) {
-    let label = ui.weak(name);
+fn part(name: &'static str, what: impl IntoElement) -> Div {
+    kit::column().gap_2().child(strong(name)).child(what)
+}
+
+/// La regola la decide chi gestisce il server; qui si spiega e, se si può, si sceglie.
+fn ruled(
+    rule: Rule,
+    on: bool,
+    name: &'static str,
+    what: &str,
+    cx: &Cx,
+    set: impl Fn(&mut App, bool) + 'static,
+) -> AnyElement {
+    match rule {
+        Rule::Choice => check(name, on, cx, move |a, on, _, _| set(a, on)).into_any_element(),
+        Rule::Off => weak(format!("{what}: spenta da chi gestisce il server."), cx).into_any_element(),
+        Rule::On => weak(format!("{what}: sempre attiva, lo ha deciso chi gestisce il server."), cx).into_any_element(),
+    }
+}
+
+fn device(
+    name: &'static str,
+    all: &[Named],
+    now: &Option<String>,
+    cx: &Cx,
+    set: impl Fn(&mut App, Option<String>) + 'static,
+) -> Div {
+    let set = std::rc::Rc::new(set);
     let system = "Quello del sistema";
     let text = match now {
         None => system,
         Some(n) => all.iter().find(|d| d.0 == *n).map_or("Non collegato: uso quello del sistema", |d| &d.1),
     };
-    let c = ComboBox::from_id_salt(name).selected_text(text).truncate().show_ui(ui, |ui| {
-        ui.selectable_value(now, None, system);
-        for (id, name) in all {
-            ui.selectable_value(now, Some(id.clone()), name);
-        }
-    });
-    c.response.labelled_by(label.id);
+    let one = |name: &str, id: Option<String>| {
+        let (set, on) = (set.clone(), *now == id);
+        kit::tick(name.to_string(), on, move |a, _, _| set(a, id.clone()))
+    };
+    let mut list = vec![one(system, None)];
+    list.extend(all.iter().map(|(id, name)| one(name, Some(id.clone()))));
+    named(name, kit::choose(name, text.to_string(), list, cx), cx)
 }

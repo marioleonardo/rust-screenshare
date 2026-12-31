@@ -1,8 +1,11 @@
+//! Le sezioni, e i moduli per trasmettere e per guardare.
+
+use super::kit::{button, does, hint, named, pill, pills, primary, run, tick, u, weak, Item, Shape};
 use super::*;
 use crate::receiver;
-use egui::{ComboBox, DragValue, Slider, TextEdit};
+use gpui_kit::component::Disableable;
 use relay::client::percent_decode;
-use video::Codec;
+use video::{Codec, Preset};
 
 /// Accetta un indirizzo semplice o l'intero link copiato da chi trasmette.
 pub fn parse_link(text: &str, room: &str, pin: &str) -> (String, String, String) {
@@ -12,136 +15,112 @@ pub fn parse_link(text: &str, room: &str, pin: &str) -> (String, String, String)
     (address.trim_end_matches('/').into(), room, get("pin").unwrap_or(pin.into()))
 }
 
-fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> egui::Response) {
-    let l = ui.weak(label);
-    add(ui).labelled_by(l.id);
+fn wide(name: &'static str, ready: bool) -> Button {
+    primary(name).disabled(!ready).w_full().h(u(44.0))
 }
 
 impl App {
-    pub(super) fn show_home(&mut self, ui: &mut egui::Ui, action: Option<Action>) {
-        let ctx = ui.ctx().clone();
-        if matches!(self.tab, Tab::Cast | Tab::Watch) {
-            egui::Panel::bottom("avvio").show_separator_line(false).show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.set_max_width(ui.available_width().min(560.0));
-                    ui.add_space(6.0);
-                    match self.tab {
-                        Tab::Watch => self.watch_button(ui, &ctx),
-                        _ => self.cast_button(ui, &ctx, action),
-                    }
-                    ui.add_space(10.0);
-                });
-            });
-        }
+    pub(super) fn show_home(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let page = div().size_full().flex().flex_col();
         if self.tab == Tab::Chat {
             // La chat scorre per conto suo, e arriva fino ai bordi.
-            let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
-            egui::CentralPanel::default().frame(frame).show(ui, |ui| self.squad.chat(ui));
-            return;
+            return page.child(self.show_chat(w, cx));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let width = ui.available_width().min(if self.tab == Tab::Calendar { 860.0 } else { 620.0 });
-                ui.vertical_centered(|ui| {
-                    ui.set_max_width(width);
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.add_space(12.0);
-                        ui.heading(self.tab.label());
-                        if let Some(n) = &self.notice {
-                            alert(ui, n);
-                        }
-                        card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            match self.tab {
-                                Tab::Team | Tab::Chat => self.squad.form(ui),
-                                Tab::Calendar => self.squad.calendar(ui),
-                                Tab::Cast => self.cast_form(ui, &ctx),
-                                Tab::Watch => self.watch_form(ui, &ctx),
-                                Tab::Settings => self.settings_form(ui),
-                            }
-                        });
-                        ui.add_space(12.0);
-                    });
-                });
-            });
-        });
+        let inside = match self.tab {
+            Tab::Team | Tab::Chat => self.team_form(w, cx).into_any_element(),
+            Tab::Calendar => self.calendar(w, cx).into_any_element(),
+            Tab::Cast => self.cast_form(w, cx).into_any_element(),
+            Tab::Watch => self.watch_form(w, cx).into_any_element(),
+            Tab::Settings => return page.child(self.settings_form(w, cx)),
+        };
+        let most = if self.tab == Tab::Calendar { 960.0 } else { 660.0 };
+        let sheet = kit::column().w_full().max_w(u(most)).p_5().gap_4().child(kit::title(self.tab.label()));
+        let sheet = sheet.children(self.notice.clone().map(|n| kit::alert(n, cx))).child(inside);
+        let scroll = div().id(("pagina", self.tab as usize)).flex_1().min_h_0().overflow_y_scroll();
+        let page = page.child(scroll.child(div().w_full().flex().justify_center().child(sheet)));
+        let foot = match self.tab {
+            Tab::Cast => self.cast_button(cx),
+            Tab::Watch => {
+                let ready = !self.settings.watch_address.trim().is_empty();
+                div().child(wide("Entra", ready).on_click(does(cx, |a, _, _| a.start_watch())))
+            }
+            _ => return page,
+        };
+        let foot = foot.w_full().max_w(u(660.0)).px_5().py_3();
+        page.child(
+            div().flex_none().flex().justify_center().border_t_1().border_color(kit::colors(cx).line).child(foot),
+        )
     }
 
-    fn cast_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let what = ui.weak("Cosa mostrare");
-        ui.horizontal(|ui| {
-            let now = self.choices.get(self.choice).map_or("Cerco gli schermi…", |c| &c.label);
-            ComboBox::from_id_salt("sorgente")
-                .width((ui.available_width() - 110.0).max(160.0))
-                .truncate()
-                .selected_text(now)
-                .show_ui(ui, |ui| {
-                    for (i, c) in self.choices.iter().enumerate() {
-                        ui.selectable_value(&mut self.choice, i, &c.label);
-                    }
-                })
-                .response
-                .labelled_by(what.id);
-            if ui.add_enabled(self.scan.is_none(), egui::Button::new("Aggiorna")).clicked() {
-                self.rescan(ctx);
-            }
-        });
+    fn cast_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let now = self.choices.get(self.choice).map_or("Cerco gli schermi…".into(), |c| c.label.clone());
+        let all = self.choices.iter().enumerate();
+        let all = all.map(|(i, c)| tick(c.label.clone(), i == self.choice, move |a, _, _| a.choice = i)).collect();
+        let source = kit::choose("Cosa mostrare", now, all, cx);
+        let again = button("Aggiorna").disabled(self.scan.is_some()).on_click(does(cx, |a, _, _| a.rescan()));
+        let mut form = kit::column().gap_4().child(named("Cosa mostrare", kit::row().child(source).child(again), cx));
 
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.settings.sound, "Audio del computer")
-                .on_hover_text("Musica, video, avvisi: tutto quello che senti tu. La tua voce resta fuori.");
-            if !self.cameras.is_empty() {
-                camera_menu(ui, &self.cameras, &mut self.settings.camera);
-            }
-        });
+        let sound = kit::check("Audio del computer", self.settings.sound, cx, |a, on, _, _| a.settings.sound = on);
+        let mut extra = kit::row().gap_4().child(sound);
+        if !self.cameras.is_empty() {
+            let now = self.settings.camera.clone();
+            extra = extra.child(camera_menu(&self.cameras, &now, cx, |a, id| a.settings.camera = id));
+        }
+        form = form.child(extra);
 
-        ui.weak("Ottimizza per");
-        ui.horizontal_wrapped(|ui| {
-            for p in Preset::ALL {
-                let on = self.settings.params == p.params();
-                if ui.selectable_label(on, p.label()).clicked() {
-                    self.settings.params = p.params();
-                }
-            }
-        });
+        let mut presets = kit::row();
+        for p in Preset::ALL {
+            let on = self.settings.params == p.params();
+            presets = presets.child(pill(p.label(), on, cx, move |a, _, _| a.settings.params = p.params()));
+        }
+        form = form.child(named("Ottimizza per", presets, cx));
         let p = &self.settings.params;
         let title = format!("Compressione: {}, {} fps", p.codec.label(), p.fps);
-        egui::CollapsingHeader::new(title).id_salt("compressione").show(ui, |ui| self.params_form(ui));
+        let open = self.setup.codec;
+        let arrow = kit::icon(if open { "chevron-down" } else { "chevron-right" }, 16.0, kit::colors(cx).soft);
+        let more = Button::new("compressione").ghost().icon(arrow).label(title);
+        form = form.child(kit::row().child(more.on_click(does(cx, move |a, _, _| a.setup.codec = !open))));
+        if open {
+            form = form.child(self.params_form(w, cx));
+        }
 
-        ui.weak("Dove");
-        ui.horizontal(|ui| {
-            let (online, s) = (self.squad.online(), &mut self.settings);
-            let team = s.team && online;
-            for (now, t, r, name) in [
-                (team, true, s.remote, "Team"),
-                (!team && !s.remote, false, false, "Rete locale"),
-                (!team && s.remote, false, true, "Server"),
-            ] {
-                if (!t || online) && ui.selectable_label(now, name).clicked() {
-                    (s.team, s.remote) = (t, r);
-                }
-            }
+        let (online, s) = (self.squad.online(), &self.settings);
+        let now = match (s.team && online, s.remote) {
+            (true, _) => 0,
+            (_, false) => 1,
+            _ => 2,
+        };
+        let all: &[u8] = if online { &[0, 1, 2] } else { &[1, 2] };
+        let name = |v| ["Team", "Rete locale", "Server"][v as usize];
+        let wh = pills(all, now, name, cx, |a, v, _, _| match v {
+            0 => a.settings.team = true,
+            _ => (a.settings.team, a.settings.remote) = (false, v == 2),
         });
+        form = form.child(named("Dove", wh, cx));
         if self.to_team() {
-            return self.squad.audience(ui);
+            return form.children(self.audience(cx));
         }
         if self.settings.remote {
-            let s = &mut self.settings;
-            field(ui, "Indirizzo del server", |ui| {
-                ui.add(TextEdit::singleline(&mut s.server).hint_text("https://esempio.it").desired_width(f32::INFINITY))
-            });
-            field(ui, "Stanza", |ui| ui.add(TextEdit::singleline(&mut s.room).char_limit(64)));
-            field(ui, "Chiave del server", |ui| {
-                ui.add(TextEdit::singleline(&mut self.key).password(true).hint_text("Solo se richiesta"))
-            });
+            let s = self.settings.clone();
+            let shape = hint("https://esempio.it");
+            form = form
+                .child(
+                    self.entry("server", "Indirizzo del server", &s.server, shape, w, cx, |a, t| a.settings.server = t),
+                )
+                .child(self.entry("stanza", "Stanza", &s.room, short(), w, cx, |a, t| a.settings.room = t));
+            let key = self.key.clone();
+            let shape = Shape { secret: true, ..hint("Solo se richiesta") };
+            form = form.child(self.entry("chiave", "Chiave del server", &key, shape, w, cx, |a, t| a.key = t));
         }
-        field(ui, "PIN per chi guarda", |ui| ui.add(TextEdit::singleline(&mut self.pin).char_limit(64)));
+        let pin = self.pin.clone();
+        form.child(self.entry("pin", "PIN per chi guarda", &pin, short(), w, cx, |a, t| a.pin = t))
     }
 
-    fn cast_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, action: Option<Action>) {
-        let room_ok = self.settings.room.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            && !self.settings.room.trim().is_empty();
-        let problem = if self.choices.is_empty() || self.squad.asking() {
+    /// Perché non si può ancora trasmettere; vuoto se basta aspettare.
+    pub(super) fn cast_problem(&self) -> Option<&'static str> {
+        let room = self.settings.room.trim();
+        let room_ok = !room.is_empty() && room.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if self.choices.is_empty() || self.squad.asking() {
             Some("")
         } else if self.to_team() {
             None
@@ -153,138 +132,120 @@ impl App {
             Some("Il nome della stanza può avere solo lettere, numeri, - e _.")
         } else {
             None
-        };
-        if let Some(p) = problem.filter(|p| !p.is_empty()) {
-            ui.weak(p);
-        }
-        let clicked = big(ui, problem.is_none(), "Inizia a trasmettere");
-        if clicked || problem.is_none() && action == Some(Action::Start) {
-            self.start_cast(ctx);
         }
     }
 
-    fn params_form(&mut self, ui: &mut egui::Ui) {
-        let p = &mut self.settings.params;
-        egui::Grid::new("parametri").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            let l = ui.label("Modulo");
-            ComboBox::from_id_salt("modulo")
-                .selected_text(p.codec.label())
-                .show_ui(ui, |ui| {
-                    for c in Codec::ALL {
-                        let missing = c == Codec::Ffmpeg && self.ffmpeg.get().is_none_or(|f| f.is_empty());
-                        ui.add_enabled_ui(!missing, |ui| {
-                            ui.selectable_value(&mut p.codec, c, c.label())
-                                .on_hover_text(c.hint())
-                                .on_disabled_hover_text("FFmpeg non trovato, o nessun encoder utilizzabile");
-                        });
-                    }
-                })
-                .response
-                .labelled_by(l.id);
-            ui.end_row();
-            let row = |ui: &mut egui::Ui, name: &str, w: &mut dyn FnMut(&mut egui::Ui) -> egui::Response| {
-                let l = ui.label(name);
-                w(ui).labelled_by(l.id);
-                ui.end_row();
+    fn cast_button(&mut self, cx: &mut Cx) -> Div {
+        let problem = self.cast_problem();
+        let b = wide("Inizia a trasmettere", problem.is_none()).on_click(does(cx, |a, _, _| a.start_cast()));
+        kit::column().gap_2().children(problem.filter(|p| !p.is_empty()).map(|p| weak(p, cx))).child(b)
+    }
+
+    fn params_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let p = self.settings.params.clone();
+        let found: Vec<&'static str> = self.ffmpeg.get().cloned().unwrap_or_default();
+        let codecs = Codec::ALL.into_iter().map(|c| {
+            let free = c != Codec::Ffmpeg || !found.is_empty();
+            let name = if free { c.label().to_string() } else { format!("{} (non trovato)", c.label()) };
+            Item::Tick(name.into(), p.codec == c, free, run(move |a, _, _| a.settings.params.codec = c))
+        });
+        let module = kit::choose("Modulo", p.codec.label(), codecs.collect(), cx);
+        let mut form = kit::panel(cx).child(named("Modulo", module, cx)).child(weak(p.codec.hint(), cx));
+        let fps = (1.0, 60.0, 1.0);
+        form = form.child(self.slide("fps", "Fotogrammi al secondo", p.fps as f32, fps, "", w, cx, |a, v, _| {
+            a.settings.params.fps = v as u32
+        }));
+        if p.codec.uses_bitrate() {
+            let band = (200.0, 30_000.0, 100.0);
+            form = form.child(self.slide("banda", "Banda", p.bitrate_kbps as f32, band, " kbps", w, cx, |a, v, _| {
+                a.settings.params.bitrate_kbps = v as u32
+            }));
+            let name = "Immagine completa ogni quanti secondi";
+            let n =
+                self.number("intera", name, p.keyframe_secs, 1..=60, w, cx, |a, v| a.settings.params.keyframe_secs = v);
+            form = form.child(named(name, n, cx));
+        }
+        if p.codec.uses_quality() {
+            let name = if p.codec == Codec::Tiles { "Qualità delle foto" } else { "Qualità" };
+            let range = (10.0, 100.0, 1.0);
+            form = form.child(self.slide("qualita", name, p.quality as f32, range, "", w, cx, |a, v, _| {
+                a.settings.params.quality = v as _
+            }));
+        }
+        if p.codec == Codec::Tiles {
+            let name = "Risparmia banda, con un po' più di CPU";
+            form = form.child(kit::check(name, p.compact, cx, |a, on, _, _| a.settings.params.compact = on));
+        }
+        if p.codec == Codec::H264 {
+            let name = "Thread (0 = automatico)";
+            let n =
+                self.number("thread", name, p.threads as u32, 0..=16, w, cx, |a, v| a.settings.params.threads = v as _);
+            form = form.child(named(name, n, cx));
+        }
+        if p.codec == Codec::Ffmpeg {
+            let auto = "Automatico";
+            let now = if p.ffmpeg_encoder.is_empty() { auto.to_string() } else { p.ffmpeg_encoder.clone() };
+            let one = |name: &'static str, value: &'static str| {
+                tick(name, p.ffmpeg_encoder == value, move |a, _, _| a.settings.params.ffmpeg_encoder = value.into())
             };
-            row(ui, "Fotogrammi al secondo", &mut |ui| ui.add(Slider::new(&mut p.fps, 1..=60)));
-            if p.codec.uses_bitrate() {
-                row(ui, "Banda", &mut |ui| {
-                    ui.add(Slider::new(&mut p.bitrate_kbps, 200..=30_000).logarithmic(true).suffix(" kbps"))
-                });
-                row(ui, "Immagine completa ogni", &mut |ui| {
-                    ui.add(DragValue::new(&mut p.keyframe_secs).range(1..=60).suffix(" s"))
-                });
-            }
-            if p.codec.uses_quality() {
-                let name = if p.codec == Codec::Tiles { "Qualità delle foto" } else { "Qualità" };
-                row(ui, name, &mut |ui| ui.add(Slider::new(&mut p.quality, 10..=100)));
-            }
-            if p.codec == Codec::Tiles {
-                row(ui, "Risparmia banda", &mut |ui| ui.checkbox(&mut p.compact, "usa un po' più di CPU"));
-            }
-            if p.codec == Codec::H264 {
-                row(ui, "Thread (0 = automatico)", &mut |ui| ui.add(DragValue::new(&mut p.threads).range(0..=16)));
-            }
-            if p.codec == Codec::Ffmpeg {
-                let l = ui.label("Encoder");
-                let auto = "Automatico";
-                let now = if p.ffmpeg_encoder.is_empty() { auto } else { &p.ffmpeg_encoder };
-                ComboBox::from_id_salt("encoder")
-                    .selected_text(now.to_string())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut p.ffmpeg_encoder, String::new(), auto);
-                        for e in self.ffmpeg.get().into_iter().flatten() {
-                            ui.selectable_value(&mut p.ffmpeg_encoder, e.to_string(), *e);
-                        }
-                    })
-                    .response
-                    .labelled_by(l.id);
-                ui.end_row();
-            }
-            let l = ui.label("Risoluzione");
-            let name = |h: u32| if h == 0 { "Originale".to_string() } else { format!("al massimo {h}p") };
-            ComboBox::from_id_salt("altezza")
-                .selected_text(name(p.max_height))
-                .show_ui(ui, |ui| {
-                    for h in [0, 2160, 1440, 1080, 720, 480] {
-                        ui.selectable_value(&mut p.max_height, h, name(h));
-                    }
-                })
-                .response
-                .labelled_by(l.id);
-            ui.end_row();
-        });
-        ui.weak(p.codec.hint());
+            let all = std::iter::once(one(auto, "")).chain(found.iter().map(|e| one(e, e))).collect();
+            form = form.child(named("Encoder", kit::choose("Encoder", now, all, cx), cx));
+        }
+        let name = |h: u32| if h == 0 { "Originale".to_string() } else { format!("al massimo {h}p") };
+        let all = [0, 2160, 1440, 1080, 720, 480]
+            .map(|h| tick(name(h), p.max_height == h, move |a, _, _| a.settings.params.max_height = h));
+        form.child(named("Risoluzione", kit::choose("Risoluzione", name(p.max_height), all.to_vec(), cx), cx))
     }
 
-    fn watch_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let s = &mut self.settings;
-        let mut enter = false;
-        let mut line = |ui: &mut egui::Ui, e: TextEdit<'_>| {
-            let r = ui.add(e.desired_width(f32::INFINITY));
-            enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            r
+    fn watch_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
+        let s = self.settings.clone();
+        let enter = |shape: Shape| Shape {
+            enter: Some(run(|a, _, _| {
+                if !a.settings.watch_address.trim().is_empty() {
+                    a.start_watch();
+                }
+            })),
+            ..shape
         };
-        field(ui, "Indirizzo o link", |ui| {
-            line(ui, TextEdit::singleline(&mut s.watch_address).hint_text("192.168.1.20"))
-        });
+        let set = |a: &mut App, t: String| a.settings.watch_address = t;
+        let shape = enter(hint("192.168.1.20"));
+        let mut form = kit::column().gap_4();
+        form = form.child(self.entry("indirizzo", "Indirizzo o link", &s.watch_address, shape, w, cx, set));
         let (_, _, pin) = parse_link(&s.watch_address, "", "");
         // Il link contiene già tutto il resto.
         if pin.is_empty() {
-            field(ui, "PIN", |ui| line(ui, TextEdit::singleline(&mut self.watch_pin).char_limit(64)));
-            field(ui, "Stanza", |ui| line(ui, TextEdit::singleline(&mut s.watch_room).char_limit(64)));
+            let pin = self.watch_pin.clone();
+            form =
+                form.child(self.entry("pin-di-chi", "PIN", &pin, enter(short()), w, cx, |a, t| a.watch_pin = t)).child(
+                    self.entry("dove", "Stanza", &s.watch_room, enter(short()), w, cx, |a, t| {
+                        a.settings.watch_room = t
+                    }),
+                );
         }
-        if enter && !self.settings.watch_address.trim().is_empty() {
-            self.start_watch(ctx);
-        }
-    }
-
-    fn watch_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if big(ui, !self.settings.watch_address.trim().is_empty(), "Entra") {
-            self.start_watch(ctx);
-        }
+        form
     }
 }
 
-/// Vero se è stata cambiata.
-pub(super) fn camera_menu(ui: &mut egui::Ui, all: &[(String, String)], now: &mut Option<String>) -> bool {
-    let before = now.clone();
+fn short() -> Shape {
+    Shape { most: 64, ..Shape::default() }
+}
+
+/// La scelta della webcam.
+pub(super) fn camera_menu(
+    all: &[(String, String)],
+    now: &Option<String>,
+    cx: &Cx,
+    set: impl Fn(&mut App, Option<String>) + 'static,
+) -> impl IntoElement {
+    let set = std::rc::Rc::new(set);
     let name = now.as_ref().and_then(|n| all.iter().find(|c| c.0 == *n)).map_or("Webcam spenta", |c| &c.1);
-    let c = ComboBox::from_id_salt("webcam").selected_text(name).show_ui(ui, |ui| {
-        ui.selectable_value(now, None, "Webcam spenta");
-        for (id, name) in all {
-            ui.selectable_value(now, Some(id.clone()), name);
-        }
-    });
-    c.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Webcam"));
-    *now != before
-}
-
-fn big(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
-    let b = primary(ui, text);
-    let size = egui::vec2(ui.available_width(), 44.0);
-    ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, b)).inner.clicked()
+    let one = |name: &str, id: Option<String>| {
+        let (set, on) = (set.clone(), *now == id);
+        tick(name.to_string(), on, move |a, _, _| set(a, id.clone()))
+    };
+    let mut list = vec![one("Webcam spenta", None)];
+    list.extend(all.iter().map(|(id, name)| one(name, Some(id.clone()))));
+    kit::choose("Webcam", name.to_string(), list, cx)
 }
 
 pub(super) fn watch_error(p: &receiver::Phase) -> Option<String> {

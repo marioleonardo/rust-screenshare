@@ -1,16 +1,26 @@
 //! Registrazione e trascrizione, uguali per chi trasmette e per chi guarda.
 
+use super::kit::{button, does, modal, named, primary, progress, row, strong, u, weak};
 use super::*;
 use crate::recording::{Packet, Plan, Recording, Screen};
 use crate::speech::{Model, LANGUAGES, MODELS};
 use crate::summary;
 use crate::team::State;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use gpui_kit::component::{Disableable, Sizable};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+/// Cosa si registra: la mia trasmissione, quella che guardo, uno schermo del team, una chiamata.
+#[derive(Clone, Copy, PartialEq)]
+pub enum From {
+    Cast,
+    Watch,
+    Tile(u32),
+    Call(u32),
+}
+
 pub struct Options {
     video: bool,
     audio: bool,
@@ -25,201 +35,85 @@ impl Default for Options {
     }
 }
 
-/// Scaricamento di un modello: millesimi già arrivati, e se va fermato.
-struct Loading {
+/// Un lavoro lungo in un altro thread: millesimi fatti, e se va fermato.
+struct Job<T> {
     done: Arc<(AtomicU32, AtomicBool)>,
-    thread: JoinHandle<Result<(), String>>,
+    thread: JoinHandle<Result<T, String>>,
 }
 
-/// Un riassunto in corso: millesimi fatti, e se va fermato.
-struct Working {
-    done: Arc<(AtomicU32, AtomicBool)>,
-    thread: JoinHandle<Result<(std::path::PathBuf, String), String>>,
-}
-
-#[derive(Default)]
-pub struct Panel {
-    pub options: Options,
-    now: Option<Recording>,
-    /// Trasmissione del team a cui si è detto che si registra.
-    told: bool,
-    loading: Option<Loading>,
-    notice: Option<String>,
-    folder: Option<std::path::PathBuf>,
-    /// La trascrizione da riassumere, appena c'è il modello.
-    transcript: Option<std::path::PathBuf>,
-    working: Option<Working>,
-    picking: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
-    summary: Option<String>,
-}
-
-/// Scarica in un altro thread. Il pulsante e la barra.
-fn fetch(ui: &mut egui::Ui, loading: &mut Option<Loading>, m: &'static Model) -> bool {
-    if let Some(l) = loading {
-        ui.add(egui::ProgressBar::new(l.done.0.load(Relaxed) as f32 / 1000.0).show_percentage());
-        if ui.button("Annulla").clicked() {
-            l.done.1.store(true, Relaxed);
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-        return false;
-    }
-    ui.weak("Il modello si scarica una volta sola, da huggingface.co.");
-    let go = ui.button(format!("Scarica {} MB", m.megabytes)).on_hover_text(m.hint).clicked();
-    if go {
+impl<T: Send + 'static> Job<T> {
+    fn start(wake: Notify, f: impl FnOnce(&dyn Fn(f32) -> bool) -> Result<T, String> + Send + 'static) -> Job<T> {
         let done: Arc<(AtomicU32, AtomicBool)> = Arc::default();
         let d = done.clone();
         let step = move |p: f32| {
             d.0.store((p * 1000.0) as u32, Relaxed);
             !d.1.load(Relaxed)
         };
-        *loading = Some(Loading { done, thread: std::thread::spawn(move || m.download(step)) });
+        let thread = std::thread::spawn(move || {
+            let r = f(&step);
+            // La sveglia parte dopo che il thread è finito davvero.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                wake();
+            });
+            r
+        });
+        Job { done, thread }
     }
-    go
+
+    fn part(&self) -> f32 {
+        self.done.0.load(Relaxed) as f32 / 1000.0
+    }
+
+    fn stop(&self) {
+        self.done.1.store(true, Relaxed);
+    }
+
+    /// Il risultato, se è finito.
+    fn take(job: &mut Option<Job<T>>, broken: &str) -> Option<Result<T, String>> {
+        job.as_ref().filter(|j| j.thread.is_finished())?;
+        Some(job.take()?.thread.join().unwrap_or_else(|_| Err(broken.into())))
+    }
+}
+
+#[derive(Default)]
+pub struct Panel {
+    options: Options,
+    now: Option<Recording>,
+    /// Trasmissione del team a cui si è detto che si registra.
+    told: bool,
+    /// Un modello che si sta scaricando.
+    loading: Option<Job<()>>,
+    notice: Option<String>,
+    folder: Option<PathBuf>,
+    /// La trascrizione da riassumere, appena c'è il modello.
+    transcript: Option<PathBuf>,
+    working: Option<Job<(PathBuf, String)>>,
+    picking: Option<mpsc::Receiver<Option<PathBuf>>>,
+    summary: Option<String>,
 }
 
 impl Panel {
-    /// Il pulsante e il suo menu. `team`: dove avvisare e da dove prendere le voci.
-    pub fn bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        team: Option<(&Lobby, u32)>,
-        screen: Option<Screen>,
-        tap: impl FnOnce(Sender<Packet>),
-    ) {
-        // In chiamata si registrano le voci di tutta la chiamata.
-        let team = team.map(|(l, share)| (l, l.state().call.unwrap_or(share)));
-        self.tidy(team.map(|t| t.0));
-        if let Some(r) = &self.now {
-            let s = r.status();
-            if s.stopped {
-                ui.label("Finisco la trascrizione…");
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-            } else if ui
-                .add(danger(&format!("Ferma registrazione {:02}:{:02}", s.seconds / 60, s.seconds % 60)))
-                .clicked()
-            {
-                r.stop();
-            }
-            return;
-        }
-        let menu = egui::PopupCloseBehavior::CloseOnClickOutside;
-        let button = egui::containers::menu::MenuButton::new("Registra")
-            .config(egui::containers::menu::MenuConfig::new().close_behavior(menu));
-        let mut start = false;
-        button.ui(ui, |ui| {
-            ui.set_width(300.0);
-            start = self.menu(ui, team.is_some(), screen.is_some());
-        });
-        if !start {
-            return;
-        }
-        let o = &self.options;
-        let text = o.text.then(|| (MODELS[o.model].path(), o.language.clone()));
-        let plan = Plan { video: o.video && screen.is_some(), audio: o.audio, text, dir: None };
-        let names = team.map_or_else(|| Box::new(|_| "Qualcuno".into()) as _, |(l, _)| l.names());
-        self.folder = None;
-        match Recording::start(plan, screen.unwrap_or_else(|| Box::new(|| None)), names, waker(ui.ctx())) {
-            Ok((r, to)) => {
-                if let Some((l, share)) = team {
-                    l.tap(share, to.clone());
-                    l.recording(Some(share));
-                    self.told = true;
-                }
-                tap(to);
-                (self.now, self.notice) = (Some(r), None);
-            }
-            Err(e) => self.notice = Some(format!("La registrazione non parte: {e}.")),
-        }
-    }
-
-    /// Vero se si è premuto Avvia.
-    fn menu(&mut self, ui: &mut egui::Ui, team: bool, screen: bool) -> bool {
-        let o = &mut self.options;
-        if screen {
-            ui.checkbox(&mut o.video, "Schermo");
-        }
-        ui.checkbox(&mut o.audio, if team { "Audio di tutti" } else { "Audio" });
-        ui.checkbox(&mut o.text, "Trascrizione")
-            .on_hover_text("La fa questo computer: l'audio non va da nessuna parte");
-        let mut ready = o.video && screen || o.audio || o.text;
-        if o.text {
-            ready = self.model(ui);
-        }
-        if team {
-            ui.weak("Tutti vedranno che stai registrando.");
-        }
-        let start = ui.add_enabled(ready, primary(ui, "Avvia")).clicked();
-        if start {
-            ui.close();
-        }
-        start
-    }
-
     /// Modello e lingua, se il modello c'è già su questo computer.
-    pub fn speech(&self) -> Option<(std::path::PathBuf, String)> {
+    pub fn speech(&self) -> Option<(PathBuf, String)> {
         let o = &self.options;
         let m = MODELS.get(o.model).filter(|m| m.ready()).or_else(|| MODELS.iter().find(|m| m.ready()))?;
         let language = if m.knows(&o.language) { o.language.clone() } else { String::new() };
         Some((m.path(), language))
     }
 
-    /// Con che modello e in che lingua trascrivere. Vero se è tutto pronto.
-    pub fn model(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut ready = true;
-        let o = &mut self.options;
-        {
-            o.model = o.model.min(MODELS.len() - 1);
-            let l = ui.weak("Modello");
-            egui::ComboBox::from_id_salt("modello")
-                .selected_text(MODELS[o.model].name)
-                .show_ui(ui, |ui| {
-                    for (i, m) in MODELS.iter().enumerate() {
-                        ui.selectable_value(&mut o.model, i, format!("{} ({} MB)", m.name, m.megabytes))
-                            .on_hover_text(m.hint);
-                    }
-                })
-                .response
-                .labelled_by(l.id);
-            let m: &'static Model = &MODELS[o.model];
-            if !m.knows(&o.language) {
-                o.language.clear();
-            }
-            let name = LANGUAGES.iter().find(|l| l.0 == o.language).unwrap_or(&LANGUAGES[0]).1;
-            let l = ui.weak("Lingua");
-            egui::ComboBox::from_id_salt("lingua")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for (code, name) in LANGUAGES.into_iter().filter(|l| m.knows(l.0)) {
-                        ui.selectable_value(&mut o.language, code.into(), name);
-                    }
-                })
-                .response
-                .labelled_by(l.id);
-            let m: &'static Model = &MODELS[o.model];
-            if self.loading.is_some() || !m.ready() {
-                ready = false;
-                if fetch(ui, &mut self.loading, m) {
-                    self.notice = None;
-                }
-            }
-        }
-        ready
-    }
-
     /// Da chiamare a ogni giro: raccoglie quello che è finito.
     pub fn tidy(&mut self, l: Option<&Lobby>) {
-        if self.loading.as_ref().is_some_and(|l| l.thread.is_finished()) {
-            let r = self.loading.take().unwrap().thread.join();
-            self.notice = r.unwrap_or_else(|_| Err("scaricamento interrotto".into())).err();
+        if let Some(r) = Job::take(&mut self.loading, "scaricamento interrotto") {
+            self.notice = r.err();
         }
-        if self.working.as_ref().is_some_and(|w| w.thread.is_finished()) {
-            match self.working.take().unwrap().thread.join().unwrap_or_else(|_| Err("riassunto interrotto".into())) {
-                Ok((path, text)) => {
-                    self.folder = path.parent().map(Into::into);
-                    (self.summary, self.notice) = (Some(text), None);
-                }
-                Err(e) => self.notice = Some(format!("Niente riassunto: {e}.")),
+        match Job::take(&mut self.working, "riassunto interrotto") {
+            Some(Ok((path, text))) => {
+                self.folder = path.parent().map(Into::into);
+                (self.summary, self.notice) = (Some(text), None);
             }
+            Some(Err(e)) => self.notice = Some(format!("Niente riassunto: {e}.")),
+            None => {}
         }
         let Some(s) = self.now.as_ref().map(Recording::status) else { return };
         if s.stopped && std::mem::take(&mut self.told) {
@@ -240,7 +134,6 @@ impl Panel {
         }
     }
 
-    /// Le ultime frasi trascritte, e com'è andata l'ultima registrazione.
     /// C'è qualcosa da dire sotto la barra della chiamata.
     pub fn speaks(&self) -> bool {
         let live = self.now.as_ref().map(|r| r.status());
@@ -248,148 +141,287 @@ impl Panel {
             || self.working.is_some()
             || live.is_some_and(|s| !s.lines.is_empty() || s.error.is_some())
     }
+}
 
-    pub fn captions(&mut self, ui: &mut egui::Ui) {
-        if let Some(r) = &self.now {
+/// Dove mandare quello che si sente.
+type Tap<'a> = Box<dyn FnOnce(Sender<Packet>) + 'a>;
+
+impl App {
+    /// La trasmissione del team da cui prendere le voci: in chiamata, quelle di tutta la chiamata.
+    fn recorded(&self, from: From) -> Option<u32> {
+        let share = match from {
+            From::Cast => self.sharing()?,
+            From::Watch => return None,
+            From::Tile(id) | From::Call(id) => id,
+        };
+        self.with(|l| l.state().call.unwrap_or(share))
+    }
+
+    fn screen(&self, from: From) -> Option<(Screen, Tap<'_>)> {
+        match (&self.page, from) {
+            (Page::Cast(v), From::Cast) => Some((v.caster.screen(), Box::new(|to| v.caster.tap(to)))),
+            (Page::Watch(v), From::Watch) => Some((v.receiver.screen(), Box::new(|to| v.receiver.tap(to)))),
+            (_, From::Tile(id)) => self.wall.source(id).map(|r| (r.screen(), Box::new(|to| r.tap(to)) as Tap<'_>)),
+            _ => None,
+        }
+    }
+
+    /// Il pulsante e il suo menu.
+    pub(super) fn record_bar(&mut self, from: From, w: &mut Window, cx: &mut Cx) -> AnyElement {
+        if let Some(r) = &self.record.now {
             let s = r.status();
+            self.later(500);
+            if s.stopped {
+                return say("Finisco la trascrizione…").into_any_element();
+            }
+            // Nome fisso: la scritta cambia ogni secondo e il clic si perderebbe.
+            let b = Button::new("ferma-registrazione").danger().label(format!(
+                "Ferma registrazione {:02}:{:02}",
+                s.seconds / 60,
+                s.seconds % 60
+            ));
+            return b
+                .small()
+                .on_click(does(cx, |a, _, _| a.record.now.iter().for_each(|r| r.stop())))
+                .into_any_element();
+        }
+        let toggle = |a: &mut App, w: &mut Window, _: &mut Cx| a.toggle("registra", w);
+        let b = match from {
+            From::Call(_) => kit::big("circle-dot", "Registra", false, false, cx, toggle).into_any_element(),
+            _ => button("Registra").small().on_click(does(cx, toggle)).into_any_element(),
+        };
+        self.pop("registra", b, 320.0, w, cx, move |a, _, cx| a.record_menu(from, cx)).into_any_element()
+    }
+
+    fn record_menu(&mut self, from: From, cx: &mut Cx) -> Div {
+        let (team, screen) = (self.recorded(from).is_some(), !matches!(from, From::Call(_)));
+        let o = &self.record.options;
+        let mut ready = o.video && screen || o.audio || o.text;
+        let (audio, text) = (o.audio, o.text);
+        let mut form = kit::column().gap_2();
+        if screen {
+            form = form.child(kit::check("Schermo", o.video, cx, |a, on, _, _| a.record.options.video = on));
+        }
+        let name = if team { "Audio di tutti" } else { "Audio" };
+        form = form.child(kit::check(name, audio, cx, |a, on, _, _| a.record.options.audio = on)).child(kit::check(
+            "Trascrizione",
+            text,
+            cx,
+            |a, on, _, _| a.record.options.text = on,
+        ));
+        if text {
+            let (model, done) = self.model(cx);
+            ready = done;
+            form = form.child(weak("La fa questo computer: l'audio non va da nessuna parte.", cx)).child(model);
+        }
+        if team {
+            form = form.child(weak("Tutti vedranno che stai registrando.", cx));
+        }
+        form.child(primary("Avvia").disabled(!ready).on_click(does(cx, move |a, _, _| {
+            a.open = None;
+            a.start_recording(from);
+        })))
+    }
+
+    fn start_recording(&mut self, from: From) {
+        let team = self.recorded(from).is_some();
+        let (now, notice) = match self.begin(from) {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(format!("La registrazione non parte: {e}."))),
+        };
+        (self.record.told, self.record.folder) = (now.is_some() && team, None);
+        (self.record.now, self.record.notice) = (now, notice);
+    }
+
+    fn begin(&self, from: From) -> Result<Recording, String> {
+        let share = self.recorded(from);
+        let (screen, tap) = self.screen(from).unzip();
+        let o = &self.record.options;
+        let text = o.text.then(|| (MODELS[o.model].path(), o.language.clone()));
+        let plan = Plan { video: o.video && screen.is_some(), audio: o.audio, text, dir: None };
+        let team = self.squad.lobby.as_ref().zip(share);
+        let names = team.as_ref().map_or_else(|| Box::new(|_| "Qualcuno".into()) as _, |(l, _)| l.names());
+        let screen = screen.unwrap_or_else(|| Box::new(|| None));
+        let (r, to) = Recording::start(plan, screen, names, self.waker.all()).map_err(|e| e.to_string())?;
+        if let Some((l, share)) = team {
+            l.tap(share, to.clone());
+            l.recording(Some(share));
+        }
+        if let Some(tap) = tap {
+            tap(to);
+        }
+        Ok(r)
+    }
+
+    /// Scarica un modello: il pulsante, o la barra se sta già arrivando.
+    fn fetch(&mut self, m: &'static Model, cx: &mut Cx) -> Div {
+        if let Some(l) = &self.record.loading {
+            let part = l.part();
+            self.later(200);
+            let stop = button("Annulla").small().on_click(does(cx, |a, _, _| {
+                a.record.loading.iter().for_each(Job::stop);
+            }));
+            let bar = div().w(u(150.0)).child(progress("scarico", part));
+            return row().child(bar).child(say(format!("{:.0}%", part * 100.0))).child(stop);
+        }
+        let get =
+            button(format!("Scarica {} MB", m.megabytes)).small().tooltip(m.hint).on_click(does(cx, |a, _, _| {
+                a.record.notice = None;
+                a.record.loading = Some(Job::start(a.waker.all(), |step| m.download(step)));
+            }));
+        kit::column()
+            .gap_2()
+            .child(weak("Il modello si scarica una volta sola, da huggingface.co.", cx))
+            .child(row().child(get))
+    }
+
+    /// Con che modello e in che lingua trascrivere, e se è tutto pronto.
+    pub(super) fn model(&mut self, cx: &mut Cx) -> (Div, bool) {
+        let o = &mut self.record.options;
+        o.model = o.model.min(MODELS.len() - 1);
+        let m: &'static Model = &MODELS[o.model];
+        if !m.knows(&o.language) {
+            o.language.clear();
+        }
+        let one = |(i, x): (usize, &Model)| {
+            let name = format!("{} ({} MB)", x.name, x.megabytes);
+            kit::tick(name, i == o.model, move |a, _, _| a.record.options.model = i)
+        };
+        let models = kit::choose("Modello", m.name, MODELS.iter().enumerate().map(one).collect(), cx);
+        let name = LANGUAGES.iter().find(|l| l.0 == o.language).unwrap_or(&LANGUAGES[0]).1;
+        let known = LANGUAGES.into_iter().filter(|l| m.knows(l.0));
+        let one = |(code, name): (&'static str, &'static str)| {
+            kit::tick(name, code == o.language, move |a, _, _| a.record.options.language = code.into())
+        };
+        let languages = kit::choose("Lingua", name, known.map(one).collect(), cx);
+        let mut form = kit::column().gap_2();
+        form = form.child(named("Modello", models, cx)).child(weak(m.hint, cx)).child(named("Lingua", languages, cx));
+        let ready = m.ready() && self.record.loading.is_none();
+        if !ready {
+            form = form.child(self.fetch(m, cx));
+        }
+        (form, ready)
+    }
+
+    /// Le ultime frasi trascritte, e com'è andata l'ultima registrazione.
+    pub(super) fn captions(&mut self, w: &mut Window, cx: &mut Cx) -> Option<Div> {
+        let mut all = kit::column().gap_1().flex_none().px_4().py_2();
+        let mut some = false;
+        if let Some(s) = self.record.now.as_ref().map(Recording::status) {
             for l in s.lines.iter().rev().take(2).rev() {
-                ui.label(RichText::new(format!("{}: {}", l.who, l.text)));
+                (all, some) = (all.child(say(format!("{}: {}", l.who, l.text))), true);
             }
             if let Some(e) = s.error {
-                ui.label(e);
+                (all, some) = (all.child(say(e)), true);
             }
         }
-        self.progress(ui);
-        let Some(n) = self.notice.clone() else { return };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(n);
-            if let Some(f) = self.folder.clone() {
-                if ui.button("Apri cartella").clicked() {
-                    let _ = open::that_detached(f);
-                }
-            }
-            if self.transcript.is_some() && self.working.is_none() {
-                self.offer(ui);
-            }
-            if ui.button("Ok").clicked() {
-                (self.notice, self.folder, self.transcript) = (None, None, None);
-            }
-        });
-    }
-
-    fn offer(&mut self, ui: &mut egui::Ui) {
-        if !summary::MODEL.ready() {
-            ui.menu_button("Riassumi", |ui| {
-                ui.set_width(280.0);
-                ui.label("Il riassunto lo fa questo computer: la trascrizione non va da nessuna parte.");
-                fetch(ui, &mut self.loading, &summary::MODEL);
-            });
-        } else if ui.button("Riassumi").on_hover_text("Lo fa questo computer, ci mette qualche minuto").clicked() {
-            self.summarize(ui.ctx());
+        if let Some(part) = self.record.working.as_ref().map(Job::part) {
+            self.later(300);
+            let stop = button("Annulla").small().on_click(does(cx, |a, _, _| {
+                a.record.working.iter().for_each(Job::stop);
+            }));
+            let bar = div().w(u(140.0)).child(progress("riassumo", part));
+            let line = row().child(say("Riassumo la riunione…")).child(bar);
+            (all, some) = (all.child(line.child(say(format!("{:.0}%", part * 100.0))).child(stop)), true);
         }
-    }
-
-    fn summarize(&mut self, ctx: &egui::Context) {
-        let Some(from) = self.transcript.take() else { return };
-        let done: Arc<(AtomicU32, AtomicBool)> = Arc::default();
-        let (d, wake) = (done.clone(), waker(ctx));
-        let thread = std::thread::spawn(move || {
-            let step = |p: f32| {
-                d.0.store((p * 1000.0) as u32, Relaxed);
-                !d.1.load(Relaxed)
-            };
-            let r = summary::write(&from, step);
-            wake();
-            r
-        });
-        (self.working, self.notice) = (Some(Working { done, thread }), None);
-    }
-
-    fn progress(&self, ui: &mut egui::Ui) {
-        let Some(w) = &self.working else { return };
-        ui.horizontal(|ui| {
-            ui.label("Riassumo la riunione…");
-            let bar = egui::ProgressBar::new(w.done.0.load(Relaxed) as f32 / 1000.0);
-            ui.add(bar.desired_width(140.0).show_percentage());
-            if ui.button("Annulla").clicked() {
-                w.done.1.store(true, Relaxed);
+        if let Some(n) = self.record.notice.clone() {
+            let mut line = row().child(say(n)).children(self.open_folder(cx));
+            if self.record.transcript.is_some() && self.record.working.is_none() {
+                line = line.child(self.offer(w, cx));
             }
+            let ok = button("Ok").small().on_click(does(cx, |a, _, _| {
+                let r = &mut a.record;
+                (r.notice, r.folder, r.transcript) = (None, None, None);
+            }));
+            (all, some) = (all.child(line.child(ok)), true);
+        }
+        some.then_some(all)
+    }
+
+    fn open_folder(&self, cx: &mut Cx) -> Option<Button> {
+        let f = self.record.folder.clone()?;
+        Some(button("Apri cartella").small().on_click(does(cx, move |_, _, _| drop(open::that_detached(&f)))))
+    }
+
+    fn offer(&mut self, w: &mut Window, cx: &mut Cx) -> AnyElement {
+        let b = button("Riassumi").small().tooltip("Lo fa questo computer, ci mette qualche minuto");
+        if summary::MODEL.ready() {
+            return b.on_click(does(cx, |a, _, _| a.summarize())).into_any_element();
+        }
+        let b = b.on_click(does(cx, |a, w, _| a.toggle("riassumi", w)));
+        let pop = self.pop("riassumi", b, 300.0, w, cx, |a, _, cx| {
+            let t = "Il riassunto lo fa questo computer: la trascrizione non va da nessuna parte.";
+            kit::column().gap_2().child(say(t)).child(a.fetch(&summary::MODEL, cx))
         });
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        pop.into_any_element()
+    }
+
+    fn summarize(&mut self) {
+        let Some(from) = self.record.transcript.take() else { return };
+        let work = Job::start(self.waker.all(), move |step| summary::write(&from, step).map_err(|e| e.to_string()));
+        (self.record.working, self.record.notice) = (Some(work), None);
     }
 
     /// Nelle impostazioni: il riassunto di una trascrizione già salvata.
-    pub fn old(&mut self, ui: &mut egui::Ui) {
-        if self.working.is_some() || self.loading.is_some() {
-            return;
+    pub(super) fn old_summary(&mut self, cx: &mut Cx) -> Option<Div> {
+        if let Some(Ok(f)) = self.record.picking.as_ref().map(|p| p.try_recv()) {
+            (self.record.picking, self.record.transcript) = (None, f);
+            self.summarize();
+        }
+        if self.record.working.is_some() || self.record.loading.is_some() {
+            return None;
         }
         if !summary::MODEL.ready() {
-            fetch(ui, &mut self.loading, &summary::MODEL);
-        } else if ui.add_enabled(self.picking.is_none(), egui::Button::new("Riassumi una trascrizione…")).clicked() {
+            return Some(self.fetch(&summary::MODEL, cx));
+        }
+        let b = button("Riassumi una trascrizione…").disabled(self.record.picking.is_some());
+        Some(row().child(b.on_click(does(cx, |a, _, _| {
             // Su macOS la finestra di scelta va creata qui, e aspettata altrove.
             let ask = rfd::AsyncFileDialog::new().add_filter("Trascrizione", &["txt", "srt"]);
             let pick = ask.set_directory(crate::recording::folder().unwrap_or_default()).pick_file();
-            let ((tx, rx), wake) = (std::sync::mpsc::channel(), waker(ui.ctx()));
-            self.picking = Some(rx);
+            let ((tx, rx), wake) = (mpsc::channel(), a.waker.all());
+            a.record.picking = Some(rx);
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 let _ = tx.send(rt.ok().and_then(|rt| rt.block_on(pick)).map(|f| f.path().to_path_buf()));
                 wake();
             });
-        }
-        if let Some(Ok(f)) = self.picking.as_ref().map(|p| p.try_recv()) {
-            (self.picking, self.transcript) = (None, f);
-            self.summarize(ui.ctx());
-        }
+        }))))
     }
 
     /// Il riassunto pronto, in una finestra sopra a tutto.
-    pub fn window(&mut self, ctx: &egui::Context) {
-        let Some(text) = &self.summary else { return };
-        let (mut open, mut close) = (true, false);
-        egui::Window::new("Riassunto della riunione")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.6).show(ui, |ui| {
-                    for l in text.lines() {
-                        let l = l.replace("**", "");
-                        match l.strip_prefix("## ") {
-                            Some(t) => ui.label(RichText::new(t).strong().size(16.0)),
-                            None => match l.trim_start().strip_prefix("- ") {
-                                Some(t) => ui.label(format!("•  {t}")),
-                                None => ui.label(l.trim_matches('_')),
-                            },
-                        };
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(primary(ui, "Copia")).clicked() {
-                        ui.ctx().copy_text(text.clone());
-                    }
-                    if let Some(f) = &self.folder {
-                        if ui.button("Apri cartella").clicked() {
-                            let _ = open::that_detached(f);
-                        }
-                    }
-                    close = ui.button("Chiudi").clicked();
-                });
+    pub(super) fn summary_window(&mut self, w: &mut Window, cx: &mut Cx) -> Option<impl IntoElement> {
+        let text = self.record.summary.clone()?;
+        let mut page = kit::column().gap_1();
+        for l in text.lines() {
+            let l = l.replace("**", "");
+            page = page.child(match l.strip_prefix("## ") {
+                Some(t) => strong(t.to_string()).text_size(u(16.0)).pt_2(),
+                None => match l.trim_start().strip_prefix("- ") {
+                    Some(t) => say(format!("•  {t}")),
+                    None => say(l.trim_matches('_').to_string()),
+                },
             });
-        if !open || close {
-            self.summary = None;
         }
+        let page = div().id("riassunto").max_h(w.viewport_size().height * 0.6).overflow_y_scroll().child(page);
+        let copy =
+            primary("Copia").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())));
+        let close = button("Chiudi").on_click(does(cx, |a, _, _| a.record.summary = None));
+        let foot = row().child(copy).children(self.open_folder(cx)).child(close);
+        let all = kit::column().child(kit::title("Riassunto della riunione")).child(page).child(foot);
+        Some(modal(500.0, false, w, cx, |a| a.record.summary = None, all))
     }
 }
 
 /// Chi sta registrando, ben visibile a tutti.
-pub fn who(ui: &mut egui::Ui, s: &State, share: u32) {
+pub fn who(s: &State, share: u32, cx: &Gpui) -> Vec<Div> {
     let me = s.me.as_ref().map(|m| m.id);
     let guests = s.share(share).into_iter().flat_map(|s| &s.guests).filter(|g| g.recording).map(|g| g.person);
     let people = s.calls.iter().filter(|c| c.id == share).flat_map(|c| &c.people);
-    for p in guests.chain(people.filter(|p| p.recording).map(|p| p.person)).filter(|p| Some(*p) != me) {
-        ui.add(danger(&format!("{} sta registrando", s.name(p)))).on_hover_text("Schermo, voci o trascrizione");
-    }
+    let all = guests.chain(people.filter(|p| p.recording).map(|p| p.person)).filter(|p| Some(*p) != me);
+    let one = |p| {
+        let t = say(format!("{} sta registrando", s.name(p)));
+        div().px_2().py_1().rounded_md().bg(kit::colors(cx).danger).text_color(white()).text_size(u(12.5)).child(t)
+    };
+    all.map(one).collect()
 }
