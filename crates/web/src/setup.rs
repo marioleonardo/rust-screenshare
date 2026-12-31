@@ -19,8 +19,32 @@ use web_sys::{
 };
 
 /// L'ultima è solo per gli amministratori.
-const TOPICS: [&str; 7] =
-    ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio e webcam", "Privacy", "I miei dispositivi", "Organizzazione"];
+const TOPICS: [&str; 8] = [
+    "Profilo",
+    "Aspetto",
+    "Messaggi e avvisi",
+    "Audio e webcam",
+    "Privacy",
+    "I miei dispositivi",
+    "Scorciatoie",
+    "Organizzazione",
+];
+const KEYS_TOPIC: usize = 6;
+
+pub fn show_keys() {
+    TOPIC.set((KEYS_TOPIC, false));
+}
+
+fn keys() -> Vec<Element> {
+    let mac = window().navigator().platform().is_ok_and(|p| p.starts_with("Mac"));
+    let row = |(keys, what): (&str, &str)| {
+        let r = el("div", "row", "");
+        let _ = r.append_child(&el("kbd", "", &if mac { keys.replace("Ctrl", "Cmd") } else { keys.into() }));
+        let _ = r.append_child(&el("span", "", what));
+        r
+    };
+    video::look::KEYS.into_iter().map(row).collect()
+}
 
 /// Lavoro che il browser fa sul microfono.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -136,7 +160,8 @@ pub fn draw() {
         2 => messages(),
         3 => audio(),
         5 => devices(),
-        6 => crate::people::draw(),
+        KEYS_TOPIC => keys(),
+        7 => crate::people::draw(),
         _ => privacy(),
     };
     fill(&get("topic"), all);

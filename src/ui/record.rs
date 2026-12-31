@@ -102,6 +102,12 @@ impl Panel {
         Some((m.path(), language))
     }
 
+    /// Modello e lingua scelti, se il modello è pronto.
+    pub fn chosen(&self) -> Option<(PathBuf, String)> {
+        let m = MODELS.get(self.options.model).filter(|m| m.ready())?;
+        Some((m.path(), self.options.language.clone()))
+    }
+
     /// Da chiamare a ogni giro: raccoglie quello che è finito.
     pub fn tidy(&mut self, l: Option<&Lobby>) {
         if let Some(r) = Job::take(&mut self.loading, "scaricamento interrotto") {

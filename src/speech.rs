@@ -169,6 +169,11 @@ impl Scribe {
         }
     }
 
+    /// Frasi che aspettano.
+    pub fn behind(&self) -> usize {
+        self.waiting
+    }
+
     pub fn busy(&self) -> bool {
         self.waiting > 0
     }

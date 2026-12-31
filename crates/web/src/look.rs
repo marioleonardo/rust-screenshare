@@ -46,6 +46,8 @@ pub fn setup() {
         ("crooms", Icon::Rooms, "Stanze"),
         ("cdirect", Icon::Direct, "Diretta in due"),
         ("hand", Icon::Hand, "Alza la mano"),
+        ("ccheer", Icon::Emoji, "Reagisci"),
+        ("ccaptions", Icon::Captions, "Sottotitoli"),
         ("hangup", Icon::Hang, "Esci"),
     ] {
         // Davanti, senza toccare quello che c'è già dentro.

@@ -41,6 +41,12 @@ const TOPICS: [(Topic, &str, &str); 10] = [
     (Topic::About, "Informazioni", "info"),
 ];
 
+impl Setup {
+    pub fn show_keys(&mut self) {
+        self.topic = Topic::Keys;
+    }
+}
+
 #[derive(Default)]
 pub struct Setup {
     topic: Topic,

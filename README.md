@@ -30,11 +30,12 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Cronologia sul server**, se chi lo gestisce la permette: ognuno la accende per tutte le chat o solo per alcune, e la ritrova dal browser o da un altro computer.
 - **Cifratura completa**, allo stesso modo: basta che la accenda uno e quella chat è cifrata per tutti e due. Per leggerla altrove serve il codice di recupero, che conosci solo tu.
 - **Chiamate** a una persona, che squillano, o a tutto il team, con la mano alzata. Lo schermo mostrato in chiamata lo vede solo chi c'è. Rumore, eco e volume del microfono si regolano nelle impostazioni.
-- **Calendario**: riunioni con data, invitati e link, anche ogni giorno, settimana o mese. Dal link si entra dal browser senza account, ma solo quando la riunione è iniziata. Gli inviti partono per posta con l'allegato per Outlook, Google e Apple.
+- **Calendario**: riunioni con data, invitati e link, anche ogni giorno, settimana o mese. Dal link si entra dal browser senza account, ma solo quando la riunione è iniziata. Gli inviti partono per posta con l'allegato per Outlook, Google e Apple. «Trova un orario libero» propone quando ci siete tutti, senza dire a nessuno gli impegni degli altri.
 - **Webcam** di tutti in una griglia, **lavagna** da disegnare insieme e salvare, **stanze separate** in cui dividersi e poi tornare. Microfono e webcam li apri sempre tu, anche quando cambi stanza.
+- **Sottotitoli dal vivo** e **faccine** in chiamata. I sottotitoli li scrive il computer di chi li accende dall'app, e gli altri li vedono anche dal browser. In una chiamata diretta non passano dal server.
 - **Messaggi vocali**, che l'app sa mettere per iscritto. **Messaggi programmati** e promemoria, che partono anche a computer spento.
 - **Organizzazioni**: chi le amministra invita, disattiva ed elimina le persone dalle impostazioni, e la modifica arriva in Zitadel. [Come si attiva](docs/server.md#organizzazioni).
-- **Ctrl+K** cerca persone, room, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
+- **Ctrl+K** cerca persone, room, messaggi e sezioni. In chiamata valgono i tasti di Google Meet: **Ctrl+D** microfono, **Ctrl+E** webcam. **Ctrl+/** li elenca tutti.
 - **Notifiche** anche a finestra chiusa: nell'app se è attiva l'attesa, nel browser accendendole. Scegli tu cosa mostrano: di base il testo, tranne nelle chat cifrate. Se sei davanti a un dispositivo gli altri non suonano, e "Non disturbare" le spegne tutte.
 - **Dal browser** quasi tutto quello che fa l'app: si trasmette con audio e webcam, si disegnano frecce e cerchi, e lo schermo di un collega può restare in una finestrella sopra le altre. La pagina si installa su telefono e computer. Su iPhone le notifiche arrivano solo dopo averla aggiunta alla schermata Home.
 

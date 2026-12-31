@@ -4,7 +4,7 @@ use crate::camera::{Camera, Feed};
 use crate::chat::{self, Book, Content, Known};
 use crate::login::{self, Failure, Tokens};
 use crate::pair::{self, Event, Line, Meet, Pair};
-use crate::recording::{Names, Packet, Source, Tap};
+use crate::recording::{Live, Names, Packet, Source, Tap};
 use crate::voice::{self, Tuning, Voice};
 use crate::Notify;
 use futures_util::{SinkExt, StreamExt};
@@ -114,6 +114,12 @@ pub struct State {
     pub notes: Vec<Note>,
     /// Il server sa che questa finestra è davanti.
     pub front: bool,
+    /// Le faccine appena mandate, per chiamata e posto.
+    pub cheers: HashMap<(u32, u32), (String, Instant)>,
+    /// Gli ultimi sottotitoli della chiamata: chi parla, cosa dice, quando è arrivato.
+    pub captions: Vec<(u32, String, Instant)>,
+    /// Quando sono occupate le persone che ho chiesto.
+    pub busy: Option<Vec<(u64, u64)>>,
     /// Com'è andata con l'ultima riunione salvata.
     pub planned: Option<(String, bool)>,
     /// La pagina di chi amministra, e com'è andata l'ultima richiesta.
@@ -128,6 +134,24 @@ pub struct State {
 }
 
 impl State {
+    fn caption(&mut self, who: u32, text: String) {
+        // I vecchi si tengono: chi guarda decide per quanto mostrarli.
+        self.captions.push((who, text, Instant::now()));
+        let extra = self.captions.len().saturating_sub(3);
+        self.captions.drain(..extra);
+    }
+
+    /// In due e senza server: quello che si dice non deve passare di lì.
+    pub fn private(&self) -> bool {
+        self.in_call().is_some_and(|c| c.direct && c.people.len() == 2)
+    }
+
+    /// La faccina di questo posto, se è appena arrivata.
+    pub fn cheer(&self, share: u32, seat: u32) -> Option<&str> {
+        let fresh = |c: &&(String, Instant)| c.1.elapsed() < Duration::from_millis(CHEER_MS);
+        self.cheers.get(&(share, seat)).filter(fresh).map(|c| c.0.as_str())
+    }
+
     pub fn name(&self, person: u32) -> &str {
         // Può essere il posto di un secondo dispositivo.
         let guest = self.shares.iter().flat_map(|s| &s.guests).find(|g| g.seat() == person).map(|g| g.person);
@@ -220,6 +244,10 @@ struct Shared {
     server: String,
     kind: Kind,
     tap: Tap,
+    /// Come `tap`, per i sottotitoli.
+    live: Tap,
+    /// Chiamata per cui questo computer scrive i sottotitoli.
+    captions: Mutex<Option<u32>>,
     recording: Mutex<Option<u32>>,
     stop: AtomicBool,
     notify: Notify,
@@ -230,6 +258,9 @@ impl Shared {
     fn quit(&self, s: &mut State, share: u32) {
         self.joined.lock().unwrap().remove(&share);
         self.tap.close(share);
+        self.live.close(share);
+        self.captions.lock().unwrap().take_if(|c| *c == share);
+        s.captions.clear();
         let voice = self.voice.lock().unwrap();
         if s.mic == Some(share) {
             s.mic = None;
@@ -265,9 +296,10 @@ impl Shared {
         self.line(share).filter(|l| there && l.good())
     }
 
-    fn update(&self, f: impl FnOnce(&mut State)) {
-        f(&mut self.state.lock().unwrap());
+    fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let r = f(&mut self.state.lock().unwrap());
         (self.notify)();
+        r
     }
 }
 
@@ -298,6 +330,8 @@ impl Lobby {
             server: server.clone(),
             kind,
             tap: Tap::default(),
+            live: Tap::default(),
+            captions: Mutex::default(),
             recording: Mutex::default(),
             stop: AtomicBool::new(false),
             notify,
@@ -630,6 +664,41 @@ impl Lobby {
         }
     }
 
+    /// Scrive i sottotitoli di una chiamata, per me e per gli altri, finché non si butta via quello che torna.
+    pub fn subtitle(&self, share: u32, model: std::path::PathBuf, language: String) -> Live {
+        let (weak, tx) = (Arc::downgrade(&self.shared), self.tx.clone());
+        let say = move |from: Source, text: String| {
+            let Some(shared) = weak.upgrade() else { return };
+            let who = match from {
+                Source::Person(p) => p,
+                _ => 0,
+            };
+            let private = shared.update(|s| {
+                let me = s.me.as_ref().map_or(0, |m| m.id);
+                let mine = s.in_call().and_then(|c| c.people.iter().find(|p| p.is_me(me))).map(|p| p.seat());
+                s.caption(if who == 0 { mine.unwrap_or(0) } else { who }, text.clone());
+                s.private()
+            });
+            if !private {
+                let _ = tx.send(Cmd::Ask(Ask::Caption { share, who, text }));
+            }
+        };
+        let (live, to) = Live::start(model, language, say, self.shared.notify.clone());
+        self.shared.live.open(share, to);
+        live
+    }
+
+    /// Dice agli altri che i sottotitoli li scrive questo computer, o che ha smesso.
+    pub fn captions(&self, share: Option<u32>) {
+        let old = std::mem::replace(&mut *self.shared.captions.lock().unwrap(), share);
+        if let Some(share) = old.filter(|o| Some(*o) != share) {
+            self.ask(Ask::Captions { share, on: false });
+        }
+        if let Some(share) = share.filter(|s| Some(*s) != old) {
+            self.ask(Ask::Captions { share, on: true });
+        }
+    }
+
     /// Per dare un nome a chi parla, da un altro thread.
     pub fn names(&self) -> Names {
         let shared = Arc::downgrade(&self.shared);
@@ -740,6 +809,7 @@ fn with_voice(shared: &Arc<Shared>, tx: &UnboundedSender<Cmd>, f: impl FnOnce(&V
             let share = weak.upgrade().and_then(|s| s.state.lock().unwrap().mic);
             if let (Some(share), Some(s)) = (share, weak.upgrade()) {
                 s.tap.push(share, Source::Me, seq.into(), &opus);
+                s.live.push(share, Source::Me, seq.into(), &opus);
                 let b = pack_voice(video::team::Voice { seq, share, by: 0 }, &opus);
                 seq = seq.wrapping_add(1);
                 if !s.line(share).is_some_and(|l| l.voice(&b)) {
@@ -873,6 +943,8 @@ async fn connected(
     *shared.outgoing.lock().unwrap() = None;
     let recording = *shared.recording.lock().unwrap();
     joined.extend(recording.map(|share| Message::text(json(&Ask::Recording { share, on: true }))));
+    let captions = *shared.captions.lock().unwrap();
+    joined.extend(captions.map(|share| Message::text(json(&Ask::Captions { share, on: true }))));
     // Quello che ho deciso a linea caduta vale più di quello che ricorda il server.
     let mine = shared.handler.lock().unwrap().as_ref().map(|h| h.0);
     let given = |share| people(&shared.allowed.lock().unwrap(), share);
@@ -991,6 +1063,7 @@ fn media(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, b: &[u8]) {
             return;
         }
         shared.tap.push(v.share, Source::Person(v.by), v.seq.into(), opus);
+        shared.live.push(v.share, Source::Person(v.by), v.seq.into(), opus);
         let listen =
             shared.joined.lock().unwrap().contains(&v.share) && !shared.muted.lock().unwrap().contains(&v.share);
         if listen {
@@ -1246,6 +1319,13 @@ fn news(shared: &Shared, m: Tell) {
             know(shared, s);
         }
         Tell::Meetings { meetings } => s.meetings = meetings,
+        Tell::Cheered { share, by, emoji } => {
+            s.cheers.retain(|_, c| c.1.elapsed() < Duration::from_millis(CHEER_MS));
+            s.cheers.insert((share, by), (emoji, Instant::now()));
+        }
+        Tell::Caption { share, who, text } if s.call == Some(share) => s.caption(who, text),
+        Tell::Caption { .. } => {}
+        Tell::Busy { busy } => s.busy = Some(busy),
         Tell::Planned { message, ok } => s.planned = Some((message, ok)),
         Tell::Sent { id, at } => {
             if let Some(b) = shared.book.lock().unwrap().as_mut() {

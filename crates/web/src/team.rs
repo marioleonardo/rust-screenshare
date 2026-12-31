@@ -192,6 +192,7 @@ pub fn setup() {
     on("ccam", "click", || set_cam(!camera::on()));
     board::setup();
     rooms::setup();
+    crate::together::setup();
     on("cdirect", "click", || {
         let c = with(|t| t.calls.iter().find(|c| Some(c.id) == t.call).cloned());
         if let Some(c) = c {
@@ -399,6 +400,18 @@ fn recording() {
     text("recording", &format!("Sta registrando: {}", names.join(", ")));
 }
 
+/// I tasti veloci di una chiamata. Vero se è stato usato.
+pub fn key(code: &str, alt: bool) -> bool {
+    let Some(share) = calling() else { return false };
+    match (code, alt) {
+        ("KeyD", false) => set_mic(!with(|t| t.mic)),
+        ("KeyE", false) => set_cam(!camera::on()),
+        ("KeyH", true) => ask(Ask::Hand { share, on: !with(|t| t.hand()) }),
+        _ => return false,
+    }
+    true
+}
+
 /// Un elenco di pulsanti.
 fn buttons(id: &str, all: Vec<(String, Box<dyn FnOnce()>)>) {
     let list: HtmlElement = get(id);
@@ -455,6 +468,7 @@ pub fn calls() {
     crate::look::named("cdirect", Icon::Direct, "Diretta in due");
     pressed("cdirect", on);
     camera::draw(now.as_ref(), me);
+    crate::together::draw(now.as_ref());
     cam_label();
     let (all, call, guest) = with(|t| (t.calls.clone(), t.call, t.guest.is_some()));
     rooms::update(&all, call, me, guest);
@@ -470,13 +484,16 @@ pub fn calls() {
             let _ = e.append_child(&crate::look::face(tag, &p.name, None));
             let hand = if p.hand { "✋ " } else { "" };
             let mute = if p.mic { "" } else { " (muto)" };
-            let _ = e.append_child(&el("span", "", &format!("{hand}{}{mute}", p.label())));
+            let cheer = crate::together::cheer(p.seat()).map(|e| format!("{e} ")).unwrap_or_default();
+            let _ = e.append_child(&el("span", "", &format!("{cheer}{hand}{}{mute}", p.label())));
             e
         });
         let mut faces: Vec<_> = faces.collect();
         if faces.is_empty() {
             faces.push(el("span", "hint", "Per ora ci sei solo tu."));
         }
+        let mine = c.people.iter().find(|p| p.is_me(me)).and_then(|p| crate::together::cheer(p.seat()));
+        faces.extend(mine.map(|e| el("span", "seat", &format!("Tu {e}"))));
         fill(&get("cpeople"), faces);
         let up = with(|t| t.hand());
         pressed("hand", up);
@@ -817,6 +834,15 @@ fn event(r: Raw) {
             calls();
         }
         Tell::Board { share, op } => board::event(share, op),
+        Tell::Cheered { share, by, emoji } if calling() == Some(share) => crate::together::cheered(by, emoji),
+        Tell::Caption { share, who, text } if calling() == Some(share) => {
+            let name = with(|t| {
+                let c = t.calls.iter().find(|c| c.id == share)?;
+                c.people.iter().find(|p| p.seat() == who).map(|p| p.name.clone())
+            });
+            crate::together::said(&name.unwrap_or("Qualcuno".into()), &text);
+        }
+        Tell::Busy { busy } => crate::plan::busy(&busy),
         Tell::Desk { desk, message, ok } => people::event(desk, &message, ok),
         Tell::Calls { calls: all } => {
             with(|t| t.calls = all);
@@ -890,6 +916,11 @@ fn event(r: Raw) {
 /// Dove sono adesso: la chiamata e lo schermo.
 pub fn places() -> Vec<u32> {
     with(|t| t.call.into_iter().chain(t.now).collect())
+}
+
+/// La chiamata in cui sono.
+pub fn calling() -> Option<u32> {
+    with(|t| t.call)
 }
 
 /// Lo schermo del team che sto guardando.

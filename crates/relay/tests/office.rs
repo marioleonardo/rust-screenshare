@@ -1089,3 +1089,77 @@ async fn cartelle_salvati_e_attivita() {
     assert_eq!(got, task("2027-01-31"));
     anna.say("v1", &b, Body::Vote { to: "t1".into(), picks: vec![0] }).await.unwrap();
 }
+
+#[tokio::test]
+async fn faccine_e_sottotitoli_solo_a_chi_e_dentro() {
+    let s = server(Config { direct: true, ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut carla = One::enter(&s, "carla", true).await;
+    anna.ask(Ask::Call { title: "Prova".into(), only: vec![], meeting: None }).await;
+    let share = anna.hear(|t| if let Tell::Called { share } = t { Some(share) } else { None }).await;
+    let cheer = |emoji: &str| Ask::Cheer { share, emoji: emoji.into() };
+    // Carla non è in chiamata: la sua non arriva.
+    carla.ask(cheer("😂")).await;
+    bruno.ask(Ask::Join { share }).await;
+    bruno.ask(cheer("no")).await;
+    bruno.ask(cheer("👏")).await;
+    for one in [&mut anna, &mut bruno] {
+        let got = one.hear(|t| if let Tell::Cheered { emoji, .. } = t { Some(emoji) } else { None }).await;
+        assert_eq!(got, "👏");
+    }
+
+    let say = |text: &str| Ask::Caption { share, who: 0, text: text.into() };
+    bruno.ask(say("prima di dirlo")).await;
+    bruno.ask(Ask::Captions { share, on: true }).await;
+    let writes = |c: &Call| c.people.iter().find(|p| p.captions).map(|p| p.seat());
+    let who = anna.hear(|t| if let Tell::Calls { calls } = t { writes(calls.first()?) } else { None }).await;
+    bruno.ask(say("Buongiorno a tutti")).await;
+    let heard = |t| if let Tell::Caption { who, text, .. } = t { Some((who, text)) } else { None };
+    assert_eq!(anna.hear(heard).await, (who, "Buongiorno a tutti".into()));
+
+    // In due senza server le parole non passano di qui.
+    anna.ask(Ask::Direct { share, on: true }).await;
+    bruno.hear(|t| matches!(t, Tell::Meet { .. }).then_some(())).await;
+    bruno.ask(say("solo tra noi")).await;
+    bruno.ask(cheer("🎉")).await;
+    anna.hear(|t| match t {
+        Tell::Caption { text, .. } => panic!("{text}"),
+        Tell::Cheered { emoji, .. } => (emoji == "🎉").then_some(()),
+        _ => None,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn quando_sono_occupati() {
+    let s = server(Config::default()).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let day = 86400;
+    let start =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / day * day + 2 * day;
+    let plan = |start: u64, invited: Vec<String>, every: Every| {
+        let title = "Riservata".into();
+        Ask::Plan { meeting: Meeting { title, start, minutes: 60, invited, every, ..Meeting::default() } }
+    };
+    bruno.ask(plan(start + 9 * 3600, vec![], Every::Day)).await;
+    bruno.ask(plan(start + 10 * 3600, vec![bruno.tag.clone()], Every::Never)).await;
+    let ids = |t| if let Tell::Meetings { meetings } = t { (meetings.len() == 2).then_some(meetings) } else { None };
+    let all = bruno.hear(ids).await;
+    let ask = |people: &[&str], to: u64, except: &str| Ask::Busy {
+        people: people.iter().map(|p| p.to_string()).collect(),
+        from: start,
+        to,
+        except: except.into(),
+    };
+    let busy = |t| if let Tell::Busy { busy } = t { Some(busy) } else { None };
+    let at = |d: u64, from: u64, to: u64| (start + d * day + from * 3600, start + d * day + to * 3600);
+    let (a, b) = (anna.tag.clone(), bruno.tag.clone());
+    anna.ask(ask(&[&b], start + 2 * day, "")).await;
+    assert_eq!(anna.hear(busy).await, [at(0, 9, 11), at(1, 9, 10)]);
+    anna.ask(ask(&[&a], start + day, "")).await;
+    assert_eq!(anna.hear(busy).await, [at(0, 9, 10)], "quella di Bruno non è di Anna");
+    anna.ask(ask(&[&b], start + day, &all[1].id)).await;
+    assert_eq!(anna.hear(busy).await, [at(0, 9, 10)]);
+}

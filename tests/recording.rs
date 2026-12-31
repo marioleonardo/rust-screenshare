@@ -1,7 +1,7 @@
 //! Registrazione di una chiamata finta: uno schermo e due voci, poi si riapre il file con ffprobe.
 //! Con MODELLO=<file del modello> ed espeak-ng prova anche la trascrizione.
 
-use screenshare::recording::{Packet, Plan, Recording, Source, Status};
+use screenshare::recording::{Live, Packet, Plan, Recording, Source, Status};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -147,21 +147,22 @@ fn solo_schermo_o_solo_audio() {
     ["schermo", "audio"].iter().for_each(|n| std::fs::remove_dir_all(folder(n)).unwrap());
 }
 
+fn speak(voice: &str, text: &str) -> Vec<f32> {
+    let o = Command::new("sh")
+        .args([
+            "-c",
+            "espeak-ng -v \"$0\" -s 140 --stdout \"$1\" | ffmpeg -v error -i - -f f32le -ac 1 -ar 48000 -",
+            voice,
+            text,
+        ])
+        .output()
+        .unwrap();
+    o.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
+}
+
 #[test]
 fn trascrive_in_piu_lingue_e_sa_chi_parla() {
     let Some(model) = std::env::var_os("MODELLO").map(PathBuf::from) else { return };
-    let speak = |voice: &str, text: &str| {
-        let o = Command::new("sh")
-            .args([
-                "-c",
-                "espeak-ng -v \"$0\" -s 140 --stdout \"$1\" | ffmpeg -v error -i - -f f32le -ac 1 -ar 48000 -",
-                voice,
-                text,
-            ])
-            .output()
-            .unwrap();
-        o.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
-    };
     let (r, to) = start(Plan { text: Some((model, String::new())), ..plan("testo", false, false) });
     say(&to, Source::Person(7), &speak("it", "Buongiorno a tutti, oggi parliamo del nuovo progetto e delle scadenze."));
     std::thread::sleep(Duration::from_millis(900));
@@ -178,4 +179,25 @@ fn trascrive_in_piu_lingue_e_sa_chi_parla() {
     assert_eq!(s.files.len(), 2);
     assert!(std::fs::read_to_string(&s.files[1]).unwrap().contains("] Anna: "));
     std::fs::remove_dir_all(folder("testo")).unwrap();
+}
+
+#[test]
+fn sottotitoli_mentre_si_parla() {
+    let Some(model) = std::env::var_os("MODELLO").map(PathBuf::from) else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let heard = move |from, text| drop(tx.send((from, text)));
+    let (live, to) = Live::start(model, "it".into(), heard, Arc::new(|| {}));
+    say(&to, Source::Person(7), &speak("it", "Buongiorno a tutti, oggi parliamo del nuovo progetto."));
+    let start = Instant::now();
+    let (from, text) = rx.recv_timeout(Duration::from_secs(30)).expect("niente sottotitoli");
+    println!("dopo {:?}: {text}", start.elapsed());
+    assert!(from == Source::Person(7) && text.to_lowercase().contains("progetto"), "{text}");
+    drop(live);
+    // Chi ascoltava se ne va da solo.
+    let gone = || to.send(Packet { from: Source::Me, seq: 0, opus: vec![], at: Instant::now() }).is_err();
+    let end = Instant::now();
+    while !gone() {
+        assert!(end.elapsed() < Duration::from_secs(3), "è rimasto acceso");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
