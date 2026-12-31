@@ -8,7 +8,7 @@ use crate::voice;
 use seal::talk::*;
 use seal::{Ring, Standing};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use video::chat::*;
 use video::look::{About, Clock, Filter, Icon, Note, Part, Tab};
@@ -109,6 +109,26 @@ struct Chat {
 
 thread_local! {
     static CHAT: RefCell<Chat> = RefCell::default();
+    /// Da quando si tiene premuto, e se intanto c'era da ridisegnare.
+    static HELD: Cell<(Option<f64>, bool)> = const { Cell::new((None, false)) };
+}
+
+/// Ridisegnare sotto il dito farebbe perdere il clic: si aspetta che lo si alzi.
+fn held() -> bool {
+    let (since, _) = HELD.get();
+    let yes = since.is_some_and(|t| now() - t < 3000.0);
+    if yes {
+        HELD.set((since, true));
+    }
+    yes
+}
+
+fn hold(on: bool) {
+    let (_, late) = HELD.replace((on.then(now), false));
+    if late && !on {
+        // Dopo il clic, che arriva subito dopo.
+        later(0, draw);
+    }
 }
 
 fn with<T>(f: impl FnOnce(&mut Chat) -> T) -> T {
@@ -446,6 +466,9 @@ pub fn next_unread() {
 }
 
 pub fn setup() {
+    for (name, on) in [("pointerdown", true), ("pointerup", false), ("pointercancel", false)] {
+        crate::team::listen(&document(), name, move |_: PointerEvent| hold(on));
+    }
     fill(
         &get("emoji"),
         EMOJI.iter().map(|e| {
@@ -1175,6 +1198,9 @@ fn members() {
 }
 
 pub fn draw() {
+    if held() {
+        return;
+    }
     let now_tab = tab();
     let signed = with(|c| !c.me.tag.is_empty());
     crate::look::badge(unread());
