@@ -987,7 +987,7 @@ async fn avvisi_a_pagina_chiusa() {
 
 async fn meet(o: &mut One) -> (u32, String, bool, u32) {
     o.hear(|t| match t {
-        Tell::Meet { share, token, lead, with, stun } if !stun.is_empty() => Some((share, token, lead, with)),
+        Tell::Meet { share, token, lead, with, stun, .. } if !stun.is_empty() => Some((share, token, lead, with)),
         _ => None,
     })
     .await

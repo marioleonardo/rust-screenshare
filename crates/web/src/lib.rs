@@ -11,6 +11,8 @@ mod draw;
 mod home;
 mod jump;
 mod look;
+mod near;
+mod pair;
 mod people;
 mod plan;
 mod push;

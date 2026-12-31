@@ -293,6 +293,7 @@ async fn attraverso_tls() {
         pin: "1".into(),
         key: String::new(),
         owner: String::new(),
+        web: false,
     };
     ws.send(Message::text(hello.json())).await.unwrap();
     wait_msg(&mut ws, |m| *m == Msg::Welcome).await;
@@ -311,6 +312,7 @@ async fn la_stanza_si_riprende_solo_col_suo_segreto() {
         pin: "1".into(),
         key: String::new(),
         owner: owner.into(),
+        web: false,
     };
     drop(relay::client::open(&addr, &hello("mio")).await.unwrap());
     tokio::time::sleep(Duration::from_millis(100)).await;

@@ -1,6 +1,7 @@
 use crate::camera::{self, Mine};
 use crate::dom::*;
 use crate::home::set_link;
+use crate::near::{Near, News};
 use crate::viewer::{context, draw_shapes, resize};
 use crate::voice;
 use std::cell::RefCell;
@@ -17,6 +18,15 @@ use web_sys::{
 
 /// Oltre questi byte in attesa di partire si saltano frame, invece di accumulare ritardo.
 const MAX_QUEUED: u32 = 1_500_000;
+
+/// Da che parte va il video. Si cambia solo su un'immagine completa.
+#[derive(Clone, Copy, PartialEq)]
+enum Path {
+    Server,
+    ToDirect,
+    Direct,
+    ToServer,
+}
 
 struct Caster {
     socket: Option<Socket>,
@@ -41,6 +51,8 @@ struct Caster {
     /// L'audio del computer, se chi trasmette l'ha condiviso insieme allo schermo.
     sound: bool,
     sent: u32,
+    path: Path,
+    near: Option<(String, Near)>,
     _clock: Clock,
     _ended: Closure<dyn FnMut()>,
 }
@@ -96,9 +108,9 @@ fn sound(opus: Vec<u8>) {
     CASTER.with(|c| {
         let Ok(mut c) = c.try_borrow_mut() else { return };
         let Some(c) = c.as_mut().filter(|c| c.live && c.sound && c.state == State::Live) else { return };
-        if let Some(s) = c.socket.as_ref().filter(|s| s.ws.buffered_amount() < MAX_QUEUED) {
+        if c.queued() < MAX_QUEUED {
             c.sent = c.sent.wrapping_add(1);
-            let _ = s.ws.send_with_u8_array(&pack_sound(c.sent, &opus));
+            c.out(&pack_sound(c.sent, &opus));
         }
     });
 }
@@ -251,7 +263,7 @@ async fn begin(
     text("message", "Collegamento…");
     let clock = Clock::new(params.fps).map_err(js)?;
     let owner = window().crypto().map_err(js)?.random_uuid();
-    let hello = Msg::Hello { version: VERSION, role: Role::Publisher, room, pin, key, owner };
+    let hello = Msg::Hello { version: VERSION, role: Role::Publisher, room, pin, key, owner, web: true };
     CASTER.set(Some(Caster {
         socket: None,
         hello,
@@ -272,6 +284,8 @@ async fn begin(
         face: None,
         sound: heard,
         sent: 0,
+        path: Path::Server,
+        near: None,
         _clock: clock,
         _ended: ended,
     }));
@@ -287,6 +301,33 @@ fn connect() {
     });
 }
 
+/// Dal collegamento diretto.
+fn news(token: &str, n: News) {
+    let token = token.to_string();
+    later(0, move || {
+        CASTER.with_borrow_mut(|c| {
+            let Some(c) = c.as_mut().filter(|c| c.near.as_ref().is_some_and(|n| n.0 == token)) else { return };
+            match n {
+                News::Say(m) => c.tell(&m),
+                News::Open => (c.path, c.want_key) = (Path::ToDirect, true),
+                News::Closed => {
+                    // Se non era riuscito si riprova più tardi.
+                    let wait = if c.path == Path::Direct { 5_000 } else { 30_000 };
+                    c.apart();
+                    later(wait, || {
+                        CASTER.with_borrow(|c| {
+                            if let Some(c) = c.as_ref().filter(|c| c.near.is_none() && c.viewers == 1) {
+                                c.tell(&Msg::Again);
+                            }
+                        })
+                    });
+                }
+                _ => {}
+            }
+        })
+    });
+}
+
 fn event(e: Event) {
     let fatal = CASTER.with_borrow_mut(|c| {
         let c = c.as_mut()?;
@@ -297,10 +338,27 @@ fn event(e: Event) {
                 c.sketch();
             }
             Event::Msg(Msg::NeedKey) => c.want_key = true,
-            Event::Msg(Msg::Viewers { count }) => c.viewers = count,
+            Event::Msg(Msg::Viewers { count }) => {
+                c.viewers = count;
+                if count != 1 {
+                    c.apart();
+                }
+            }
+            // Solo se l'ha deciso chi gestisce la room.
+            Event::Msg(Msg::Meet { token, stun, must: true, web: true }) => {
+                c.apart();
+                let t = token.clone();
+                c.near = Near::start(true, token.clone(), &stun, false, move |n| news(&t, n)).ok().map(|n| (token, n));
+            }
+            Event::Msg(m @ Msg::Peer { .. }) => {
+                if let Some((_, n)) = &c.near {
+                    n.hear(m);
+                }
+            }
             Event::Msg(Msg::Error { message }) if !c.joined => return Some(message),
             Event::Closed => {
                 c.live = false;
+                c.apart();
                 text("message", "Connessione persa, riprovo…");
                 later(2000, connect);
             }
@@ -337,6 +395,41 @@ fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
 }
 
 impl Caster {
+    fn tell(&self, m: &Msg) {
+        if let Some(s) = self.socket.as_ref().filter(|_| self.live) {
+            s.send(m);
+        }
+    }
+
+    /// Si torna a passare dal server.
+    fn apart(&mut self) {
+        self.near = None;
+        self.path = match self.path {
+            Path::Direct | Path::ToServer => Path::ToServer,
+            _ => Path::Server,
+        };
+        self.want_key |= self.path == Path::ToServer;
+    }
+
+    fn queued(&self) -> u32 {
+        match (&self.near, self.path) {
+            (Some((_, n)), Path::Direct) => n.queued(),
+            _ => self.socket.as_ref().map_or(0, |s| s.ws.buffered_amount()),
+        }
+    }
+
+    fn out(&mut self, b: &[u8]) {
+        match (&self.near, self.path) {
+            // Se cade in questo istante lo dice lui, e si riparte da un'immagine completa.
+            (Some((_, n)), Path::Direct) => drop(n.frame(b)),
+            _ => {
+                if let Some(s) = &self.socket {
+                    let _ = s.ws.send_with_u8_array(b);
+                }
+            }
+        }
+    }
+
     /// La pausa rimanda l'ultima immagine: dopo "oscura" deve essere nera.
     fn black(&self) {
         let own = self.canvas.get_context("2d").ok().flatten().map(|c| c.unchecked_into());
@@ -376,10 +469,11 @@ impl Caster {
                 n => format!("{n} spettatori"),
             };
             let state = if self.live { "In onda" } else { "Scollegato" };
-            text("stats", &format!("{state} · {people} · {s}"));
+            let near = if self.path == Path::Direct { " · diretto" } else { "" };
+            text("stats", &format!("{state} · {people} · {s}{near}"));
         }
         let (vw, vh) = (self.video.video_width(), self.video.video_height());
-        let queued = self.socket.as_ref().map_or(0, |s| s.ws.buffered_amount());
+        let queued = self.queued();
         if !self.live || vw < 2 || vh < 2 || queued > MAX_QUEUED {
             return Ok(());
         }
@@ -441,9 +535,13 @@ impl Caster {
         let b = pack(self.params.codec, self.seq, js_sys::Date::now() as u64, e);
         self.seq = self.seq.wrapping_add(1);
         self.meter.add(b.len());
-        if let Some(s) = &self.socket {
-            let _ = s.ws.send_with_u8_array(&b);
-        }
+        self.path = match self.path {
+            Path::ToDirect if e.key => Path::Direct,
+            Path::ToServer if e.key => Path::Server,
+            Path::ToServer => return,
+            p => p,
+        };
+        self.out(&b);
     }
 }
 

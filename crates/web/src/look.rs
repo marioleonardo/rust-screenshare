@@ -43,6 +43,7 @@ pub fn setup() {
         ("ccam", Icon::Camera, "Webcam"),
         ("cboard", Icon::Board, "Lavagna"),
         ("crooms", Icon::Rooms, "Stanze"),
+        ("cdirect", Icon::Direct, "Diretta in due"),
         ("hand", Icon::Hand, "Alza la mano"),
         ("hangup", Icon::Hang, "Esci"),
     ] {

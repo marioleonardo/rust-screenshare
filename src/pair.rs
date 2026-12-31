@@ -1,18 +1,17 @@
 //! In due in chiamata: voce, webcam e file senza passare dal server.
 //! Se la strada diretta tace si manda tutto anche al server, così non si sente uno stacco.
 
-use crate::direct::{Attempt, Link, Side};
-use serde::{Deserialize, Serialize};
+use crate::direct::{Attempt, Heard, Link, Side};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, Sender, UnboundedSender};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, sleep, timeout};
 use video::proto::Msg;
-use video::team::MAX_CAMERA;
+use video::team::{rtc::Parcel, HELLO};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -21,8 +20,6 @@ const PING: Duration = Duration::from_millis(100);
 const QUIET: u64 = 350;
 /// Prima di riprovare, se il diretto non riesce o cade.
 const AGAIN: Duration = Duration::from_secs(30);
-/// Il primo byte di quello che viaggia: gli altri valori sono i pacchetti di voce e webcam.
-const HELLO: u8 = 0;
 /// Un file mandato direttamente: il server non c'entra, ma il disco di chi riceve sì.
 pub const MAX_FILE: u64 = 2 << 30;
 
@@ -43,17 +40,11 @@ pub struct Meet {
     pub stun: Vec<String>,
     pub lead: bool,
     pub with: u32,
+    pub web: bool,
 }
 
 /// Chi trova posto a un file che arriva: dal codice del messaggio e dal nome. None se non lo si vuole.
 pub type Place = Arc<dyn Fn(&str, &str) -> Option<PathBuf> + Send + Sync>;
-
-#[derive(Serialize, Deserialize)]
-struct Parcel {
-    id: String,
-    name: String,
-    size: u64,
-}
 
 pub struct Line {
     link: Link,
@@ -80,7 +71,7 @@ impl Line {
 
     /// Falso se bisogna mandarla anche al server.
     pub fn voice(&self, b: &[u8]) -> bool {
-        self.link.conn.send_datagram(b.to_vec().into()).is_ok() && self.good()
+        self.link.small(b.to_vec()) && self.good()
     }
 
     /// Se la rete è lenta si salta un'immagine.
@@ -94,17 +85,8 @@ impl Line {
         let run = async {
             let mut f = tokio::fs::File::open(path).await.map_err(text)?;
             let size = f.metadata().await.map_err(text)?.len();
-            let (mut tx, mut rx) = self.link.conn.open_bi().await.map_err(text)?;
-            // Prima la webcam, poi il file.
-            let _ = tx.set_priority(-1);
             let head = serde_json::to_vec(&Parcel { id: id.into(), name: name.into(), size }).map_err(text)?;
-            tx.write_all(&(head.len() as u32).to_le_bytes()).await.map_err(text)?;
-            tx.write_all(&head).await.map_err(text)?;
-            tokio::io::copy(&mut f, &mut tx).await.map_err(text)?;
-            tx.finish().map_err(text)?;
-            let mut ok = [0];
-            rx.read_exact(&mut ok).await.map_err(text)?;
-            Ok(())
+            self.link.file(&head, &mut f).await
         };
         run.await
     }
@@ -139,11 +121,11 @@ impl Pair {
         let (now, server, token) = (line.clone(), server.to_string(), m.token.clone());
         let run = async move {
             let side = if m.lead { Side::Send } else { Side::Watch };
-            let mut a = Attempt::start(side, m.token, &server, &m.stun);
+            let mut a = Attempt::start(side, m.web, m.token, &server, &m.stun);
             let link = loop {
                 tokio::select! {
                     Some(say) = a.say.recv() => tell(Event::Say(say)),
-                    Some(Msg::Peer { token, addrs, cert, nat }) = heard.recv() => a.peer(&token, &addrs, cert, nat),
+                    Some(m) = heard.recv() => a.hear(m),
                     l = a.done.recv() => break l.flatten(),
                 }
             };
@@ -185,56 +167,48 @@ impl Pair {
 
 /// Finché regge il collegamento.
 async fn talk(l: &Arc<Line>, mut queue: Receiver<Vec<u8>>, place: Place, tell: &impl Fn(Event)) {
-    let conn = &l.link.conn;
+    let mut inbox = l.link.inbox();
     let mut ping = interval(PING);
-    let (seen, mut pictures) = channel::<Vec<u8>>(4);
     let mut good = true;
     let writer = {
-        let conn = conn.clone();
+        let l = Arc::downgrade(l);
         tokio::spawn(async move {
             while let Some(b) = queue.recv().await {
-                let Ok(mut s) = conn.open_uni().await else { return };
-                if s.write_all(&b).await.is_ok() {
-                    let _ = s.finish();
+                let Some(l) = l.upgrade() else { return };
+                if l.link.picture(b).await.is_err() {
+                    return;
                 }
             }
         })
     };
     loop {
         tokio::select! {
-            b = conn.read_datagram() => {
-                let Ok(b) = b else { break };
-                l.heard.store(l.now(), Relaxed);
-                match (b.first(), b.get(1..3)) {
-                    (Some(&HELLO), Some(n)) => l.deaf.store(u16::from_le_bytes([n[0], n[1]]).into(), Relaxed),
-                    (Some(_), _) => tell(Event::Media(b.into())),
-                    _ => {}
+            h = inbox.recv() => match h {
+                None => break,
+                Some(Heard::Small(b)) => {
+                    l.heard.store(l.now(), Relaxed);
+                    match (b.first(), b.get(1..3)) {
+                        (Some(&HELLO), Some(n)) => l.deaf.store(u16::from_le_bytes([n[0], n[1]]).into(), Relaxed),
+                        (Some(_), _) => tell(Event::Media(b)),
+                        _ => {}
+                    }
                 }
-            }
-            s = conn.accept_uni() => {
-                let Ok(mut s) = s else { break };
-                let seen = seen.clone();
-                tokio::spawn(async move {
-                    if let Ok(b) = s.read_to_end(MAX_CAMERA + 64).await {
-                        let _ = seen.send(b).await;
-                    }
-                });
-            }
-            Some(b) = pictures.recv() => tell(Event::Media(b)),
-            s = conn.accept_bi() => {
-                let Ok((mut tx, rx)) = s else { break };
-                let place = place.clone();
-                tokio::spawn(async move {
-                    match take(rx, place).await {
-                        Ok(()) => { let _ = tx.write_all(&[1]).await; let _ = tx.finish(); }
-                        Err(e) => log::warn!("file diretto non arrivato: {e}"),
-                    }
-                });
-            }
+                Some(Heard::Picture(b)) => tell(Event::Media(b)),
+                Some(Heard::File(rx, ok)) => {
+                    let place = place.clone();
+                    tokio::spawn(async move {
+                        let r = take(rx, place).await;
+                        let _ = ok.send(r.is_ok());
+                        if let Err(e) = r {
+                            log::warn!("file diretto non arrivato: {e}");
+                        }
+                    });
+                }
+            },
             _ = ping.tick() => {
                 let n = l.silence().min(u16::MAX.into()) as u16;
                 let [a, b] = n.to_le_bytes();
-                let _ = conn.send_datagram(vec![HELLO, a, b].into());
+                l.link.small(vec![HELLO, a, b]);
                 if l.good() != good {
                     good = !good;
                     tell(Event::Changed);
@@ -246,7 +220,7 @@ async fn talk(l: &Arc<Line>, mut queue: Receiver<Vec<u8>>, place: Place, tell: &
 }
 
 /// Mette sul disco un file che arriva.
-async fn take(mut rx: quinn::RecvStream, place: Place) -> Result<()> {
+async fn take(mut rx: impl AsyncRead + Unpin, place: Place) -> Result<()> {
     let mut len = [0; 4];
     rx.read_exact(&mut len).await.map_err(text)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -291,53 +265,9 @@ async fn take(mut rx: quinn::RecvStream, place: Place) -> Result<()> {
     r
 }
 
-/// Quali pacchetti sono già arrivati: con due strade aperte la stessa voce può arrivare due volte.
-#[derive(Clone, Copy, Default)]
-pub struct Seen {
-    top: u16,
-    bits: u64,
-}
-
-impl Seen {
-    /// Vero se è la prima volta che si vede.
-    pub fn first(&mut self, seq: u16) -> bool {
-        let ahead = seq.wrapping_sub(self.top) as i16;
-        if self.bits == 0 || ahead >= 64 || ahead <= -64 {
-            // Il primo, oppure l'altro ha ricominciato da capo.
-            (self.top, self.bits) = (seq, 1);
-            return true;
-        }
-        if ahead > 0 {
-            (self.top, self.bits) = (seq, self.bits << ahead | 1);
-            return true;
-        }
-        let bit = 1 << -ahead;
-        let new = self.bits & bit == 0;
-        self.bits |= bit;
-        new
-    }
-
-    /// Più nuovo di tutti gli altri: per le immagini, quelle vecchie non servono più.
-    pub fn newest(&mut self, seq: u16) -> bool {
-        let old = (seq.wrapping_sub(self.top) as i16) < 0;
-        self.first(seq) && (self.top == seq || !old)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ogni_pacchetto_una_volta_sola() {
-        let mut s = Seen::default();
-        let got: Vec<bool> = [65534, 65535, 65535, 1, 0, 0, 65534, 2].into_iter().map(|n| s.first(n)).collect();
-        assert_eq!(got, [true, true, false, true, true, false, false, true]);
-        // Chi riapre l'app ricomincia da zero.
-        assert!(s.first(500) && s.first(0) && !s.first(0));
-        let mut s = Seen::default();
-        assert!(s.newest(10) && s.newest(12) && !s.newest(11) && !s.newest(12));
-    }
 
     async fn until(what: &str, ok: impl Fn() -> bool) -> Duration {
         let t = Instant::now();
@@ -350,13 +280,22 @@ mod tests {
 
     #[tokio::test]
     async fn in_due_senza_server_e_ci_si_accorge_se_l_altro_tace() {
-        let dir = std::env::temp_dir().join(format!("diretta-{}", std::process::id()));
+        both(false).await;
+    }
+
+    #[tokio::test]
+    async fn anche_come_fa_un_browser() {
+        both(true).await;
+    }
+
+    async fn both(web: bool) {
+        let dir = std::env::temp_dir().join(format!("diretta-{web}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let got: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let (to_a, mut for_a) = unbounded_channel();
         let (to_b, mut for_b) = unbounded_channel();
-        let meet = |lead| Meet { share: 1, token: "t".into(), stun: vec![], lead, with: 2 };
+        let meet = |lead| Meet { share: 1, token: "t".into(), stun: vec![], lead, with: 2, web };
         let (d, all) = (dir.clone(), got.clone());
         let place: Place = Arc::new(move |id, name| (id != "no").then(|| d.join(format!("{id}-{name}"))));
         let say = |to: UnboundedSender<String>, all: Arc<Mutex<Vec<Vec<u8>>>>| {

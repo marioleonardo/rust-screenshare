@@ -1,6 +1,7 @@
 // Prova la pagina in un browser vero: node crates/web/e2e/e2e.mjs [cartella dei binari] [cartella screenshot]
 // Serve playwright e i binari `relay` e `demo` (feature native).
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
@@ -287,7 +288,7 @@ run("relay", [], { LISTEN: `127.0.0.1:${tport}`, GUESTS: "on", HISTORY: "choice"
 await sleep(500);
 // Il primo byte dice se è voce o webcam.
 const kind = (page, b) => (b[0] === 2 ? page.voice : page.cam);
-const member = async (who, from = loud) => {
+const member = async (who, from = loud, at = tbase) => {
   const ctx = await from.newContext({ permissions: ["microphone", "camera"], viewport: { width: 1100, height: 700 } });
   await ctx.addInitScript(fakeScreen);
   const page = await ctx.newPage();
@@ -296,12 +297,14 @@ const member = async (who, from = loud) => {
   // Conta i pacchetti voce, per vedere davvero chi parla e quando.
   page.voice = { out: 0, in: 0 };
   page.cam = { out: 0, in: 0 };
+  page.screen = 0;
   page.on("websocket", (ws) => {
+    if (/\/ws/.test(ws.url())) ws.on("framereceived", (f) => typeof f.payload !== "string" && page.screen++);
     if (!ws.url().endsWith("/team")) return;
     ws.on("framesent", (f) => typeof f.payload !== "string" && kind(page, f.payload).out++);
     ws.on("framereceived", (f) => typeof f.payload !== "string" && kind(page, f.payload).in++);
   });
-  await page.goto(tbase);
+  await page.goto(at);
   await page.click("#signin");
   await page.click(`#${who}`);
   await page.waitForSelector("#inside:not([hidden])");
@@ -426,6 +429,141 @@ await test("frecce, webcam nell'angolo, audio e finestrella dal browser", async 
   await bruno.waitForFunction(() => !document.pictureInPictureElement);
   for (const p of [anna, bruno]) await p.close();
 });
+await test("in due senza passare dal server, anche con un ospite", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.click("#tab-chat");
+  await anna.click('#talks button:has-text("Bruno Prova")');
+  await anna.click("#ring");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  await bruno.waitForSelector("#callbar:not([hidden])");
+  await anna.click("#ccam");
+  const face = bruno.locator('#faces .tile[aria-label="Webcam di Anna Prova"] canvas:not(.wait)');
+  await face.waitFor({ timeout: 15000 });
+  assert.ok(!(await bruno.isVisible("#cdirect")), "la decide chi ha chiamato");
+  assert.ok(!(await bruno.isVisible("#cnear")), "parte spenta");
+
+  const direct = (p, limit = 15000) =>
+    p.waitForFunction(() => /^Collegati direttamente: \d+ ms/.test(document.getElementById("cnear").textContent), null, { timeout: limit });
+  await anna.click("#cdirect");
+  const t = Date.now();
+  await direct(anna);
+  await direct(bruno);
+  console.log(`   collegati in ${Date.now() - t} ms`);
+  await anna.click("#cmic");
+  // Dal server non passa più nulla, e Anna si muove e si sente lo stesso.
+  const moves = async (p, sel) => {
+    const at = () => p.locator(sel).evaluate((c) => c.toDataURL());
+    const first = await at();
+    for (let i = 0; i < 50; i++) if ((await sleep(100), await at()) !== first) return;
+    throw new Error(`${sel} è fermo`);
+  };
+  await sleep(700);
+  const old = [anna.cam.out, anna.voice.out, bruno.cam.in];
+  await moves(bruno, "#faces canvas");
+  await bruno.waitForSelector("#cpeople .talks", { timeout: 5000 });
+  await sleep(1500);
+  const more = [anna.cam.out, anna.voice.out, bruno.cam.in].map((n, i) => n - old[i]);
+  assert.ok(more.every((n) => n < 4), `passa ancora dal server: ${more}`);
+  if (shots) await bruno.screenshot({ path: `${shots}/diretta.png` });
+
+  // Un file più grande di quanto accetta il server (100 MB) non lo disturba.
+  const big = Buffer.alloc(110 << 20, "rustrovo");
+  await writeFile(`${histories}/grande.bin`, big);
+  await anna.setInputFiles("#file", `${histories}/grande.bin`);
+  await bruno.click("#tab-chat");
+  await bruno.click('#talks button:has-text("Anna Prova")');
+  const save = bruno.locator('button:has-text("Scarica grande.bin")');
+  await save.waitFor({ timeout: 60000 });
+  const [got] = await Promise.all([bruno.waitForEvent("download"), save.click()]);
+  assert.ok(readFileSync(await got.path()).equals(big), "il file è diverso");
+
+  // Anche lo schermo.
+  await anna.click("#tab-cast");
+  await anna.click("#tshare");
+  await waitPicture(bruno);
+  await bruno.waitForFunction(() => /diretto/.test(document.getElementById("stats").textContent), null, { timeout: 15000 });
+  await sleep(500);
+  const seen = bruno.screen;
+  await moves(bruno, "#screen");
+  await sleep(1000);
+  assert.ok(bruno.screen - seen < 4, `lo schermo passa ancora dal server: ${bruno.screen - seen}`);
+  if (shots) await bruno.screenshot({ path: `${shots}/diretta-schermo.png` });
+
+  // Spenta: si torna dal server, e lo schermo non si ferma.
+  await anna.evaluate(() => document.getElementById("cdirect").click());
+  await bruno.waitForFunction(() => !/diretto/.test(document.getElementById("stats").textContent), null, { timeout: 15000 });
+  await moves(bruno, "#screen");
+  for (let i = 0; i < 100 && bruno.screen <= seen + 4; i++) await sleep(100);
+  assert.ok(bruno.screen > seen + 4, "lo schermo non torna dal server");
+  await anna.click("#leave");
+  await anna.click("#hangup");
+  await bruno.click("#hangup");
+
+  // Con un ospite: la accende chi crea la room, e l'ospite lo vede scritto.
+  await anna.click("#tab-chat");
+  await anna.click("#newgroup");
+  await anna.fill("#gtopic", "Diretta");
+  await anna.check("#gdoor");
+  await anna.check("#gdirect");
+  await anna.click('#members button:has-text("Bruno Prova")');
+  if (shots) await anna.screenshot({ path: `${shots}/room-diretta.png` });
+  await anna.click("#group >> text=Salva");
+  await anna.context().grantPermissions(["clipboard-read", "clipboard-write", "microphone", "camera"]);
+  await anna.click("#chead >> text=Copia link");
+  const link = await anna.evaluate(() => navigator.clipboard.readText());
+  await anna.click("#ring");
+  await anna.waitForSelector("#callbar:not([hidden])");
+  const guest = await open(link);
+  await guest.fill("#gname", "Gina");
+  await guest.click("text=Chiedi di entrare");
+  await direct(guest);
+  assert.match(await guest.textContent("#cnear"), /Vi mostrate l'indirizzo di rete/);
+  // Entra un terzo: si torna dal server.
+  await bruno.click("#tab-chat");
+  await bruno.click('#talks button:has-text("Diretta")');
+  await bruno.click("#ring");
+  await guest.waitForSelector("#cnear", { state: "hidden", timeout: 10000 });
+  await bruno.click("#hangup");
+  await direct(guest);
+  for (const p of [guest, bruno, anna]) await p.close();
+});
+
+// Con l'app vera, se c'è: `cargo build --release --example coppia`.
+if (existsSync(`${bin}/coppia`)) await test("in due con l'app, senza passare dal server", async () => {
+  // Un server a parte: l'app crea da sola il codice di Anna.
+  run("relay", [], { LISTEN: `127.0.0.1:${tport + 50}`, ...oidc });
+  await sleep(500);
+  const bruno = await member("bruno", loud, `http://localhost:${tport + 50}`);
+  const app = spawn(`${bin}/coppia`, ["chiama", `http://127.0.0.1:${tport + 50}`, "60"], { env: { ...process.env, PROJ_HOME: `${histories}/app` } });
+  children.push(app);
+  let said = "";
+  for (const o of [app.stdout, app.stderr]) o.on("data", (b) => (said += b));
+  const says = async (what) => {
+    for (let i = 0; i < 300 && !said.includes(what); i++) await sleep(100);
+    assert.ok(said.includes(what), `mai: ${what}. L'app dice: ${said}`);
+  };
+  await bruno.click('#calls button:has-text("Entra: Prova")');
+  await bruno.waitForFunction(() => /^Collegati direttamente/.test(document.getElementById("cnear").textContent), null, { timeout: 15000 });
+  await bruno.waitForSelector('#faces .tile[aria-label="Webcam di Anna Prova"] canvas:not(.wait)', { timeout: 15000 });
+  await waitPicture(bruno);
+  await bruno.waitForFunction(() => /diretto/.test(document.getElementById("stats").textContent), null, { timeout: 20000 });
+  await sleep(1000);
+  const seen = [bruno.screen, bruno.cam.in];
+  await sleep(1500);
+  assert.ok(bruno.screen - seen[0] < 4 && bruno.cam.in - seen[1] < 4, "passa ancora dal server");
+  if (shots) await bruno.screenshot({ path: `${shots}/diretta-app.png` });
+  await bruno.click("#leave");
+  await bruno.click("#tab-chat");
+  await bruno.click('#talks button:has-text("Anna Prova")');
+  await bruno.locator(`button:has-text("Scarica dall'app.bin")`).waitFor({ timeout: 30000 });
+  await writeFile(`${histories}/dal-browser.bin`, Buffer.alloc(20 << 20, 5));
+  await bruno.setInputFiles("#file", `${histories}/dal-browser.bin`);
+  await says(`ricevuto un file di ${20 << 20} byte`);
+  console.log(`   ${said.trim().replaceAll("\n", "\n   ")}`);
+  await bruno.close();
+});
+
 await test("messaggi programmati, promemoria e vocali", async () => {
   const anna = await member("anna");
   const bruno = await member("bruno");

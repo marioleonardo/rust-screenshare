@@ -13,6 +13,7 @@ mod mp4;
 mod pair;
 pub mod receiver;
 pub mod recording;
+mod rtc;
 pub mod sound;
 pub mod source;
 pub mod speech;

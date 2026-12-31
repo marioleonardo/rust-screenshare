@@ -25,6 +25,7 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: sh scripts/web.sh
       - run: cargo build --release --locked -p relay -p fakeoidc --bins --features relay/native
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_LIBS && cargo build --release --locked --example coppia && cp target/release/examples/coppia target/release/
       - run: npm install --no-save playwright && npx playwright install --with-deps chromium
       - run: node crates/web/e2e/e2e.mjs
       - uses: actions/upload-artifact@v4

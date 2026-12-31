@@ -99,8 +99,9 @@ struct Session {
     rank: Rank,
     /// Qualcuno la sta guardando.
     front: bool,
-    /// Sa collegarsi da solo a chi è in chiamata con lui.
+    /// Sa collegarsi da solo a chi è in chiamata con lui; da un browser solo con WebRTC.
     direct: bool,
+    web: bool,
     /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
     shot: Instant,
 }
@@ -1861,9 +1862,10 @@ impl Inner {
             }
             let (Some([a, b]), Some(stun)) = (two, self.stun.clone()) else { continue };
             let token = self.shares[&share].pair.as_ref().unwrap().token.clone();
+            let web = self.sessions[&a].web || self.sessions[&b].web;
             for (me, other, lead) in [(a, b, true), (b, a, false)] {
                 let with = self.sessions[&other].joined[&share].seat;
-                self.send(me, &Tell::Meet { share, token: token.clone(), stun: stun.clone(), lead, with });
+                self.send(me, &Tell::Meet { share, token: token.clone(), stun: stun.clone(), lead, with, web });
             }
         }
     }
@@ -2338,7 +2340,7 @@ impl Team {
     /// Fa entrare chi ha il link di una riunione già iniziata.
     fn guest(
         &self,
-        (name, device): (&str, &str),
+        (name, device, direct): (&str, &str, bool),
         meeting: &str,
         pin: &str,
         tx: Sender<Message>,
@@ -2407,7 +2409,7 @@ impl Team {
             since: 0,
             rank: Rank::Member,
         };
-        let id = self.enter(u, Gadget { code: device, ..Gadget::default() }, Kind::Window, tx);
+        let id = self.enter(u, Gadget { code: device, name: String::new(), web: true, direct }, Kind::Window, tx);
         self.inner.lock().unwrap().call(id, String::new(), Vec::new(), Some(meeting));
         Ok(Way::In(id))
     }
@@ -2611,7 +2613,7 @@ impl Team {
         if u.expires != 0 {
             i.plug(&u, &tag, &gadget);
         }
-        let (device, direct) = (gadget.code, gadget.direct);
+        let (device, direct, web) = (gadget.code, gadget.direct, gadget.web);
         let person = *i.ids.entry((u.org.clone(), u.sub)).or_insert(n);
         let me = Person { id: person, tag, name: u.name };
         let mut same: Vec<u64> =
@@ -2649,6 +2651,7 @@ impl Team {
             rank: u.rank,
             front: false,
             direct,
+            web,
             shot: Instant::now(),
         };
         i.sessions.insert(id, s);
@@ -2666,7 +2669,7 @@ impl Team {
 
 async fn refuse(mut ws: WebSocket, message: String, again: bool) {
     let _ = ws.send(text(&Tell::Error { message, again, cut: false })).await;
-    let _ = ws.send(Message::Close(None)).await;
+    crate::session::farewell(ws).await;
 }
 
 /// Il dispositivo da cui si entra, come si presenta.
@@ -2715,10 +2718,10 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                 let _ = ws.send(text(&Tell::Error { message, again: false, cut: true })).await;
                 return;
             }
-            let gadget = Gadget { code: device, name, web, direct: level >= 5 && !web };
+            let gadget = Gadget { code: device, name, web, direct: level >= 5 };
             (team.enter(User { expires: access.expires, ..user }, gadget, kind, tx), Some(access))
         }
-        Ok(Ask::Guest { version, level: _, name, meeting, pin, device }) => {
+        Ok(Ask::Guest { version, level, name, meeting, pin, device }) => {
             if let Some(m) = differs(version) {
                 return refuse(ws, m.into(), false).await;
             }
@@ -2726,7 +2729,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                 return refuse(ws, "troppi tentativi: aspetta un minuto".into(), true).await;
             }
             let device = if device.is_empty() { secret() } else { device };
-            let mut way = team.guest((&name, &device), &meeting, &pin, tx.clone());
+            let mut way = team.guest((&name, &device, level >= 5), &meeting, &pin, tx.clone());
             if let Ok(Way::Wait(n, room, answer)) = way {
                 // Alla porta non conta più tra chi non si è presentato: ne aspettano pochi per room.
                 drop(pass.take());
@@ -2735,7 +2738,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                     return refuse(ws, "non ti hanno fatto entrare".into(), false).await;
                 }
                 team.inner.lock().unwrap().met.insert((room.1, device.clone()), true);
-                way = team.guest((&name, &device), &meeting, &pin, tx.clone());
+                way = team.guest((&name, &device, level >= 5), &meeting, &pin, tx.clone());
             }
             // Ne resta una sola copia, nella sessione: chi viene mandato via si scollega subito.
             drop(tx);
