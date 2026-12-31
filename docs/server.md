@@ -71,7 +71,7 @@ Serve HTTPS: senza, i browser non permettono né di trasmettere né di decodific
 | `FEDERATION` | `on` permette di collegarsi ai server di altre aziende, vedi [sotto](#altre-aziende). Di base `off`. Vuole `PUBLIC_URL` e `DATA`. |
 | `FEDERATION_PRIVATE` | Solo per prove: accetta anche indirizzi interni e `http://`. |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Cronologia su un archivio S3, vedi sotto. |
-| `TRUST_PROXY` | Solo dietro un proxy: legge l'IP vero degli spettatori. |
+| `TRUST_PROXY` | `on` solo dietro un proxy: legge l'IP vero degli spettatori. |
 | `TLS_CERT`, `TLS_KEY` | HTTPS senza proxy davanti, vedi sotto. |
 | `LISTEN` | Indirizzo, di base `0.0.0.0:7878`. |
 
@@ -95,6 +95,25 @@ net.ipv4.tcp_congestion_control = bbr
 Le code per chi ha una rete lenta le tiene corte il server da sé. Se davanti c'è un proxy, i suoi buffer si aggiungono. Sopra qualche Gbit/s il primo a cedere è il TLS del proxy: a quel punto più relay dietro un bilanciatore, con gli spettatori divisi tra loro.
 
 Da tenere d'occhio, su `/metrics` (solo interno): `relay_viewers`, `relay_bytes_out`, `relay_frames_skipped`. Se i salti crescono per tutti insieme, la banda è finita.
+
+### Una porta sola, anche dietro IIS
+
+Se non si possono aprire altre porte basta quella del sito: video, voce e chat passano tutti da WebSocket. Si perde solo il collegamento diretto tra due computer.
+
+```sh
+PUBLISH_KEY=una-chiave-lunga docker compose -f deploy/prova.yml up -d
+```
+
+Senza Docker: `DIRECT=off TRUST_PROXY=on PUBLISH_KEY=una-chiave-lunga relay`.
+
+Su IIS, che deve già avere il sito in HTTPS:
+
+1. Installa la funzionalità **Protocollo WebSocket** di Windows, poi [URL Rewrite](https://www.iis.net/downloads/microsoft/url-rewrite) e [Application Request Routing](https://www.iis.net/downloads/microsoft/application-request-routing).
+2. In Application Request Routing, **Server Proxy Settings**, spunta **Enable proxy**.
+3. Crea un sito vuoto con il suo indirizzo, metti nella cartella [`deploy/iis/web.config`](../deploy/iis/web.config) e scrivici l'indirizzo del server al posto di `127.0.0.1:7878`.
+4. Apri `https://indirizzo-del-sito/health`: deve rispondere `ok`.
+
+La porta 7878 deve essere raggiungibile solo da IIS, o qualcuno potrebbe fingere di avere un altro indirizzo.
 
 Prova di carico, mentre qualcuno trasmette o da sola:
 
@@ -197,7 +216,7 @@ I ruoli possono avere altri nomi: `OIDC_ADMIN_ROLE` e `OIDC_OWNER_ROLE`.
 
 **In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
 
-Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=false` spegne tutto, anche verso altre aziende, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.
+Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=off` spegne tutto, anche verso altre aziende, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.
 
 Il team vive nella memoria di un solo server: i relay in cascata servono per gli spettatori, non per l'accesso.
 

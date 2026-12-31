@@ -212,10 +212,15 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 
 /// L'indirizzo di chi chiama, ridotto alla sua rete se è IPv6.
 fn caller(app: &App, addr: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    let forwarded = || {
-        headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
-    };
+    let last = || headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?.rsplit(',').next();
+    let forwarded = || address(last()?);
     gate::network(if app.cfg.trust_proxy { forwarded() } else { None }.unwrap_or(addr.ip()))
+}
+
+/// IIS ci mette anche la porta.
+fn address(text: &str) -> Option<IpAddr> {
+    let t = text.trim();
+    t.parse().ok().or_else(|| Some(t.parse::<SocketAddr>().ok()?.ip()))
 }
 
 /// `null` se questo server non ha un team.
@@ -377,9 +382,12 @@ pub async fn serve(listener: TcpListener, cfg: Config, stop: impl Future<Output 
     if cfg.direct && cfg.stun.is_empty() {
         // Con due porte si capisce anche che tipo di router c'è di là.
         for port in [at.port(), at.port().saturating_add(1)] {
-            if let Ok(s) = tokio::net::UdpSocket::bind((at.ip(), port)).await {
-                udp.push(s);
-                cfg.stun.push(format!(":{port}"));
+            match tokio::net::UdpSocket::bind((at.ip(), port)).await {
+                Ok(s) => {
+                    udp.push(s);
+                    cfg.stun.push(format!(":{port}"));
+                }
+                Err(e) => eprintln!("Porta UDP {port} non disponibile: {e}"),
             }
         }
     }
@@ -423,5 +431,18 @@ async fn answer(udp: tokio::net::UdpSocket) {
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn legge_l_indirizzo_anche_con_la_porta() {
+        let read = |t| super::address(t).map(|a| a.to_string());
+        assert_eq!(read(" 203.0.113.7").as_deref(), Some("203.0.113.7"));
+        assert_eq!(read("203.0.113.7:50123").as_deref(), Some("203.0.113.7"));
+        assert_eq!(read("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(read("[2001:db8::1]:50123").as_deref(), Some("2001:db8::1"));
+        assert_eq!(read("boh"), None);
     }
 }
