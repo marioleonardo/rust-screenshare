@@ -19,12 +19,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 /// Identificativo, nome, organizzazione, ruolo.
-pub const PEOPLE: [(&str, &str, &str, &str); 5] = [
+pub const PEOPLE: [(&str, &str, &str, &str); 6] = [
     ("anna", "Anna Prova", "org-1", "schermo"),
     ("bruno", "Bruno Prova", "org-1", "schermo"),
     ("carla", "Carla Prova", "org-1", "altro"),
     ("elena", "Elena Prova", "org-1", "schermo"),
     ("dario", "Dario Prova", "org-2", "schermo"),
+    ("fabio", "Fabio Prova", "org-2", "schermo"),
 ];
 
 type Map = HashMap<String, String>;

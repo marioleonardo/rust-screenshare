@@ -2,6 +2,8 @@
 //! Il video non passa di qui: una trasmissione del team è una stanza con nome e PIN casuali,
 //! che il server rivela solo a chi può vederla.
 
+pub(crate) mod fed;
+
 use crate::admin::{Admin, Change};
 use crate::apps::Apps;
 use crate::files::Files;
@@ -135,6 +137,9 @@ struct Home {
     devices: Vec<Plugged>,
     #[serde(default)]
     cut: Vec<Cut>,
+    /// La prima metà del suo indirizzo per le altre aziende.
+    #[serde(default)]
+    handle: String,
 }
 
 /// Un computer o un browser di una persona. `id` è il nome della sua casella.
@@ -195,6 +200,8 @@ struct Saved {
     circles: Vec<Circle>,
     #[serde(default)]
     later: Vec<Pending>,
+    #[serde(default)]
+    fed: fed::Fed,
 }
 
 /// Il PIN personale per il video, uno per computer.
@@ -277,6 +284,8 @@ struct Inner {
     meetings: Vec<Planned>,
     circles: Vec<Circle>,
     later: Vec<Pending>,
+    /// Altre aziende.
+    fed: fed::Fed,
     rules: Rules,
     due: HashMap<(String, String), Due>,
     knocks: Vec<Waiter>,
@@ -300,6 +309,7 @@ pub struct Team {
     mail: Option<Arc<Mail>>,
     pusher: Option<Pusher>,
     admin: Option<Admin>,
+    mind: Option<fed::Mind>,
     past: Option<Arc<Past>>,
     data: Option<PathBuf>,
     pub(crate) apps: Apps,
@@ -861,6 +871,7 @@ impl Inner {
             meetings: self.meetings.clone(),
             circles: self.circles.clone(),
             later: self.later.clone(),
+            fed: self.fed.clone(),
         }
     }
 
@@ -879,7 +890,9 @@ impl Inner {
             }
             p => {
                 let two: Vec<_> = all.filter(|h| h.tag == p || h.tag == me).collect();
-                two.iter().any(|h| h.tag == p).then_some(two)?
+                // Di chi è fuori qui non c'è una casella: resta l'altro dei due.
+                (two.iter().any(|h| h.tag == p) && two.iter().any(|h| h.tag == me) || self.fed.knows(org, me, p))
+                    .then_some(two)?
             }
         })
     }
@@ -900,7 +913,7 @@ impl Inner {
     fn sealed(&self, org: &str, me: &str, to: &str, readers: &[&Home]) -> bool {
         let open = to == EVERYONE || self.circle(org, me, to).is_some_and(|c| c.group.members.is_empty());
         let rule = if open && self.rules.seal == Rule::Choice { Rule::Off } else { self.rules.seal };
-        Self::wanted(rule, Wishes::seals, me, to, readers)
+        Self::wanted(rule, Wishes::seals, me, to, readers) || self.fed.sealed(me, to)
     }
 
     fn office(&self, s: &Session, homes: &HashMap<(&str, &str), &Home>) -> Office {
@@ -927,6 +940,8 @@ impl Inner {
             look(&g.id, &inside);
         }
         team.iter().filter(|h| h.tag != me).for_each(|h| look(&h.tag, &[mine, h]));
+        let outside = self.fed.outside(&s.org, me);
+        outside.iter().for_each(|o| look(&o.card.tag, &[mine]));
         Office {
             rules: self.rules,
             mine: mine.wishes.clone(),
@@ -938,6 +953,9 @@ impl Inner {
             email: s.email.is_some(),
             admin: self.desk && s.rank > Rank::Member,
             devices: self.devices(s, mine),
+            address: self.fed.address(mine),
+            outside,
+            links: (s.rank > Rank::Member).then(|| self.fed.links(&s.org)).flatten(),
         }
     }
 
@@ -1235,16 +1253,18 @@ impl Inner {
     fn typing(&mut self, id: u64, to: &str) {
         let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
         let me = s.me.tag.clone();
+        let org = s.org.clone();
         let Some(readers) = self.readers(&s.org, &me, to) else { return };
         let tags: HashSet<&str> = readers.iter().map(|h| h.tag.as_str()).filter(|t| *t != me).collect();
         let with = if to == EVERYONE || is_group(to) { to.to_string() } else { me.clone() };
-        let m = text(&Tell::Typing { with, by: Contact { tag: me, name: s.me.name.clone() } });
+        let m = text(&Tell::Typing { with, by: Contact { tag: me.clone(), name: s.me.name.clone() } });
         for o in self.sessions.values().filter(|o| o.org == s.org && o.kind == Kind::Window && o.chat.is_some()) {
             // Se la coda è piena non importa: non è un messaggio.
             if tags.contains(o.me.tag.as_str()) && o.tx.capacity() > QUEUE / 2 {
                 let _ = o.tx.try_send(m.clone());
             }
         }
+        self.typing_out(&org, &me, to);
     }
 
     /// Chi ha chiesto un avviso per posta e adesso non c'è.
@@ -1607,6 +1627,7 @@ impl Inner {
         let owner = |share: &u32| self.shares.get(share).is_some_and(|l| l.owned(s));
         match ask {
             Ask::Hello { .. } => {}
+            Ask::Bond { tag, yes } => self.bond(id, &tag, yes),
             Ask::Rename { device, name } => self.rename(id, &device, &name),
             Ask::Unplug { device } => self.unplug(id, &device),
             Ask::Push { push } => self.subscribe(id, push),
@@ -1980,13 +2001,9 @@ impl Inner {
 }
 
 impl Team {
-    pub fn new(cfg: &crate::Config) -> Self {
-        let verifier = cfg.oidc.clone().map(|o| Arc::new(Verifier::new(o)));
-        let mail = cfg.smtp.as_ref().and_then(|s| {
-            Mail::new(&s.url.0, &s.from, &s.server).map_err(|e| eprintln!("inviti per posta spenti: {e}")).ok()
-        });
+    fn read(cfg: &crate::Config) -> Saved {
         let read = cfg.data.as_ref().and_then(|d| std::fs::read(d.join("team.json")).ok());
-        let saved: Saved = match read.map(|b| serde_json::from_slice(&b)) {
+        match read.map(|b| serde_json::from_slice(&b)) {
             Some(Ok(s)) => s,
             None => Saved::default(),
             Some(Err(e)) => {
@@ -1996,7 +2013,16 @@ impl Team {
                 let _ = std::fs::rename(d.join("team.json"), d.join("team.json.rovinato"));
                 Saved::default()
             }
-        };
+        }
+    }
+
+    pub fn new(cfg: &crate::Config) -> Self {
+        let mut saved = Self::read(cfg);
+        let mind = fed::Mind::new(cfg, &mut saved.fed);
+        let verifier = cfg.oidc.clone().map(|o| Arc::new(Verifier::new(o)));
+        let mail = cfg.smtp.as_ref().and_then(|s| {
+            Mail::new(&s.url.0, &s.from, &s.server).map_err(|e| eprintln!("inviti per posta spenti: {e}")).ok()
+        });
         let past = if cfg.oidc.is_some() && cfg.history != Rule::Off { Past::new(cfg) } else { None };
         let rules = Rules {
             history: if past.is_some() { cfg.history } else { Rule::Off },
@@ -2018,6 +2044,7 @@ impl Team {
             files: Files::new(cfg.data.as_ref(), cfg.max_file),
             mail: mail.map(Arc::new),
             pusher: cfg.oidc.as_ref().and_then(|_| Pusher::new(cfg.data.as_deref(), cfg.push.clone())),
+            mind,
             admin: admin.map(|(o, z)| Admin::new(o, z.clone(), cfg.data.as_ref())),
             data: cfg.data.clone(),
             apps: Apps::new(cfg),
@@ -2028,6 +2055,7 @@ impl Team {
                 meetings: saved.meetings,
                 circles: saved.circles,
                 later: saved.later,
+                fed: saved.fed,
                 rules,
                 stun: cfg.direct.then(|| cfg.stun.clone()),
                 minute: cfg.minute,
@@ -2162,6 +2190,7 @@ impl Team {
         let push = self.pusher.as_ref().map(|p| p.public.clone()).unwrap_or_default();
         let ready =
             Tell::Ready { boot: self.boot.clone(), pass, max_file: self.files.max, mail: self.mail.is_some(), push };
+        i.baptize(&org, &me.tag);
         i.refresh();
         drop(i);
         if new {
@@ -2260,6 +2289,12 @@ impl Team {
         if !quiet {
             i.touch(org, to)?;
         }
+        let out = i.exit(org, me, to, body)?;
+        if let (Some(o), Some(f)) = (&out, body.file()) {
+            if self.files.size(f).is_some_and(|s| s > o.max) {
+                return Err(format!("l'altra azienda accetta file fino a {} MB", o.max >> 20));
+            }
+        }
         let readers = i.readers(org, me, to).ok_or(gone)?;
         let locked = matches!(body, Body::Sealed(_));
         if locked && i.rules.seal == Rule::Off {
@@ -2280,14 +2315,16 @@ impl Team {
         }
         boxes.remove(own);
         let boxes: Vec<String> = boxes.into_iter().collect();
+        let mut hold = boxes.clone();
+        hold.extend(out.iter().map(|o| o.queue.clone()));
         let file = match body.file() {
-            Some(f) if !self.files.hold(f, own, &boxes) => return Err("il file non è arrivato al server".into()),
+            Some(f) if !self.files.hold(f, own, &hold) => return Err("il file non è arrivato al server".into()),
             Some(f) => self.files.path(f).map(|p| (short_hash(org), f.to_string(), p)),
             None => None,
         };
         i.remind(org, &said.from, to, body);
         i.bell(org, &said);
-        Ok(Letter { said, boxes, kept, file })
+        Ok(Letter { said, boxes, kept, file, out })
     }
 
     /// La casella di chi ha questo PIN personale, per i file.
@@ -2616,6 +2653,9 @@ impl Team {
             i.homes.retain(|h| !hit(&h.org, &h.tag));
             i.later.retain(|l| !hit(&l.org, &l.said.from.tag));
             if let Some(t) = &gone.1 {
+                i.fed.forget(gone.0, t);
+            }
+            if let Some(t) = &gone.1 {
                 i.inherit(gone.0, t, (by.0 == gone.0).then_some(by.1));
             }
         }
@@ -2911,6 +2951,15 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                             let r = team.admin(a, act).await;
                             if !matches!(timeout(Duration::from_secs(10), sink.send(text(&r))).await, Ok(Ok(()))) { break }
                         }
+                        Ok(Ask::Find { address }) => {
+                            let r = team.find(id, &address).await;
+                            if !matches!(timeout(Duration::from_secs(10), sink.send(text(&r))).await, Ok(Ok(()))) { break }
+                        }
+                        Ok(Ask::Deal { deal }) => {
+                            let Some(a) = &access else { continue };
+                            let message = team.deal(id, a, deal).await;
+                            team.inner.lock().unwrap().notice(id, &message);
+                        }
                         Ok(Ask::Purge { with }) => {
                             let message = match team.purge(id, &with).await {
                                 Ok(()) => "Conversazione cancellata dal server.".into(),
@@ -2996,6 +3045,8 @@ struct Letter {
     /// Con che nome si conserva, se si conserva.
     kept: Option<String>,
     file: Option<(String, String, PathBuf)>,
+    /// Va anche a un'altra azienda.
+    out: Option<fed::Exit>,
 }
 
 /// L'ora in quel fuso. None se il fuso non esiste.
@@ -3085,7 +3136,7 @@ async fn deliver(team: &Arc<Team>, id: u64, said: &str, to: String, body: Body) 
 }
 
 async fn post(team: &Arc<Team>, l: Letter) -> Result<Tell, String> {
-    let Letter { said: s, boxes, kept, file } = l;
+    let Letter { said: s, boxes, kept, file, out } = l;
     let keep = kept.zip(team.past.clone());
     if let (Some((_, past)), Some((org, id, path))) = (&keep, &file) {
         // Prima di consegnarlo: appena lo hanno tutti, l'originale sparisce.
@@ -3094,6 +3145,9 @@ async fn post(team: &Arc<Team>, l: Letter) -> Result<Tell, String> {
     let data = json(&s);
     for b in boxes {
         team.post.put(&b, &data).await?;
+    }
+    if let Some(o) = &out {
+        team.dispatch(o, &s).await?;
     }
     let sent = Tell::Sent { id: s.id.clone(), at: s.at };
     if let Some((conv, past)) = keep {

@@ -2,6 +2,7 @@
 //! Passano da `/team`, separati dal video: un frame grosso non deve far aspettare la voce.
 
 use crate::admin::{Act, Desk};
+use crate::ally::Deal;
 use crate::board::Op;
 use crate::chat::{Body, Call, Card, Contact, Group, Knock, Meeting, Office, Said, Seat, Status, Wishes};
 use crate::proto::Shape;
@@ -11,7 +12,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
 /// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
-pub const LEVEL: u32 = 6;
+pub const LEVEL: u32 = 7;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -22,7 +23,6 @@ const CAMERA: u8 = 3;
 const HEADER: usize = 12;
 /// Un'immagine di webcam. Sono foto intere: se una si perde non importa, e la voce passa prima.
 pub const MAX_CAMERA: usize = 48 * 1024;
-/// Quante webcam insieme in una chiamata.
 /// Le faccine che si mandano in chiamata.
 pub const CHEERS: [&str; 6] = ["👍", "👏", "❤", "😂", "😮", "🎉"];
 /// Per quanti millisecondi si vedono.
@@ -31,6 +31,7 @@ pub const CHEER_MS: u64 = 4000;
 pub const CAPTION_MS: u64 = 7000;
 /// Quanto può essere lunga una frase dei sottotitoli.
 pub const MAX_CAPTION: usize = 600;
+/// Quante webcam insieme in una chiamata.
 pub const MAX_CAMERAS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +269,19 @@ pub enum Ask {
     /// Solo per gli amministratori.
     Admin {
         act: Act,
+    },
+    /// Cerca una persona di un'altra azienda, con l'indirizzo completo.
+    Find {
+        address: String,
+    },
+    /// Accetta di parlare con una persona di un'altra azienda, o la blocca.
+    Bond {
+        tag: String,
+        yes: bool,
+    },
+    /// Collega o scollega un'altra azienda. Solo per gli amministratori.
+    Deal {
+        deal: Deal,
     },
     /// "Vuoi parlare?": l'altro decide se aprire il suo microfono.
     AskVoice {
@@ -511,6 +525,10 @@ pub enum Tell {
         desk: Option<Box<Desk>>,
         message: String,
         ok: bool,
+    },
+    /// Trovata: ora le si può scrivere.
+    Found {
+        tag: String,
     },
     /// Qualcosa non si può fare.
     Notice {

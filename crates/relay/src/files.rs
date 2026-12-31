@@ -98,6 +98,14 @@ impl Files {
     }
 
     pub async fn put(&self, from: &str, body: Body) -> Result<String, String> {
+        self.put_as(format!("{:032x}", rand::random::<u128>()), from, body).await
+    }
+
+    /// Con un nome già scelto, da un altro server. Se c'è già, resta quello.
+    pub async fn put_as(&self, id: String, from: &str, body: Body) -> Result<String, String> {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("file non valido".into());
+        }
         self.sweep();
         let full =
             || self.all.lock().unwrap().values().map(|e| e.size).sum::<u64>() + self.coming.load(Relaxed) > self.total;
@@ -108,11 +116,11 @@ impl Files {
             "il server non riesce a salvare il file".to_string()
         };
         tokio::fs::create_dir_all(&self.dir).await.map_err(io)?;
-        let id = format!("{:032x}", rand::random::<u128>());
         let path = self.dir.join(&id);
         let mut body = body.into_data_stream();
+        // Se c'è già non è nostro: non va toccato.
+        let mut f = tokio::fs::File::create_new(&path).await.map_err(io)?;
         let r = async {
-            let mut f = tokio::fs::File::create_new(&path).await.map_err(io)?;
             while let Some(b) = body.next().await {
                 let b = b.map_err(|_| "invio interrotto")?;
                 mine.add(b.len() as u64);
@@ -158,6 +166,14 @@ impl Files {
         e.to.extend(to.iter().cloned());
         let _ = std::fs::write(self.dir.join(format!("{id}.json")), serde_json::to_vec(e).unwrap());
         true
+    }
+
+    pub fn sent_by(&self, id: &str, from: &str) -> bool {
+        self.all.lock().unwrap().get(id).is_some_and(|e| e.from == from)
+    }
+
+    pub fn size(&self, id: &str) -> Option<u64> {
+        self.all.lock().unwrap().get(id).map(|e| e.size)
     }
 
     pub fn got(&self, id: &str, by: &str) {

@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
+use video::ally::*;
 use video::board::{Op, Stroke};
 use video::chat::*;
 use video::team::*;
@@ -51,6 +52,8 @@ async fn server(cfg: Config) -> Server {
 
 struct One {
     ws: Socket,
+    /// L'ultimo arrivato.
+    now: Option<Office>,
     tag: String,
     pass: String,
 }
@@ -75,7 +78,7 @@ impl One {
             web: false,
         };
         ws.send(Message::text(json(&hello))).await.unwrap();
-        let mut one = One { ws, tag: String::new(), pass: String::new() };
+        let mut one = One { ws, now: None, tag: String::new(), pass: String::new() };
         one.tag = one.hear(|t| if let Tell::Welcome { me, .. } = t { Some(me.tag) } else { None }).await;
         one.ask(Ask::Inbox { keeps }).await;
         one.pass = one.hear(|t| if let Tell::Ready { pass, .. } = t { Some(pass) } else { None }).await;
@@ -87,16 +90,23 @@ impl One {
     }
 
     async fn hear<T>(&mut self, f: impl Fn(Tell) -> Option<T>) -> T {
+        let mut last = Vec::new();
         let find = async {
             loop {
                 if let Message::Text(t) = self.ws.next().await.expect("chiuso").unwrap() {
-                    if let Some(v) = f(parse(&t).unwrap()) {
+                    last.push(t.to_string());
+                    let t: Tell = parse(&t).unwrap();
+                    if let Tell::Office { office } = &t {
+                        self.now = Some(*office.clone());
+                    }
+                    if let Some(v) = f(t) {
                         return v;
                     }
                 }
             }
         };
-        timeout(Duration::from_secs(10), find).await.expect("messaggio mai arrivato")
+        let r = timeout(Duration::from_secs(10), find).await;
+        r.unwrap_or_else(|_| panic!("messaggio mai arrivato, ma questi sì: {last:#?}"))
     }
 
     async fn office(&mut self, f: impl Fn(&Office) -> bool) -> Office {
@@ -680,7 +690,7 @@ async fn knock(s: &Server, name: &str, code: &str) -> One {
         device: name.into(),
     };
     ws.send(Message::text(json(&ask))).await.unwrap();
-    One { ws, tag: String::new(), pass: String::new() }
+    One { ws, now: None, tag: String::new(), pass: String::new() }
 }
 
 impl One {
@@ -1162,4 +1172,235 @@ async fn quando_sono_occupati() {
     assert_eq!(anna.hear(busy).await, [at(0, 9, 10)], "quella di Bruno non è di Anna");
     anna.ask(ask(&[&b], start + day, &all[1].id)).await;
     assert_eq!(anna.hear(busy).await, [at(0, 9, 10)]);
+}
+
+async fn company(name: &str, f: impl FnOnce(&mut Config)) -> Server {
+    let fake = Fake::start(0).await;
+    let oidc = Oidc {
+        issuer: fake.issuer.clone(),
+        client_id: "app".into(),
+        web_client_id: "web".into(),
+        ..Default::default()
+    };
+    for who in ["anna", "dario"] {
+        fake.store.lock().unwrap().person(who).unwrap().roles = vec!["schermo".into(), "admin".into()];
+    }
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let (stop, end) = oneshot::channel();
+    let mut cfg = Config {
+        oidc: Some(oidc),
+        data: Some(folder(name)),
+        federation: Some(format!("http://{addr}")),
+        federation_private: true,
+        ..Config::default()
+    };
+    f(&mut cfg);
+    tokio::spawn(relay::serve(l, cfg.clone(), async { drop(end.await) }));
+    Server { addr, fake, cfg, stop }
+}
+
+impl One {
+    /// Com'è adesso, o appena diventa così.
+    async fn state(&mut self, f: impl Fn(&Office) -> bool) -> Office {
+        match self.now.take().filter(|o| f(o)) {
+            Some(o) => {
+                self.now = Some(o.clone());
+                o
+            }
+            None => self.office(f).await,
+        }
+    }
+
+    async fn deal(&mut self, deal: Deal) -> String {
+        self.ask(Ask::Deal { deal }).await;
+        self.notice().await
+    }
+
+    async fn find(&mut self, address: &str) -> Result<String, String> {
+        self.ask(Ask::Find { address: address.into() }).await;
+        self.hear(|t| match t {
+            Tell::Found { tag } => Some(Ok(tag)),
+            Tell::Notice { message } => Some(Err(message)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn outside(&mut self, f: impl Fn(&Outside) -> bool) -> Outside {
+        self.state(|o| o.outside.iter().any(&f)).await.outside.into_iter().find(f).unwrap()
+    }
+
+    async fn unsent(&mut self) -> String {
+        self.hear(|t| if let Tell::Unsent { message, .. } = t { Some(message) } else { None }).await
+    }
+}
+
+fn add(s: &Server, name: &str) -> Deal {
+    Deal::Add { host: format!("http://{}", s.addr), name: name.into() }
+}
+
+async fn linked(o: &mut One, on: bool) -> Office {
+    o.state(|o| o.links.as_ref().is_some_and(|l| l.all.iter().any(|l| l.on == on))).await
+}
+
+#[tokio::test]
+async fn due_aziende_si_parlano_solo_se_lo_vogliono_tutte_e_due() {
+    let a = company("fed-a", |c| c.history = Rule::Choice).await;
+    let b = company("fed-b", |c| c.max_file = 1 << 20).await;
+    let mut anna = One::enter(&a, "anna", true).await;
+    let mut dario = One::enter(&b, "dario", true).await;
+    let mut fabio = One::enter(&b, "fabio", true).await;
+    assert!(fabio.deal(add(&a, "Alfa")).await.contains("solo chi amministra"));
+
+    // Una sola parte non basta, e l'altra non viene nemmeno a saperlo.
+    assert!(anna.deal(add(&b, "Beta")).await.contains("anche loro"));
+    let l = anna.state(|o| o.links.as_ref().is_some_and(|l| l.all.iter().any(|l| l.why.contains("aspettiamo")))).await;
+    assert_eq!(l.links.unwrap().all[0].name, "Beta");
+    let theirs = format!("fabio.prova@{}", b.addr);
+    assert!(anna.find(&theirs).await.unwrap_err().contains("non è collegata"));
+    assert!(dario.deal(add(&a, "Alfa")).await.contains("anche loro"));
+    linked(&mut dario, true).await;
+    linked(&mut anna, true).await;
+    let o = fabio.state(|o| !o.address.is_empty()).await;
+    assert_eq!((o.address.as_str(), o.links), (theirs.as_str(), None));
+
+    // Si cerca solo con l'indirizzo completo.
+    for no in ["fabio", "fabio.prova", &format!("fabio@{}", b.addr), &format!("nessuno@{}", b.addr)] {
+        anna.find(no).await.unwrap_err();
+    }
+    let bt = anna.find(&theirs).await.unwrap();
+    assert_eq!(bt, fabio.tag);
+    let x = anna.outside(|_| true).await;
+    assert_eq!((x.name.as_str(), x.bond, x.online), ("Fabio Prova (Beta)", Bond::Asked, false));
+
+    // Tre messaggi, poi si aspetta. Chi riceve decide.
+    for n in 0..3 {
+        anna.say(&format!("m{n}"), &bt, Body::text("buongiorno")).await.unwrap();
+    }
+    assert!(anna.say("m3", &bt, Body::text("ci sei?")).await.unwrap_err().contains("accettato"));
+    let first = fabio.letter().await;
+    assert_eq!((first.id.as_str(), &first.from.tag, first.with(&fabio.tag)), ("m0", &anna.tag, anna.tag.as_str()));
+    assert!(first.from.name.ends_with("(Alfa)"), "{}", first.from.name);
+    let x = fabio.outside(|o| o.bond == Bond::Asking).await;
+    assert!(!x.online && x.address.ends_with(&a.addr));
+    let seen = Body::Seen { ids: vec!["m0".into()], read: true };
+    fabio.say("s", &anna.tag, seen.clone()).await.unwrap_err();
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    let x = anna.outside(|o| o.bond == Bond::Open && o.online).await;
+    assert_eq!(x.card.note, "");
+    fabio.outside(|o| o.bond == Bond::Open && o.online).await;
+
+    // Ora ci si scrive, si vede chi scrive e come sta, e le ricevute arrivano.
+    fabio.say("r", &anna.tag, Body::text("eccomi")).await.unwrap();
+    assert_eq!(anna.letter().await.id, "r");
+    fabio.say("s2", &anna.tag, seen.clone()).await.unwrap();
+    assert_eq!(anna.letter().await.body, seen);
+    fabio.ask(Ask::Typing { to: anna.tag.clone() }).await;
+    anna.hear(|t| matches!(t, Tell::Typing { with, .. } if with == bt).then_some(())).await;
+    fabio.ask(Ask::Status { status: Status::Busy, note: "dal medico".into() }).await;
+    let x = anna.outside(|o| o.card.status == Status::Busy).await;
+    assert_eq!(x.card.note, "", "la nota resta in casa");
+
+    // Un allegato. Quello troppo grande per loro si ferma subito.
+    let web = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pass = anna.pass.clone();
+    let put = async |data: Vec<u8>| {
+        let r = web.post(format!("http://{}/team/file", a.addr)).bearer_auth(&pass).body(data);
+        r.send().await.unwrap().text().await.unwrap()
+    };
+    let body = |file: &str| Body::File { name: "a".into(), size: 4, file: file.into(), key: None, voice: None };
+    let (small, large) = (put(b"foto".to_vec()).await, put(vec![0; 2 << 20]).await);
+    assert!(anna.say("f0", &bt, body(&large)).await.unwrap_err().contains("fino a 1 MB"));
+    anna.say("f", &bt, body(&small)).await.unwrap();
+    while fabio.letter().await.id != "f" {}
+    let r = web.get(format!("http://{}/team/file/{small}", b.addr)).bearer_auth(&fabio.pass).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), "foto");
+
+    // Ogni server tiene la sua copia, se da lui è accesa.
+    anna.ask(wishes(|w| w.keep = vec![bt.clone()])).await;
+    anna.state(|o| o.kept == [bt.clone()]).await;
+    anna.say("k", &bt, Body::text("da ricordare")).await.unwrap();
+    assert_eq!(anna.past(&bt).await, ["k"]);
+    assert_ne!(fabio.past(&anna.tag).await, ["k"]);
+
+    // Basta che la cifratura la voglia uno dei due.
+    fabio.ask(wishes(|w| w.seal = vec![anna.tag.clone()])).await;
+    anna.state(|o| o.sealed == [bt.clone()]).await;
+    assert!(anna.say("c", &bt, Body::text("in chiaro")).await.unwrap_err().contains("cifrata"));
+    fabio.ask(wishes(|_| ())).await;
+    anna.state(|o| o.sealed.is_empty()).await;
+
+    // Chi amministra decide chi può.
+    dario.deal(Deal::Allow { only: Some(vec![dario.tag.clone()]), files: true }).await;
+    fabio.state(|o| o.address.is_empty() && o.outside[0].bond == Bond::Cut).await;
+    assert!(fabio.say("no", &anna.tag, Body::text("?")).await.unwrap_err().contains("amministra"));
+    anna.outside(|o| !o.online).await;
+    anna.say("no", &bt, Body::text("?")).await.unwrap();
+    assert!(anna.unsent().await.contains("non c'è più"));
+    dario.deal(Deal::Allow { only: None, files: false }).await;
+    anna.outside(|o| o.online).await;
+    let small = put(b"foto".to_vec()).await;
+    anna.say("f2", &bt, body(&small)).await.unwrap();
+    assert!(anna.unsent().await.contains("non lo accetta"));
+
+    // Bloccato: non arriva più nulla, e chi scrive non lo sa.
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: false }).await;
+    fabio.outside(|o| o.bond == Bond::Blocked && !o.online).await;
+    anna.outside(|o| o.bond == Bond::Open && !o.online).await;
+    anna.say("b1", &bt, Body::text("ehi")).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    anna.outside(|o| o.online).await;
+    anna.say("b2", &bt, Body::text("ci sei")).await.unwrap();
+    let mut got = Vec::new();
+    while got.last().is_none_or(|l| l != "b2") {
+        got.push(fabio.letter().await.id);
+    }
+    assert!(!got.contains(&"b1".to_string()), "{got:?}");
+
+    // Una delle due interrompe: subito, per tutte e due.
+    dario.deal(Deal::Remove { host: a.addr.clone() }).await;
+    linked(&mut anna, false).await;
+    assert!(anna.say("z", &bt, Body::text("?")).await.unwrap_err().contains("non sono collegate"));
+    assert!(fabio.say("z", &anna.tag, Body::text("?")).await.unwrap_err().contains("non sono più collegate"));
+    for s in [a, b] {
+        std::fs::remove_dir_all(s.cfg.data.unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn se_l_altra_azienda_e_spenta_i_messaggi_aspettano() {
+    let a = company("fed-c", |_| ()).await;
+    let b = company("fed-d", |c| c.encryption = Rule::On).await;
+    let mut anna = One::enter(&a, "anna", true).await;
+    let mut dario = One::enter(&b, "dario", true).await;
+    anna.deal(add(&b, "Beta")).await;
+    dario.deal(add(&a, "Alfa")).await;
+    linked(&mut anna, true).await;
+    linked(&mut dario, true).await;
+    let address = dario.state(|o| !o.address.is_empty()).await.address;
+    let dt = anna.find(&address).await.unwrap();
+    // Di là la cifratura è obbligata: vale anche qui.
+    anna.state(|o| o.sealed == [dt.clone()]).await;
+    assert!(anna.say("1", &dt, Body::text("in chiaro")).await.unwrap_err().contains("cifrata"));
+    let sealed = |id: &str| {
+        let s = Sealed { to: vec![(dt.clone(), id.into())], letter: true, ..Sealed::default() };
+        Body::Sealed(s)
+    };
+    drop(b.stop);
+    sleep(Duration::from_millis(500)).await;
+    anna.say("2", &dt, sealed("2")).await.unwrap();
+    linked(&mut anna, false).await;
+    // Torna, sulla stessa porta e con la stessa chiave.
+    let l = TcpListener::bind(&b.addr).await.unwrap();
+    let (_stop, end) = oneshot::channel::<()>();
+    tokio::spawn(relay::serve(l, b.cfg.clone(), async { drop(end.await) }));
+    let b2 = Server { addr: b.addr.clone(), fake: b.fake.clone(), cfg: b.cfg.clone(), stop: oneshot::channel().0 };
+    let mut dario = One::enter(&b2, "dario", true).await;
+    let l = dario.letter().await;
+    assert_eq!((l.id.as_str(), l.body), ("2", sealed("2")));
+    for s in [a.cfg, b.cfg] {
+        std::fs::remove_dir_all(s.data.unwrap()).unwrap();
+    }
 }

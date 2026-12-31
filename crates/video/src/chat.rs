@@ -435,6 +435,11 @@ pub struct Office {
     pub admin: bool,
     /// I miei computer e browser, dall'ultimo usato.
     pub devices: Vec<Device>,
+    /// Il mio indirizzo per le altre aziende; vuoto se non posso parlarci.
+    pub address: String,
+    pub outside: Vec<crate::ally::Outside>,
+    /// Solo se le posso gestire.
+    pub links: Option<crate::ally::Links>,
 }
 
 /// Da dove entra una persona.

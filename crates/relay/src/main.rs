@@ -90,6 +90,13 @@ async fn main() -> std::io::Result<()> {
         days: var("HISTORY_DAYS").unwrap_or(base.days),
         encryption: var("ENCRYPTION").unwrap_or_default(),
         guests: switch("GUESTS").unwrap_or(false),
+        federation: switch("FEDERATION").unwrap_or(false).then(|| {
+            var("PUBLIC_URL").unwrap_or_else(|| {
+                eprintln!("FEDERATION richiede PUBLIC_URL, l'indirizzo https di questo server");
+                std::process::exit(2);
+            })
+        }),
+        federation_private: switch("FEDERATION_PRIVATE").unwrap_or(false),
         s3: var::<String>("S3_ENDPOINT").map(|endpoint| {
             let (Some(bucket), Some(key), Some(secret)) =
                 (var("S3_BUCKET"), var("S3_ACCESS_KEY"), var("S3_SECRET_KEY"))
