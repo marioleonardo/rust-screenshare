@@ -53,6 +53,8 @@ struct Audio {
     mic: Option<Mic>,
     /// Il messaggio vocale che si sta registrando.
     memo: Option<Mic>,
+    /// L'audio del computer che si sta trasmettendo.
+    share: Option<Mic>,
     packets: Vec<Vec<u8>>,
     /// Cambia a ogni apertura o chiusura: un permesso arrivato tardi non apre nulla.
     turn: u32,
@@ -182,10 +184,10 @@ pub fn silence() {
         for s in a.speakers.values() {
             let _ = s.dec.close();
         }
-        let (memo, packets) = (a.memo.take(), std::mem::take(&mut a.packets));
-        // Un messaggio vocale a metà continua.
-        let ctx = a.ctx.take().filter(|c| memo.is_some() || c.close().is_err());
-        *a = Audio { turn: a.turn + 1, ctx, memo, packets, ..Audio::default() };
+        let (memo, share, packets) = (a.memo.take(), a.share.take(), std::mem::take(&mut a.packets));
+        // Un messaggio vocale a metà continua, e anche l'audio che si trasmette.
+        let ctx = a.ctx.take().filter(|c| memo.is_some() || share.is_some() || c.close().is_err());
+        *a = Audio { turn: a.turn + 1, ctx, memo, share, packets, ..Audio::default() };
     });
 }
 
@@ -218,9 +220,25 @@ pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
     });
 }
 
+/// Trasmette l'audio del computer, stereo.
+pub fn share(stream: MediaStream, send: impl Fn(Vec<u8>) + 'static) {
+    spawn_local(async move {
+        let live = stream.clone();
+        if let Ok(m) = tap(stream, 2, 96_000, false, send).await {
+            // Se intanto si è smesso di trasmettere, si chiude da solo.
+            if live.active() {
+                AUDIO.with_borrow_mut(|a| a.share = Some(m));
+            }
+        }
+    });
+}
+
+pub fn unshare() {
+    drop(AUDIO.with_borrow_mut(|a| a.share.take()));
+}
+
 /// Con `gate` nelle pause non parte nulla.
 async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsValue> {
-    let ctx = AUDIO.with_borrow_mut(context)?;
     let ask = MediaStreamConstraints::new();
     let audio = js_sys::Object::new();
     let s = crate::setup::sound();
@@ -230,9 +248,21 @@ async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsVal
     ask.set_audio(&audio);
     let media = window().navigator().media_devices()?;
     let stream: MediaStream = JsFuture::from(media.get_user_media_with_constraints(&ask)?).await?.unchecked_into();
+    tap(stream, 1, 24_000, gate, send).await
+}
+
+async fn tap(
+    stream: MediaStream,
+    channels: u32,
+    bitrate: u32,
+    gate: bool,
+    send: impl Fn(Vec<u8>) + 'static,
+) -> Result<Mic, JsValue> {
+    let ctx = AUDIO.with_borrow_mut(context)?;
+    let block = SAMPLES * channels as usize;
     // I campioni escono dal thread audio a blocchi di 20 ms.
     let code = format!(
-        "registerProcessor('mic',class extends AudioWorkletProcessor{{constructor(){{super();this.b=new Float32Array({SAMPLES});this.n=0;this.port.onmessage=()=>this.end=1}}process(i){{const c=i[0][0];if(c)for(const v of c){{this.b[this.n++]=v;if(this.n=={SAMPLES}){{this.port.postMessage(this.b);this.b=new Float32Array({SAMPLES});this.n=0}}}}return !this.end}}}})"
+        "registerProcessor('mic',class extends AudioWorkletProcessor{{constructor(){{super();this.b=new Float32Array({block});this.n=0;this.port.onmessage=()=>this.end=1}}process(i){{const c=i[0];if(c[0])for(let s=0;s<c[0].length;s++){{for(let k=0;k<{channels};k++)this.b[this.n++]=c[Math.min(k,c.length-1)][s];if(this.n=={block}){{this.port.postMessage(this.b);this.b=new Float32Array({block});this.n=0}}}}return !this.end}}}})"
     );
     let bag = BlobPropertyBag::new();
     bag.set_type("text/javascript");
@@ -250,8 +280,8 @@ async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsVal
     let error = Closure::<dyn FnMut(JsValue)>::new(|_| {});
     let enc =
         AudioEncoder::new(&AudioEncoderInit::new(error.as_ref().unchecked_ref(), output.as_ref().unchecked_ref()))?;
-    let cfg = AudioEncoderConfig::new("opus", 1, RATE);
-    cfg.set_bitrate(24_000);
+    let cfg = AudioEncoderConfig::new("opus", channels, RATE);
+    cfg.set_bitrate(bitrate);
     enc.configure(&cfg)?;
 
     let e = enc.clone();
@@ -263,12 +293,14 @@ async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsVal
         let level = (f.iter().map(|v| v * v).sum::<f32>() / f.len().max(1) as f32).sqrt();
         floor = if level < floor { level } else { floor * 1.005 + 1e-7 }.clamp(1e-5, 0.02);
         hang = if level > (floor * 3.0).max(0.003) { 15 } else { hang.saturating_sub(1) };
-        if gate && hang == 0 {
+        // L'audio del computer si ferma solo col silenzio vero: una nota lunga non è rumore.
+        if gate && hang == 0 || channels == 2 && level == 0.0 {
             return;
         }
         let bytes: Vec<u8> = f.drain(..).flat_map(f32::to_le_bytes).collect();
         let data = js_sys::Uint8Array::from(&bytes[..]);
-        let init = AudioDataInit::new_with_u8_array(&data, AudioSampleFormat::F32, 1, SAMPLES as u32, RATE as f32, at);
+        let init =
+            AudioDataInit::new_with_u8_array(&data, AudioSampleFormat::F32, channels, SAMPLES as u32, RATE as f32, at);
         if let Ok(d) = AudioData::new(&init) {
             let _ = e.encode(&d);
             d.close();

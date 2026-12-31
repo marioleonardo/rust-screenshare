@@ -127,6 +127,8 @@ pub fn now() -> f64 {
 pub fn home(message: &str) {
     show("stage", false);
     show("home", true);
+    crate::draw::land();
+    crate::draw::tools(false, false);
     show("notice", !message.is_empty());
     text("notice", message);
     crate::team::left();
@@ -135,6 +137,7 @@ pub fn home(message: &str) {
 pub fn stage(caster: bool) {
     show("pause", caster);
     show("blank", caster);
+    show("face", caster);
     show("home", false);
     show("notice", false);
     show("stage", true);

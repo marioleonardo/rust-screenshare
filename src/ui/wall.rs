@@ -21,20 +21,8 @@ pub struct Pointer {
 }
 
 /// Un colore per persona, sempre lo stesso.
-fn color(person: u32) -> [u8; 4] {
-    const ALL: [[u8; 4]; 6] = [
-        [255, 120, 80, 255],
-        [90, 190, 255, 255],
-        [120, 220, 120, 255],
-        [240, 190, 60, 255],
-        [210, 140, 255, 255],
-        [255, 130, 190, 255],
-    ];
-    ALL[person as usize % ALL.len()]
-}
-
 fn ink(person: u32) -> Hsla {
-    rgba(u32::from_be_bytes(color(person))).into()
+    rgba(u32::from_be_bytes(video::team::ink(person))).into()
 }
 
 pub fn pointers(s: &State, share: u32) -> Vec<Pointer> {
@@ -412,7 +400,8 @@ impl App {
         let (drawn, pointers) = (r.shapes.clone(), pointers(s, id));
         let me = s.me.as_ref().map_or(0, |m| m.id);
         let new = self.wall.drag.zip(self.wall.tool).filter(|_| focused);
-        let new = new.map(|((from, to), kind)| Shape { kind, from, to, color: color(me), text: String::new() });
+        let new =
+            new.map(|((from, to), kind)| Shape { kind, from, to, color: video::team::ink(me), text: String::new() });
         let moving = !pointers.is_empty();
         let image = self.wall.tiles[i].picture.whole(move |r, w, cx| {
             picture::shapes(w, cx, r, &drawn);
@@ -473,7 +462,7 @@ impl App {
                 if control {
                     a.at(id, |l| l.ask(Ask::Input { share: id, input: Input::Button { at, button, down: false } }));
                 } else if let Some(((from, _), kind)) = a.wall.drag.take().zip(a.wall.tool) {
-                    let shape = Shape { kind, from, to: at, color: color(me), text: String::new() };
+                    let shape = Shape { kind, from, to: at, color: video::team::ink(me), text: String::new() };
                     a.at(id, |l| l.ask(Ask::Draw { share: id, shape }));
                 }
                 cx.notify();

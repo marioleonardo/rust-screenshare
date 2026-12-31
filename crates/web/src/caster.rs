@@ -1,8 +1,10 @@
+use crate::camera::{self, Mine};
 use crate::dom::*;
 use crate::home::set_link;
-use crate::viewer::{context, resize};
+use crate::viewer::{context, draw_shapes, resize};
+use crate::voice;
 use std::cell::RefCell;
-use video::proto::{pack, Msg, Role, State, VERSION};
+use video::proto::{pack, pack_sound, Msg, Role, Shape, State, VERSION};
 use video::{encoder, Codec, Encoded, Encoder, Frame, Params};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -33,12 +35,19 @@ struct Caster {
     seq: u32,
     viewers: usize,
     meter: Meter,
+    shapes: Vec<Shape>,
+    /// La webcam nell'angolo.
+    face: Option<Mine>,
+    /// L'audio del computer, se chi trasmette l'ha condiviso insieme allo schermo.
+    sound: bool,
+    sent: u32,
     _clock: Clock,
     _ended: Closure<dyn FnMut()>,
 }
 
 impl Drop for Caster {
     fn drop(&mut self) {
+        voice::unshare();
         for t in self.stream.get_tracks() {
             t.unchecked_into::<MediaStreamTrack>().stop();
         }
@@ -50,6 +59,71 @@ impl Drop for Caster {
 
 thread_local! {
     static CASTER: RefCell<Option<Caster>> = const { RefCell::new(None) };
+}
+
+pub fn on() -> bool {
+    CASTER.with_borrow(|c| c.is_some())
+}
+
+/// Cambia i disegni e li manda a tutti.
+pub fn draw(f: impl FnOnce(&mut Vec<Shape>)) {
+    let all = CASTER.with_borrow_mut(|c| {
+        let c = c.as_mut()?;
+        f(&mut c.shapes);
+        let extra = c.shapes.len().saturating_sub(200);
+        c.shapes.drain(..extra);
+        c.sketch();
+        Some(c.shapes.clone())
+    });
+    if let Some(all) = all {
+        draw_shapes(&all);
+    }
+}
+
+/// Fa sentire o no l'audio del computer.
+pub fn toggle_sound() {
+    CASTER.with_borrow_mut(|c| {
+        if let Some(c) = c {
+            c.sound = !c.sound;
+            text("sound", if c.sound { "Audio del computer" } else { "Audio spento" });
+            pressed("sound", c.sound);
+        }
+    });
+}
+
+/// Un pacchetto con l'audio del computer.
+fn sound(opus: Vec<u8>) {
+    CASTER.with(|c| {
+        let Ok(mut c) = c.try_borrow_mut() else { return };
+        let Some(c) = c.as_mut().filter(|c| c.live && c.sound && c.state == State::Live) else { return };
+        if let Some(s) = c.socket.as_ref().filter(|s| s.ws.buffered_amount() < MAX_QUEUED) {
+            c.sent = c.sent.wrapping_add(1);
+            let _ = s.ws.send_with_u8_array(&pack_sound(c.sent, &opus));
+        }
+    });
+}
+
+/// La webcam nell'angolo dello schermo. Va chiamata solo su un gesto della persona.
+pub fn toggle_face() {
+    let was = CASTER.with_borrow_mut(|c| c.as_mut().is_some_and(|c| c.face.take().is_some()));
+    if was {
+        return pressed("face", false);
+    }
+    spawn_local(async {
+        match camera::open().await {
+            // Se intanto si è smesso, la webcam si spegne qui.
+            Ok(m) => CASTER.with_borrow_mut(|c| {
+                if let Some(c) = c {
+                    c.face = Some(m);
+                    pressed("face", true);
+                }
+            }),
+            Err(e) => {
+                text("message", &format!("La webcam non si accende: {e}"));
+                later(5000, || text("message", ""));
+            }
+        }
+    });
 }
 
 pub fn stop() {
@@ -106,6 +180,17 @@ pub fn start(room: String, pin: String, key: String, params: Params, link: bool)
     spawn_local(async move {
         let ask = DisplayMediaStreamConstraints::new();
         ask.set_video(&JsValue::TRUE);
+        // Se condividere anche l'audio lo chiede il browser. Com'è, e senza le voci della chiamata.
+        let audio = js_sys::Object::new();
+        for (k, on) in [
+            ("echoCancellation", false),
+            ("noiseSuppression", false),
+            ("autoGainControl", false),
+            ("restrictOwnAudio", true),
+        ] {
+            let _ = js_sys::Reflect::set(&audio, &k.into(), &on.into());
+        }
+        ask.set_audio(&audio);
         let picked = match media.get_display_media_with_constraints(&ask) {
             Ok(p) => JsFuture::from(p).await,
             Err(e) => Err(e),
@@ -147,9 +232,20 @@ async fn begin(
     }
     let rust = if params.codec == Codec::H264 { None } else { Some(encoder(&params)?) };
     stage(true);
+    draw_shapes(&[]);
     show("copy", link);
     if link {
         set_link(&room, &pin);
+    }
+    crate::draw::tools(true, true);
+    show("face", true);
+    pressed("face", false);
+    let heard = stream.get_audio_tracks().length() > 0 && voice::supported();
+    show("sound", heard);
+    text("sound", "Audio del computer");
+    pressed("sound", heard);
+    if heard {
+        voice::share(stream.clone(), sound);
     }
     text("stats", "");
     text("message", "Collegamento…");
@@ -172,6 +268,10 @@ async fn begin(
         seq: 0,
         viewers: 0,
         meter: Meter::default(),
+        shapes: Vec::new(),
+        face: None,
+        sound: heard,
+        sent: 0,
         _clock: clock,
         _ended: ended,
     }));
@@ -194,6 +294,7 @@ fn event(e: Event) {
             Event::Msg(Msg::Welcome) => {
                 (c.live, c.joined, c.want_key) = (true, true, true);
                 c.announce();
+                c.sketch();
             }
             Event::Msg(Msg::NeedKey) => c.want_key = true,
             Event::Msg(Msg::Viewers { count }) => c.viewers = count,
@@ -246,6 +347,12 @@ impl Caster {
         }
     }
 
+    fn sketch(&self) {
+        if let Some(s) = self.socket.as_ref().filter(|_| self.live) {
+            s.send(&Msg::Shapes { shapes: self.shapes.clone() });
+        }
+    }
+
     fn announce(&self) {
         if let Some(s) = self.socket.as_ref().filter(|_| self.live) {
             s.send(&Msg::Status { state: self.state });
@@ -294,7 +401,8 @@ impl Caster {
             if paused {
                 return Ok(());
             }
-            c.draw_image_with_html_video_element_and_dw_and_dh(&self.video, 0.0, 0.0, w as f64, h as f64)
+            c.draw_image_with_html_video_element_and_dw_and_dh(&self.video, 0.0, 0.0, w as f64, h as f64)?;
+            self.face.as_ref().map_or(Ok(()), |f| f.corner(c, w as f64, h as f64))
         };
         draw(&preview).map_err(js)?;
         if let Some(enc) = &mut self.rust {

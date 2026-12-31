@@ -47,7 +47,7 @@
   </div>
 </div>
 <dialog id="jump" aria-label="Cerca o vai a">
-  <input id="where" type="search" placeholder="Persone, room, messaggi, sezioni" aria-label="Cerca" autocomplete="off">
+  <input id="where" type="search" placeholder="Persone, room, messaggi, o il codice di una room" aria-label="Cerca" autocomplete="off">
   <ul id="places"></ul>
 </dialog>
 <div id="home">
@@ -202,6 +202,8 @@
     <span id="stats"></span>
     <button id="pause" aria-pressed="false">Pausa</button>
     <button id="blank" aria-pressed="false">Oscura</button>
+    <button id="face" aria-pressed="false" title="Nell'angolo dello schermo che trasmetti" hidden>Webcam</button>
+    <span id="pens" role="group" aria-label="Disegna"><button id="arrow" aria-pressed="false" hidden>Freccia</button> <button id="circle" aria-pressed="false" hidden>Cerchio</button> <button id="undo" hidden>Annulla</button> <button id="wipe" hidden>Cancella tutto</button></span>
     <button id="mic" aria-pressed="false" hidden>Microfono chiuso</button>
     <button id="control" hidden>Chiedi il controllo</button>
     <button id="listen" aria-pressed="true" hidden>Audio</button>
@@ -209,6 +211,7 @@
     <button id="open" aria-pressed="false" title="Chiunque abbia il link vede lo schermo, senza account" hidden>Link aperto a tutti</button>
     <button id="copy">Copia link</button>
     <button id="zoom" aria-pressed="false">Dimensione reale</button>
+    <button id="small" title="Resta sopra le altre finestre" hidden>Finestrella</button>
     <button id="full">Schermo intero</button>
     <button id="leave" class="danger">Esci</button>
   </nav>
