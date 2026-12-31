@@ -33,7 +33,11 @@ pub struct Talk {
     sure: Option<Sure>,
     answer: Option<Answer>,
     poll: Option<(String, Vec<String>, bool)>,
-    group: Option<Group>,
+    pub(super) group: Option<Group>,
+    /// Si guarda la pagina della room invece dei messaggi.
+    pub(super) room: bool,
+    /// Il codice di una room che si sta scrivendo.
+    pub(super) code: Option<String>,
     digits: bool,
     /// Messaggio da portare sotto gli occhi, e quello appena raggiunto.
     jump: Option<String>,
@@ -70,6 +74,8 @@ impl Default for Talk {
             answer: None,
             poll: None,
             group: None,
+            room: false,
+            code: None,
             digits: false,
             jump: None,
             lit: None,
@@ -231,7 +237,7 @@ impl Talk {
     pub fn open(&mut self, tag: String, message: Option<String>) {
         (self.with, self.shown, self.jump) = (Some(tag), PAGE, message);
         (self.sure, self.answer, self.poll, self.find, self.digits) = (None, None, None, None, false);
-        (self.group, self.over) = (None, None);
+        (self.group, self.over, self.room) = (None, None, false);
     }
 
     /// Si passa a un altro server: niente resta in registrazione o in ascolto.
@@ -308,27 +314,36 @@ impl App {
         let mut body = div().flex_1().min_h_0().flex();
         if !narrow || self.talk.with.is_none() {
             let c = colors(cx);
-            let side = div().h_full().flex_none().bg(c.card).child(self.list(&here, &list, cx));
+            let side = div().h_full().flex_none().bg(c.card).child(self.list(&here, &list, s.level, w, cx));
             body = body.child(if narrow { side.w_full() } else { side.w(u(300.0)).border_r_1().border_color(c.line) });
             if narrow {
                 return page.child(body);
             }
         }
         let Some(with) = self.talk.with.clone() else {
-            let hint = weak("Scegli una persona, un gruppo, o scrivi a tutto il team.", cx);
+            let hint = weak("Scegli una persona, una room, o scrivi a tutto il team.", cx);
             return page.child(body.child(div().flex_1().flex().items_center().justify_center().child(hint)));
         };
+        let room = s.office.groups.iter().find(|g| g.id == with && self.talk.room).cloned();
+        if let Some(g) = room {
+            let scroll = div().id("room").flex_1().min_w_0().h_full().overflow_y_scroll().bg(colors(cx).back);
+            return page.child(body.child(scroll.child(self.room_page(&s, &g, cx))));
+        }
         page.child(body.child(self.thread(&s, &with, &list, narrow, w, cx)))
     }
 
-    fn list(&mut self, here: &Lobby, mine: &[Line], cx: &mut Cx) -> Div {
+    fn list(&mut self, here: &Lobby, mine: &[Line], level: u32, w: &mut Window, cx: &mut Cx) -> Div {
         let others = self.squad.all().iter().filter(|l| l.server != here.server);
         let others: Vec<Line> = others.flat_map(|l| self.lines(l, &l.state())).collect();
         let mut all: Vec<&Line> = mine.iter().chain(&others).collect();
         all.sort_by(|a, b| order(a, b));
-        let new = tool("square-pen", "Crea un gruppo o un canale", false, cx);
+        let new = tool("square-pen", "Crea una room", false, cx);
         let new = new.on_click(does(cx, |a, _, _| a.talk.group = Some(Group::default())));
-        let head = div().flex().items_center().justify_between().px_3().pt_3().child(kit::title("Chat")).child(new);
+        let on = self.talk.code.is_some();
+        let code = tool("log-in", "Entra con un codice", on, cx);
+        let code = code.on_click(does(cx, move |a, _, _| a.talk.code = (!on).then(String::new)));
+        let head = div().flex().items_center().gap_1().px_3().pt_3().child(kit::title("Chat").flex_1());
+        let head = head.when(level >= 3, |d| d.child(code)).child(new);
         let mut filters = div().flex().flex_wrap().gap_1().px_3().py_2();
         for f in Filter::ALL {
             filters = filters.child(
@@ -348,7 +363,8 @@ impl App {
         for p in shown {
             rows = rows.child(self.line(p, cx));
         }
-        div().size_full().flex().flex_col().child(head).child(filters).child(rows)
+        let code = self.code_form(w, cx);
+        div().size_full().flex().flex_col().child(head).children(code).child(filters).child(rows)
     }
 
     /// È la conversazione aperta adesso.
@@ -442,14 +458,18 @@ impl App {
             all.insert(c.tag.clone(), line(&c.tag, c.name.clone()));
         }
         for g in &s.office.groups {
-            all.insert(g.id.clone(), line(&g.id, g.name.clone()));
+            let mut l = line(&g.id, g.name.clone());
+            if g.door.as_ref().is_some_and(|d| d.closed) {
+                l.under = "Archiviata".into();
+            }
+            all.insert(g.id.clone(), l);
         }
         all.insert(EVERYONE.into(), line(EVERYONE, "Tutto il team".into()));
         l.book(|b| {
             for (w, t) in b.threads() {
                 let gone = || {
                     let known = t.messages.iter().rev().find(|m| m.from.tag == *w).map(|m| m.from.name.clone());
-                    let none = if is_group(w) { "Gruppo di prima" } else { "Persona non più nel team" };
+                    let none = if is_group(w) { "Room di prima" } else { "Persona non più nel team" };
                     line(w, known.unwrap_or_else(|| none.into()))
                 };
                 let e = all.entry(w.clone()).or_insert_with(gone);
@@ -592,6 +612,7 @@ impl App {
             cx.notify();
         }));
         page = page.child(self.head(s, with, &name, narrow, sealed, kept, w, cx));
+        page = page.children(self.room_bars(s, with, cx));
         if !pins.is_empty() && find.is_none() {
             page = page.child(self.pins(&pins, cx));
         }
@@ -671,7 +692,7 @@ impl App {
             notes.push(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
         } else if let Some(g) = group {
             notes.push(match g.members.len() {
-                0 => "canale aperto al team".into(),
+                0 => "aperta a tutto il team".into(),
                 n => format!("{n} persone"),
             });
         }
@@ -689,7 +710,19 @@ impl App {
         bar = bar.child(tool("search", "Cerca nei messaggi", on, cx).on_click(does(cx, move |a, _, _| {
             a.talk.find = (!on).then(String::new);
         })));
-        if with != me {
+        let closed = group.and_then(|g| g.door.as_ref()).is_some_and(|d| d.closed);
+        if s.level >= 3 && group.is_some() {
+            if !closed {
+                let id = with.to_string();
+                bar = bar.child(tool("monitor-up", "Trasmetti qui", false, cx).on_click(does(cx, move |a, _, _| {
+                    (a.squad.room, a.tab) = (Some(id.clone()), Tab::Cast);
+                    a.squad.only.clear();
+                    a.settings.team = true;
+                })));
+            }
+            bar = bar.child(tool("info", "Com'è la room", false, cx).on_click(does(cx, |a, _, _| a.talk.room = true)));
+        }
+        if with != me && !closed {
             let my = s.me.as_ref().map_or("", |m| &m.name);
             let (title, only) = match group {
                 Some(g) => (g.name.clone(), g.members.iter().filter(|m| *m != me).cloned().collect::<Vec<String>>()),
@@ -697,9 +730,12 @@ impl App {
                 None => (format!("{my} e {name}"), vec![with.to_string()]),
             };
             let free = s.phase == Phase::Online && s.call.is_none();
-            let call = tool("phone", "Chiama", false, cx).disabled(!free);
+            // In una room temporanea si entra e basta: non squilla a nessuno.
+            let meeting = group.filter(|g| g.door.is_some()).map(|g| g.id.clone());
+            let call = if meeting.is_some() { "Entra in chiamata" } else { "Chiama" };
+            let call = tool("phone", call, false, cx).disabled(!free);
             bar = bar.child(call.on_click(does(cx, move |a, _, _| {
-                a.with(|l| a.squad.call(l, title.clone(), only.clone(), None));
+                a.with(|l| a.squad.call(l, title.clone(), only.clone(), meeting.clone()));
             })));
         }
         bar = bar.child(menu(
@@ -750,7 +786,7 @@ impl App {
         let (text, yes) = match &q {
             Sure::Forget => ("Cancellare la conversazione da questo computer?", "Sì, cancella"),
             Sure::Purge => ("Cancellare dal server tutta la conversazione, per tutti?", "Sì, cancella per tutti"),
-            Sure::Quit => ("Uscire dal gruppo? Non riceverai più i messaggi.", "Sì, esci"),
+            Sure::Quit => ("Uscire dalla room? Non riceverai più i messaggi.", "Sì, esci"),
             Sure::Delete(_) => ("Eliminare il messaggio per tutti?", "Sì, elimina"),
         };
         let with = with.to_string();
@@ -820,9 +856,9 @@ impl App {
         if let Some(g) = group {
             if g.by == me {
                 let g = g.clone();
-                all.push(go("Modifica gruppo", move |a, _, _| a.talk.group = Some(g.clone())));
+                all.push(go("Modifica room", move |a, _, _| a.talk.group = Some(g.clone())));
             }
-            all.push(Item::Go("Esci dal gruppo".into(), ask(Sure::Quit)));
+            all.push(Item::Go("Esci dalla room".into(), ask(Sure::Quit)));
         }
         all.extend([Item::Line, Item::Red("Cancella da qui".into(), ask(Sure::Forget))]);
         if kept {
@@ -841,9 +877,10 @@ impl App {
             }
         }
         let shape = Shape { most: 60, focus: true, ..Shape::default() };
-        let name = self.entry("gruppo", "Nome del gruppo", &g.name, shape, w, cx, |a, t| change(a, |g| g.name = t));
+        let name = self.entry("gruppo", "Nome della room", &g.name, shape, w, cx, |a, t| change(a, |g| g.name = t));
         let mut form = kit::column().gap_4().w_full().max_w(u(560.0)).p_5();
-        form = form.child(kit::title(if new { "Nuovo gruppo" } else { "Modifica gruppo" })).child(name);
+        form = form.child(kit::title(if new { "Nuova room" } else { "Modifica room" })).child(name);
+        form = form.children(self.door_form(s, &g, w, cx));
         if new || !g.members.is_empty() {
             let mut all = row();
             for c in s.contacts.iter().filter(|c| c.tag != me) {
@@ -856,10 +893,13 @@ impl App {
                         })
                     }));
             }
-            let t = "Chi ne fa parte. Senza scegliere nessuno diventa un canale aperto a tutto il team.";
+            let t = match g.door {
+                Some(_) => "Chi ne fa parte da subito. Gli altri del team possono entrare col codice.",
+                None => "Chi ne fa parte. Senza scegliere nessuno è aperta a tutto il team.",
+            };
             form = form.child(named(t, all, cx));
         } else {
-            form = form.child(weak("È un canale aperto a tutto il team.", cx));
+            form = form.child(weak("È aperta a tutto il team.", cx));
         }
         let ready = !g.name.trim().is_empty() && s.phase == Phase::Online;
         let save = primary(if new { "Crea" } else { "Salva" }).disabled(!ready).on_click(does(cx, |a, _, _| {

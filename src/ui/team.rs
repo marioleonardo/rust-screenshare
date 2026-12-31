@@ -11,6 +11,7 @@ use gpui_kit::component::{Disableable, Sizable};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Mutex;
+use video::look::How;
 use video::team::{Ask, Kind};
 
 pub enum Step {
@@ -39,7 +40,9 @@ pub struct Squad {
     /// Il server della mia ultima trasmissione.
     casting: Option<Rc<Lobby>>,
     /// `tag` e nome di chi può vedere; vuoto = tutto il team. Chi si scollega resta scelto.
-    only: BTreeMap<String, String>,
+    pub only: BTreeMap<String, String>,
+    /// La room a cui si trasmette: la vede chi ne fa parte.
+    pub room: Option<String>,
     /// Schermi chiesti dall'agente; finiti quelli, la finestra si chiude.
     open: Vec<String>,
     own: Own,
@@ -129,6 +132,7 @@ impl Squad {
             asked: None,
             casting: None,
             only: BTreeMap::new(),
+            room: None,
             open: Vec::new(),
             own: Own::default(),
             asked_at: Instant::now(),
@@ -162,6 +166,7 @@ impl Squad {
         }
         self.lobby = self.all.iter().find(|l| l.server == self.prefs.site.server).cloned();
         self.only.clear();
+        self.room = None;
     }
 
     /// Dopo un accesso nuovo: il collegamento di prima non serve più.
@@ -243,7 +248,8 @@ impl Squad {
         let Some(l) = self.live() else { return };
         let title = c.label.split(" (").next().unwrap_or("Schermo").to_string();
         l.take(|s| &mut s.granted);
-        l.ask(Ask::Share { title, only: self.only.keys().cloned().collect(), group: None });
+        let group = self.room.clone().filter(|_| !l.calling());
+        l.ask(Ask::Share { title, only: self.only.keys().cloned().collect(), group });
         self.asked = Some((c.target, Instant::now(), l));
     }
 
@@ -346,7 +352,7 @@ impl App {
         *self.squad.own.lock().unwrap() = (own, focused);
 
         let all = self.squad.all.clone();
-        let (mut fresh, mut ended, mut asks) = (false, false, 0);
+        let (mut front, mut ended, mut asks) = (false, false, 0);
         for l in &all {
             let s = l.state();
             if let Phase::Cut(why) = &s.phase {
@@ -356,11 +362,22 @@ impl App {
             self.news(l, &s, focused, w);
             ended |= self.wall.tidy(l, &s);
             let seen = self.squad.seen.entry(l.server.clone()).or_insert_with(|| self.squad.old.clone());
-            let mut rooms = crate::agent::choose(&s, &self.squad.prefs, false, seen);
-            rooms.extend(self.squad.open.extract_if(.., |r| s.shares.iter().any(|x| x.room == *r)));
+            for (x, o) in crate::agent::choose(&s, &self.squad.prefs, false, seen) {
+                front |= self.propose(l, x, o, focused, w);
+            }
+            let rooms: Vec<_> = self.squad.open.extract_if(.., |r| s.shares.iter().any(|x| x.room == *r)).collect();
             for x in s.shares.iter().filter(|x| rooms.contains(&x.room)) {
-                self.wall.open(self.waker.all(), l, x, self.squad.prefs.listen);
-                fresh = true;
+                // L'agente ha già scelto quanto è grande la finestra.
+                let o = self.squad.prefs.opening(x);
+                if o.how == How::Full {
+                    self.whole(w);
+                }
+                self.wall.open(self.waker.all(), l, x, o.sound);
+            }
+            if l.take(|s| &mut s.stop).is_some_and(|x| self.sharing() == Some(x)) {
+                if let Page::Cast(v) = &self.page {
+                    v.caster.remote().stop();
+                }
             }
             asks += s.requests.len();
         }
@@ -369,9 +386,14 @@ impl App {
             ended = true;
             self.squad.open.clear();
         }
+        if ended && self.wall.is_empty() && self.wall.full && self.side.is_none() {
+            self.wall_flip(w);
+        }
+        self.tidy_offers();
+        self.arrived();
         self.record.tidy(self.squad.live().as_deref());
         let sharing = self.sharing();
-        if fresh {
+        if front {
             w.activate_window();
         } else if self.squad.alone && ended && self.wall.is_empty() && sharing.is_none() {
             cx.quit();
@@ -643,7 +665,12 @@ impl App {
         }
         let only = &self.squad.only;
         let others: Vec<_> = s.people.iter().filter(|p| s.me.as_ref().is_none_or(|m| m.id != p.id)).collect();
-        let mut all = row().child(kit::pill("Tutto il team", only.is_empty(), cx, |a, _, _| a.squad.only.clear()));
+        let team = only.is_empty() && self.squad.room.is_none();
+        let mut all = row().child(kit::pill("Tutto il team", team, cx, |a, _, _| {
+            a.squad.only.clear();
+            a.squad.room = None;
+        }));
+        all = all.children(self.room_pills(&s, cx));
         for p in &others {
             let (tag, name) = (p.tag.clone(), p.name.clone());
             all = all.child(kit::pick(
@@ -652,6 +679,7 @@ impl App {
                 only.contains_key(&p.tag),
                 cx,
                 move |a, _, _| {
+                    a.squad.room = None;
                     if a.squad.only.remove(&tag).is_none() {
                         a.squad.only.insert(tag.clone(), name.clone());
                     }
@@ -798,9 +826,10 @@ impl App {
         }
         for x in live {
             let share = x.clone();
-            let look = primary("Guarda").on_click(does(cx, move |a, _, _| {
-                let Some(l) = a.squad.lobby.clone() else { return };
-                a.wall.open(a.waker.all(), &l, &share, a.squad.prefs.listen);
+            let look = primary("Guarda").on_click(does(cx, move |a, w, cx| {
+                if let Some(l) = a.squad.lobby.clone() {
+                    a.look_at(&l, &share, w, cx);
+                }
             }));
             let line = row().id(("in-onda", x.id as usize)).child(look);
             part = part.child(line.child(say(format!("{}: {}", x.by.name, x.title))));
@@ -852,7 +881,7 @@ impl App {
 }
 
 /// Una fascia larga quanto la finestra.
-fn strip(cx: &Gpui) -> Div {
+pub(super) fn strip(cx: &Gpui) -> Div {
     let c = colors(cx);
     div()
         .flex()

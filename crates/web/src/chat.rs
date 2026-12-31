@@ -344,8 +344,8 @@ pub fn places() -> Vec<(String, String, &'static str)> {
         }
         let people =
             c.contacts.iter().filter(|p| p.tag != c.me.tag).map(|p| (p.tag.clone(), p.name.clone(), "Persona"));
-        let groups = c.office.groups.iter().map(|g| (g.id.clone(), g.name.clone(), "Gruppo"));
-        people.chain(groups).chain([(EVERYONE.into(), "Tutto il team".into(), "Canale")]).collect()
+        let groups = c.office.groups.iter().map(|g| (g.id.clone(), g.name.clone(), "Room"));
+        people.chain(groups).chain([(EVERYONE.into(), "Tutto il team".into(), "Room")]).collect()
     })
 }
 
@@ -463,6 +463,7 @@ pub fn setup() {
         draw();
     });
     on("newgroup", "click", || edit_group(Group::default()));
+    on("gdoor", "change", || show("ghint", !get::<HtmlInputElement>("gdoor").checked()));
     on("nogroup", "click", || {
         with(|c| c.group = None);
         draw();
@@ -470,6 +471,9 @@ pub fn setup() {
     on("group", "submit", || {
         if let Some(mut g) = with(|c| c.group.take()) {
             g.name = value("gtopic");
+            if g.id.is_empty() && get::<HtmlInputElement>("gdoor").checked() {
+                g.door = Some(Door::default());
+            }
             ask(Ask::Group { group: g });
         }
         draw();
@@ -890,6 +894,11 @@ fn learn() {
     }
 }
 
+/// Il nome di una conversazione.
+pub fn name(with_: &str) -> String {
+    with(|c| c.name(with_))
+}
+
 pub fn office() -> (Office, Contact, Standing) {
     with(|c| (c.office.clone(), c.me.clone(), c.ring.standing(&c.office)))
 }
@@ -969,8 +978,11 @@ pub fn person(p: &Person) -> Element {
 }
 
 fn edit_group(g: Group) {
-    text("gtitle", if g.id.is_empty() { "Nuovo gruppo" } else { "Modifica gruppo" });
+    text("gtitle", if g.id.is_empty() { "Nuova room" } else { "Modifica room" });
     set_value("gtopic", &g.name);
+    get::<HtmlInputElement>("gdoor").set_checked(g.door.is_some());
+    show("lgdoor", g.id.is_empty() && with(|c| c.office.rules.guests));
+    show("ghint", g.door.is_none());
     with(|c| c.group = Some(g));
     draw();
 }
@@ -978,7 +990,7 @@ fn edit_group(g: Group) {
 fn members() {
     let all = contacts();
     let Some(g) = with(|c| c.group.clone()) else { return };
-    // Un canale già aperto resta aperto.
+    // Una room già aperta resta aperta.
     let fixed = !g.id.is_empty() && g.members.is_empty();
     let chips = all.into_iter().filter(|_| !fixed).map(|p| {
         let on = g.members.contains(&p.tag);
@@ -1018,7 +1030,7 @@ pub fn draw() {
     text(
         "nochat",
         if signed {
-            "Scegli una persona, un gruppo, o scrivi a tutto il team."
+            "Scegli una persona, una room, o scrivi a tutto il team."
         } else {
             "Per scrivere ai colleghi entra prima nel team."
         },
@@ -1170,7 +1182,7 @@ fn header(w: &str) {
         all.push(el("span", "hint", &t));
     } else if let Some(g) = &group {
         let t =
-            if g.members.is_empty() { "canale aperto al team".into() } else { format!("{} persone", g.members.len()) };
+            if g.members.is_empty() { "aperta a tutto il team".into() } else { format!("{} persone", g.members.len()) };
         all.push(el("span", "hint", &t));
     }
     if sealed {
@@ -1184,12 +1196,26 @@ fn header(w: &str) {
     }
     all.push(el("span", "gap", ""));
     all.push(tool(Icon::Search, "Cerca nei messaggi", || set(|c| c.find = Some(String::new()))));
-    let ring = tool(Icon::Call, "Chiama", || {
-        let (title, only) = callees();
-        ask(Ask::Call { title, only, meeting: None });
+    // In una room temporanea si entra e basta: non squilla a nessuno.
+    let room = group.as_ref().and_then(|g| Some((g.id.clone(), g.door.as_ref()?.closed)));
+    let shut = room.as_ref().is_some_and(|r| r.1);
+    let name = if room.is_some() { "Entra in chiamata" } else { "Chiama" };
+    let ring = tool(Icon::Call, name, move || match &room {
+        Some((id, _)) => crate::team::begin(id),
+        None => {
+            let (title, only) = callees();
+            ask(Ask::Call { title, only, meeting: None });
+        }
     });
     ring.set_id("ring");
-    if !myself {
+    if let Some(url) = group
+        .as_ref()
+        .filter(|g| g.hosts(&me) && !shut)
+        .and_then(|g| Some(g.door.as_ref()?.url(&crate::team::origin())))
+    {
+        all.push(button("small", "Copia link", move || drop(window().navigator().clipboard().write_text(&url))));
+    }
+    if !myself && !shut {
         all.push(ring);
     }
     let more = tool(Icon::More, "Altro", move || set(|c| c.head = !head));
@@ -1232,9 +1258,9 @@ fn header(w: &str) {
         }
         if let Some(g) = group {
             if g.by == me {
-                add(button("small", "Modifica gruppo", move || edit_group(g.clone())));
+                add(button("small", "Modifica room", move || edit_group(g.clone())));
             }
-            add(button("small", "Esci dal gruppo", || set(|c| (c.sure, c.head) = (Some(Sure::Quit), false))));
+            add(button("small", "Esci dalla room", || set(|c| (c.sure, c.head) = (Some(Sure::Quit), false))));
         }
         add(button("small", "Cancella da qui", || set(|c| (c.sure, c.head) = (Some(Sure::Forget), false))));
         if kept {
@@ -1278,7 +1304,7 @@ fn header(w: &str) {
         let (t, yes) = match &q {
             Sure::Forget => ("Cancellare la conversazione da questo browser?", "Sì, cancella"),
             Sure::Purge => ("Cancellare dal server tutta la conversazione, per tutti?", "Sì, cancella per tutti"),
-            Sure::Quit => ("Uscire dal gruppo? Non riceverai più i messaggi.", "Sì, esci"),
+            Sure::Quit => ("Uscire dalla room? Non riceverai più i messaggi.", "Sì, esci"),
             Sure::Delete(_) => ("Eliminare il messaggio per tutti?", "Sì, elimina"),
         };
         let row = el("div", "chips all", "");

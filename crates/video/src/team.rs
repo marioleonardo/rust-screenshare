@@ -270,6 +270,10 @@ pub enum Ask {
         knock: u32,
         yes: bool,
     },
+    /// Ferma una mia trasmissione, da qualunque dei miei dispositivi.
+    End {
+        share: u32,
+    },
     /// Fa uscire un ospite che è già dentro.
     Oust {
         person: u32,
@@ -492,6 +496,10 @@ pub enum Tell {
     /// Sono in questa room.
     Room {
         group: String,
+    },
+    /// Smetti di trasmettere: l'ho chiesto io da un'altra parte.
+    Stop {
+        share: u32,
     },
     /// Com'è andata con una riunione, inviti compresi.
     Planned {

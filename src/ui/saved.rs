@@ -3,7 +3,7 @@
 use super::shortcuts::{Keys, Shortcuts};
 use crate::{caster, login};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use video::{Params, Preset};
 
@@ -26,6 +26,16 @@ pub struct Settings {
     pub sound: bool,
     pub camera: Option<String>,
     pub shortcuts: Shortcuts,
+    pub last: Option<Last>,
+}
+
+/// L'ultima trasmissione al team, per rifarla con un clic.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Last {
+    pub screen: String,
+    pub server: String,
+    pub room: Option<String>,
+    pub only: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -42,6 +52,7 @@ impl Default for Settings {
             sound: false,
             camera: None,
             shortcuts: Shortcuts::default(),
+            last: None,
         }
     }
 }
@@ -171,6 +182,7 @@ fn parse_old(text: &str) -> Option<Settings> {
         camera: o.camera,
         key_for: String::new(),
         shortcuts: keys.map(Shortcuts).unwrap_or_default(),
+        last: None,
     })
 }
 

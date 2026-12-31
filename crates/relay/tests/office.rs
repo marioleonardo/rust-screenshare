@@ -245,7 +245,7 @@ async fn gruppi_chiusi_e_canali_aperti() {
     elena.office(|o| o.groups.is_empty()).await;
     assert!(elena.say("y", &g.id, Body::text("no")).await.is_err());
     anna.ask(Ask::Group { group: Group { members: vec![], ..g.clone() } }).await;
-    assert!(anna.notice().await.contains("resta chiuso"));
+    assert!(anna.notice().await.contains("creane una nuova"));
 
     // Un canale è di tutto il team, ma non delle altre organizzazioni.
     bruno.ask(Ask::Group { group: Group { name: "Novità".into(), ..Group::default() } }).await;

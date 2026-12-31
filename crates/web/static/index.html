@@ -15,6 +15,7 @@
   <button id="myself" title="Il tuo profilo" hidden></button>
 </header>
 <div id="soon" role="status" aria-live="polite" hidden><span id="soonwhat"></span> <button id="soongo" class="primary">Entra</button> <button id="soonno">Dopo</button></div>
+<div id="knocks" role="status" aria-live="polite" hidden></div>
 <div id="callbar" hidden>
   <div id="cwho"><strong id="ctopic"></strong> <span id="cpeople"></span></div>
   <button id="cmic" aria-pressed="false">Microfono chiuso</button>
@@ -43,7 +44,7 @@
   </div>
 </div>
 <dialog id="jump" aria-label="Cerca o vai a">
-  <input id="where" type="search" placeholder="Persone, gruppi, messaggi, sezioni" aria-label="Cerca" autocomplete="off">
+  <input id="where" type="search" placeholder="Persone, room, messaggi, sezioni" aria-label="Cerca" autocomplete="off">
   <ul id="places"></ul>
 </dialog>
 <div id="home">
@@ -51,10 +52,11 @@
   <main>
   <p id="notice" role="status" aria-live="polite" hidden></p>
   <div id="guest" hidden><form id="enter" class="card">
-    <h2>Sei invitato a una riunione</h2>
+    <h2 id="gtitle2">Sei invitato a una riunione</h2>
     <label>Il tuo nome <input id="gname" required maxlength="40" autocomplete="name"></label>
     <p id="gstate" role="status" aria-live="polite" class="hint"></p>
-    <button class="primary">Entra nella riunione</button>
+    <button id="genter" class="primary">Entra nella riunione</button>
+    <button id="gstaff" type="button" hidden>Ho un account</button>
   </form></div>
 
   <section id="p-team" class="page" hidden>
@@ -80,7 +82,7 @@
 
   <section id="p-chat" class="wide" hidden>
     <aside id="list">
-      <div class="row"><h1>Chat</h1> <button id="newgroup" class="tool" aria-label="Crea un gruppo o un canale"></button></div>
+      <div class="row"><h1>Chat</h1> <button id="newgroup" class="tool" aria-label="Crea una room"></button></div>
       <div id="filters" class="chips"></div>
       <ul id="talks"></ul>
     </aside>
@@ -115,9 +117,10 @@
       </footer>
     </div>
     <form id="group" class="stack" hidden>
-      <h2 id="gtitle">Nuovo gruppo</h2>
+      <h2 id="gtitle">Nuova room</h2>
       <label>Nome <input id="gtopic" required maxlength="60"></label>
-      <p class="hint">Senza scegliere nessuno diventa un canale aperto a tutto il team.</p>
+      <label id="lgdoor"><input id="gdoor" type="checkbox"> Temporanea: ha un codice e un link, anche per chi non ha un account</label>
+      <p id="ghint" class="hint">Senza scegliere nessuno è aperta a tutto il team.</p>
       <div id="members" class="chips"></div>
       <div class="chips"><button class="primary">Salva</button> <button id="nogroup" type="button">Lascia stare</button></div>
     </form>

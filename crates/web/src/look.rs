@@ -31,7 +31,7 @@ pub fn setup() {
     rail(0);
     for (id, i, name) in [
         ("palette", Icon::Search, "Cerca o vai a…"),
-        ("newgroup", Icon::New, "Crea un gruppo o un canale"),
+        ("newgroup", Icon::New, "Crea una room"),
         ("showemoji", Icon::Emoji, "Emoji"),
         ("clip", Icon::Clip, "Allega file"),
         ("showpoll", Icon::Poll, "Sondaggio"),

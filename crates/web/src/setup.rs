@@ -326,7 +326,7 @@ fn privacy() -> Vec<Element> {
         return out;
     }
     out.push(hint(
-        "Vale anche per chi ti scrive: il server non può leggere nulla. Il canale di tutto il team resta in chiaro.",
+        "Vale anche per chi ti scrive: il server non può leggere nulla. La chat di tutto il team resta in chiaro.",
     ));
     let stay = || checked("s-stay");
     let remember = check("Ricorda il codice in questo browser", false, |_| {});

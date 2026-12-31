@@ -10,7 +10,7 @@ use crate::{
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use video::chat::{Call, Meeting};
+use video::chat::{room_code, Call, Knock, Meeting};
 use video::look::Icon;
 use video::team::*;
 use wasm_bindgen::prelude::*;
@@ -49,7 +49,7 @@ struct Team {
     later: HashSet<(String, u64)>,
     /// La chiamata in cui sono.
     call: Option<u32>,
-    /// Entrato dal link di una riunione: riunione, PIN, nome.
+    /// Entrato da un link: riunione, PIN, nome. Per una room la riunione è vuota e il PIN è il suo codice.
     guest: Option<(String, String, String)>,
 }
 
@@ -200,7 +200,23 @@ pub fn setup() {
     crate::plan::setup();
     if let Some((meeting, pin)) = invited() {
         // Chi ha il link entra senza account: il resto della pagina non serve.
+        let room = meeting.is_empty();
+        let known = saved("refresh").is_some();
+        let code = pin.clone();
+        let staff = move || {
+            let _ = store().set_item("room", &code);
+            let _ = window().location().set_href(if known { "/" } else { "/?entra" });
+        };
+        if room && known {
+            return staff();
+        }
         with(|t| (t.guest, t.listen) = (Some((meeting, pin, String::new())), true));
+        if room {
+            text("gtitle2", "Sei invitato in una room");
+            text("genter", "Chiedi di entrare");
+            show("gstaff", true);
+            on("gstaff", "click", staff);
+        }
         show("guest", true);
         crate::look::bare();
         input();
@@ -260,21 +276,28 @@ pub fn setup() {
         }
         if saved("refresh").is_some() {
             connect().await;
+        } else if q("entra").is_some() {
+            if let Err(e) = sign_in().await {
+                state(&format!("Accesso non riuscito: {e}"));
+            }
         }
     });
 }
 
-/// Riunione e PIN dal link: #riunione=…&pin=…
+/// Riunione e PIN dal link: #riunione=…&pin=…, oppure #room=codice.
 fn invited() -> Option<(String, String)> {
     let hash = window().location().hash().unwrap_or_default();
     let q = |k: &str| hash.trim_start_matches('#').split('&').find_map(|p| Some(p.strip_prefix(k)?.to_string()));
+    if let Some(code) = q("room=") {
+        return Some((String::new(), room_code(&code)?));
+    }
     Some((q("riunione=")?, q("pin=")?))
 }
 
 fn visit() {
     let Some((meeting, pin, name)) = with(|t| t.guest.clone()) else { return };
     text("gstate", "Collegamento…");
-    let hello = Ask::Guest { version: TEAM_VERSION, level: LEVEL, name, meeting, pin };
+    let hello = Ask::Guest { version: TEAM_VERSION, level: LEVEL, name, meeting, pin, device: device() };
     let s = Socket::raw("/team", json(&hello), event);
     with(|t| t.socket = Some(s));
 }
@@ -465,6 +488,22 @@ pub fn begin(meeting: &str) {
     }
 }
 
+/// Gli ospiti che aspettano di entrare nelle room di cui mi occupo.
+fn knocks(list: Vec<Knock>) {
+    show("knocks", !list.is_empty());
+    let rows = list.into_iter().map(|k| {
+        let row = el("p", "row", "");
+        let room = chat::name(&k.group);
+        let _ = row.append_child(&el("strong", "", &format!("{} (ospite) vuole entrare in {room}", k.name)));
+        for (class, label, yes) in [("primary", "Fai entrare", true), ("", "Rifiuta", false)] {
+            let knock = k.id;
+            let _ = row.append_child(&button(class, label, move || ask(Ask::Admit { knock, yes })));
+        }
+        row
+    });
+    fill(&get("knocks"), rows);
+}
+
 fn plans() {
     let (all, me) = with(|t| (t.meetings.clone(), t.people.iter().find(|p| p.id == t.me).map(|p| p.tag.clone())));
     crate::plan::draw(&all, &me.unwrap_or_else(|| chat::office().1.tag));
@@ -476,7 +515,7 @@ async fn endpoints() -> Result<(Login, JsValue), String> {
     Ok((l, d))
 }
 
-fn origin() -> String {
+pub fn origin() -> String {
     format!("{}/", window().location().origin().unwrap_or_default())
 }
 
@@ -639,6 +678,10 @@ fn event(r: Raw) {
                 show("staff", true);
                 show("tshare", true);
                 show("orlink", true);
+                if let Some(code) = saved("room") {
+                    ask(Ask::Room { code });
+                }
+                let _ = store().remove_item("room");
             }
             // Dopo una caduta si rientra dove si era.
             let (now, call) = with(|t| (t.now, t.call));
@@ -666,6 +709,7 @@ fn event(r: Raw) {
                 text("gstate", &if again { format!("{message}. Resta qui: si entra appena si può.") } else { message });
                 if !again {
                     with(|t| t.guest = None);
+                    show("genter", true);
                 }
             }
         }
@@ -703,6 +747,15 @@ fn event(r: Raw) {
             with(|t| t.meetings = meetings);
             plans();
             calls();
+        }
+        Tell::Knocks { list } => knocks(list),
+        Tell::Waiting { room } => {
+            text("gstate", &format!("Aspetta qui: qualcuno di {room} deve farti entrare."));
+            show("genter", false);
+        }
+        Tell::Room { group } => {
+            crate::look::go(video::look::Tab::Chat);
+            chat::open(&group);
         }
         Tell::Planned { message, ok } => crate::plan::planned(&message, ok),
         Tell::Cards { cards } => {

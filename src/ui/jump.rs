@@ -1,4 +1,4 @@
-//! Ctrl+K: persone, gruppi, messaggi e sezioni in un campo solo.
+//! Ctrl+K: persone, room, messaggi e sezioni in un campo solo.
 
 use super::kit::{colors, does, modal, u, weak, Shape};
 use super::*;
@@ -66,9 +66,9 @@ impl App {
                 add(&c.name, &kind("Persona"), To::Talk(l.server.clone(), c.tag.clone()));
             }
             for g in &state.office.groups {
-                add(&g.name, &kind("Gruppo"), To::Talk(l.server.clone(), g.id.clone()));
+                add(&g.name, &kind("Room"), To::Talk(l.server.clone(), g.id.clone()));
             }
-            add("Tutto il team", &kind("Canale"), To::Talk(l.server.clone(), EVERYONE.into()));
+            add("Tutto il team", &kind("Room"), To::Talk(l.server.clone(), EVERYONE.into()));
             if !site.is_empty() {
                 add(site, "Server", To::Server(l.server.clone()));
             }
@@ -87,7 +87,7 @@ impl App {
             let name = |w: &str| match w {
                 EVERYONE => "Tutto il team".into(),
                 w if is_group(w) => {
-                    state.office.groups.iter().find(|g| g.id == w).map_or("Gruppo di prima".into(), |g| g.name.clone())
+                    state.office.groups.iter().find(|g| g.id == w).map_or("Room di prima".into(), |g| g.name.clone())
                 }
                 w => state.contacts.iter().find(|c| c.tag == w).map_or("Persona".into(), |c| c.name.clone()),
             };
@@ -138,7 +138,7 @@ impl App {
     pub(super) fn jump_window(&mut self, w: &mut Window, cx: &mut Cx) -> Option<impl IntoElement> {
         let q = self.jump.query.clone()?;
         let c = colors(cx);
-        let shape = Shape { hint: "Persone, gruppi, messaggi, sezioni".into(), focus: true, ..Shape::default() };
+        let shape = Shape { hint: "Persone, room, messaggi, sezioni".into(), focus: true, ..Shape::default() };
         let field = self.field("vai", "Cerca", &q, shape, w, cx, |a, t| (a.jump.query, a.jump.at) = (Some(t), 0));
         let all = self.places(&q, &kit::look(cx));
         self.jump.at = self.jump.at.min(all.len().saturating_sub(1));

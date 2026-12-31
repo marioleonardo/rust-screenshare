@@ -755,7 +755,8 @@ impl Inner {
                 (name, members)
             }
             Some(m) => {
-                let Some(p) = self.meetings.iter().find(|p| p.meeting.id == *m && p.visible(&org, &me.tag)) else {
+                let inside = |p: &&Planned| guest_of(&me.tag) == Some(m) || p.visible(&org, &me.tag);
+                let Some(p) = self.meetings.iter().filter(|p| p.meeting.id == *m).find(inside) else {
                     return self.send(id, &Tell::Refused { message: "questa riunione non c'è più".into() });
                 };
                 let mut only = p.meeting.invited.clone();
@@ -1016,7 +1017,7 @@ impl Inner {
         let (org, me) = (s.org.clone(), s.me.tag.clone());
         let name = clean(&g.name, 60);
         if name.is_empty() {
-            return self.notice(id, "scrivi un nome per il gruppo");
+            return self.notice(id, "scrivi un nome per la room");
         }
         let known = |t: &String| self.homes.iter().any(|h| h.org == org && h.tag == *t);
         let mut members: Vec<String> = g.members.into_iter().filter(known).collect();
@@ -1033,12 +1034,12 @@ impl Inner {
             members.dedup();
         }
         if members.len() > MAX_MEMBERS {
-            return self.notice(id, "troppe persone per un gruppo: crea un canale aperto a tutti");
+            return self.notice(id, "troppe persone per una room: creane una aperta a tutti");
         }
         let at = now();
         if g.id.is_empty() {
             if self.circles.iter().filter(|c| c.org == org).count() >= MAX_GROUPS {
-                return self.notice(id, "ci sono già troppi gruppi");
+                return self.notice(id, "ci sono già troppe room");
             }
             let since = members.iter().map(|m| (m.clone(), at)).collect();
             let door = g.door.map(|d| Door { code: new_code(), closed: false, used: at / 1000, ..d });
@@ -1051,11 +1052,11 @@ impl Inner {
         } else {
             let mine = |c: &&mut Circle| c.org == org && c.group.id == g.id && c.group.by == me;
             let Some(c) = self.circles.iter_mut().find(mine) else {
-                return self.notice(id, "può cambiarlo solo chi lo ha creato");
+                return self.notice(id, "può cambiarla solo chi l'ha creata");
             };
             // Un canale aperto non diventa segreto, né il contrario: chi ha già letto ha letto.
             if c.group.members.is_empty() != members.is_empty() {
-                return self.notice(id, "un canale resta aperto e un gruppo resta chiuso: creane uno nuovo");
+                return self.notice(id, "una room aperta a tutti resta così, e una chiusa anche: creane una nuova");
             }
             if c.group.door.is_some() != g.door.is_some() {
                 return self
@@ -1589,6 +1590,13 @@ impl Inner {
             Ask::Room { code } => self.enter_room(id, &code),
             Ask::Admit { knock, yes } => self.admit(id, knock, yes),
             Ask::Oust { person } => self.oust(id, person),
+            Ask::End { share }
+                if self.shares.get(&share).is_some_and(|l| l.org == s.org && !l.call && l.share.by.id == me.id) =>
+            {
+                for to in self.owners(share) {
+                    self.send(to, &Tell::Stop { share });
+                }
+            }
             Ask::Typing { to } => self.typing(id, &to),
             a @ (Ask::Prefer { .. } | Ask::Key { .. } | Ask::Status { .. } | Ask::Read { .. }) => self.mine(id, a),
             Ask::AskVoice { share, person } if joined(&share) => {
@@ -1828,7 +1836,7 @@ impl Team {
             with == EVERYONE || is_group(with) && !i.circles.iter().any(|c| c.group.id == with && c.group.by == me)
         };
         if shared {
-            return Err("può cancellarla solo chi ha creato il gruppo".into());
+            return Err("può cancellarla solo chi ha creato la room".into());
         }
         match &self.past {
             Some(p) => p.purge(&conv).await,
@@ -1954,7 +1962,7 @@ impl Team {
 
     fn letter(&self, i: &mut Inner, org: &str, own: &str, said: Said) -> Result<Letter, String> {
         let (me, to, body) = (said.from.tag.as_str(), said.to.as_str(), &said.body);
-        let gone = if is_group(to) { "questo gruppo non c'è più" } else { "questa persona non è nel team" };
+        let gone = if is_group(to) { "questa room non c'è più" } else { "questa persona non è nel team" };
         let quiet = matches!(body, Body::Seen { .. } | Body::Delete { .. } | Body::Pin { .. });
         if !quiet {
             i.touch(org, to)?;
@@ -2810,8 +2818,7 @@ mod tests {
     #[test]
     fn le_room_si_archiviano_da_sole() {
         let door = |start, minutes, once, used| Some(Door { start, minutes, once, used, ..Door::default() });
-        let mut i = Inner::default();
-        i.circles = vec![
+        let circles = vec![
             room("fissa", "a", &["a"], None),
             room("usata", "a", &["a"], door(0, 0, false, 100 * DAY)),
             room("dimenticata", "a", &["a"], door(0, 0, false, 0)),
@@ -2819,6 +2826,7 @@ mod tests {
             room("finita", "a", &["a"], door(300 * DAY, 60, true, 299 * DAY)),
             room("riapribile", "a", &["a"], door(300 * DAY, 60, false, 299 * DAY)),
         ];
+        let mut i = Inner { circles, ..Inner::default() };
         i.tidy(400 * DAY);
         let closed = i.circles.iter().filter(|c| c.group.door.as_ref().is_some_and(|d| d.closed));
         let closed: Vec<&str> = closed.map(|c| c.group.id.as_str()).collect();
@@ -2828,13 +2836,13 @@ mod tests {
 
     #[test]
     fn i_gruppi_di_chi_non_c_e_piu_passano_a_un_altro() {
-        let mut i = Inner::default();
-        i.circles = vec![
+        let circles = vec![
             room("suo", "via", &["via", "b", "c"], None),
             room("solo suo", "via", &["via"], None),
             room("aperto", "via", &[], None),
             room("di altri", "b", &["b", "via"], None),
         ];
+        let mut i = Inner { circles, ..Inner::default() };
         let mut other = Inner { circles: i.circles.clone(), ..Inner::default() };
         i.inherit("o", "via", Some("capo"));
         let see = |i: &Inner| -> Vec<String> {

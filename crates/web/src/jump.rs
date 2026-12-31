@@ -1,4 +1,4 @@
-//! Ctrl+K: da qui si arriva a persone, gruppi, messaggi e sezioni senza cercarli.
+//! Ctrl+K: da qui si arriva a persone, room, messaggi e sezioni senza cercarli.
 
 use crate::chat;
 use crate::dom::*;

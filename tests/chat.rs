@@ -8,6 +8,7 @@ use relay::tokio_tungstenite::tungstenite::Message;
 use screenshare::chat::{Content, Tick};
 use screenshare::login;
 use screenshare::team::{Lobby, Phase, State};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -163,8 +164,10 @@ async fn say(ws: &mut Socket, a: Ask) {
     ws.send(Message::text(json(&a))).await.unwrap();
 }
 
-async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
-    let find = async {
+#[track_caller]
+fn hear<'a, T: 'a>(ws: &'a mut Socket, f: impl Fn(Tell) -> Option<T> + 'a) -> impl Future<Output = T> + 'a {
+    let from = std::panic::Location::caller();
+    let find = async move {
         loop {
             if let Message::Text(t) = ws.next().await.expect("chiuso").unwrap() {
                 if let Some(v) = parse(&t).ok().and_then(&f) {
@@ -173,7 +176,10 @@ async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), find).await.expect("messaggio mai arrivato")
+    async move {
+        let r = tokio::time::timeout(Duration::from_secs(10), find).await;
+        r.unwrap_or_else(|_| panic!("messaggio mai arrivato: {from}"))
+    }
 }
 
 async fn letter(ws: &mut Socket) -> (u64, Said) {
