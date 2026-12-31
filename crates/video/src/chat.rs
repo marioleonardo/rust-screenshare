@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MESSAGE_CHARS: usize = 6000;
 /// Come si indica tutto il team al posto di una persona.
 pub const EVERYONE: &str = "";
+/// Così comincia il nome di un messaggio programmato per sé stessi.
+pub const REMINDER: &str = "promemoria-";
 pub const EMOJI: [&str; 40] = [
     "👍", "❤", "😂", "😮", "😢", "🙏", "🎉", "👏", "😀", "😁", "😅", "😊", "😍", "😎", "🤔", "😐", "😴", "😡", "😱",
     "😇", "👋", "👌", "💪", "🙌", "👀", "✅", "❌", "⚠", "❓", "❗", "🔥", "⭐", "💡", "📌", "📎", "📅", "☕", "🍕",
@@ -109,6 +111,19 @@ impl Body {
             Body::Poll { question, .. } => Some(format!("Sondaggio: {question}")),
             _ => None,
         }
+    }
+
+    /// Per una notifica. None se non è un messaggio.
+    pub fn brief(&self) -> Option<String> {
+        let t = match self {
+            Body::Text { text, .. } => text.clone(),
+            Body::File { voice: Some(_), .. } => "Messaggio vocale".into(),
+            Body::File { name, .. } => format!("File: {name}"),
+            Body::Poll { question, .. } => format!("Sondaggio: {question}"),
+            Body::Sealed(s) if s.letter => "Messaggio cifrato".into(),
+            _ => return None,
+        };
+        Some(t.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect())
     }
 
     /// L'allegato da prendere dal server.

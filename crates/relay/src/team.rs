@@ -10,6 +10,7 @@ use crate::mail::{valid, Mail, News};
 use crate::oidc::{Denied, Rank, User, Verifier};
 use crate::past::{Marks, Past};
 use crate::post::{Inbox, Post};
+use crate::push::{Bell, Pusher};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -24,6 +25,7 @@ use tokio::time::{interval, interval_at, timeout};
 use video::admin::Act;
 use video::board::{Board, Op};
 use video::chat::*;
+use video::look::{About, Note};
 use video::team::*;
 
 /// Da fermi deve passare quasi nulla: basta a tenere aperti proxy e router.
@@ -65,6 +67,7 @@ const MAX_LATER: usize = 100;
 /// Oltre questi messaggi in coda si saltano le immagini delle webcam: la voce deve passare.
 const CAMERA_QUEUE: usize = 10;
 const MAX_MEMBERS: usize = 300;
+const MAX_BELLS: usize = 5000;
 
 #[derive(Clone, Copy, Default)]
 struct Here {
@@ -92,6 +95,8 @@ struct Session {
     chat: Option<bool>,
     email: Option<String>,
     rank: Rank,
+    /// Qualcuno la sta guardando.
+    front: bool,
     /// L'ultima immagine della webcam: più di una trentina al secondo non passano.
     shot: Instant,
 }
@@ -135,6 +140,9 @@ struct Plugged {
     seen: u64,
     /// L'accesso con cui è entrato.
     since: u64,
+    /// Dove avvisarlo a pagina chiusa.
+    #[serde(default)]
+    push: Option<Push>,
 }
 
 /// Un dispositivo scollegato: non rientra, né lui né chi usa quell'accesso con un altro nome.
@@ -252,6 +260,8 @@ struct Inner {
     rules: Rules,
     due: HashMap<(String, String), Due>,
     knocks: Vec<Waiter>,
+    /// Avvisi a pagina chiusa da mandare.
+    bells: Vec<Bell>,
     /// Room e dispositivi degli ospiti accettati (vero) o mandati via, finché dura la chiamata.
     met: HashMap<(String, String), bool>,
     minute: Duration,
@@ -268,6 +278,7 @@ pub struct Team {
     pub post: Post,
     pub files: Files,
     mail: Option<Arc<Mail>>,
+    pusher: Option<Pusher>,
     admin: Option<Admin>,
     past: Option<Arc<Past>>,
     data: Option<PathBuf>,
@@ -785,6 +796,12 @@ impl Inner {
                     control: Vec::new(),
                     group: meeting.clone().filter(|m| is_group(m)),
                 };
+                if meeting.is_none() && !only.is_empty() {
+                    let note = Note::new(share.by.name.clone(), "Ti sta chiamando", About::Call);
+                    let others: Vec<String> = only.iter().filter(|t| **t != share.by.tag).cloned().collect();
+                    let with = share.by.tag.clone();
+                    self.ring(&org, &others, &note, &with);
+                }
                 let live = Live::call(org, device, ticket, only, meeting, share);
                 self.shares.insert(number, live);
                 number
@@ -941,7 +958,7 @@ impl Inner {
                 if let Some(n) = (2..).map(|i| format!("{name}-{i}")).find(|n| !taken(n)).filter(|_| taken(&name)) {
                     name = n;
                 }
-                h.devices.push(Plugged { id, name, web: d.web, seen: today, since: u.since });
+                h.devices.push(Plugged { id, name, web: d.web, seen: today, since: u.since, push: None });
                 new = true;
             }
         }
@@ -1220,6 +1237,77 @@ impl Inner {
         }
     }
 
+    /// Avvisa i browser chiusi di queste persone. Se una è davanti a un altro dispositivo, no.
+    fn ring(&mut self, org: &str, tags: &[String], note: &Note, with: &str) {
+        let today = now() / 1000;
+        for h in self.homes.iter().filter(|h| h.org == org && tags.contains(&h.tag) && h.status != Status::Quiet) {
+            if self.sessions.values().any(|s| s.front && s.org == org && s.me.tag == h.tag) {
+                continue;
+            }
+            // Chi non si vede da un mese potrebbe non essere più nel team.
+            let on = h.devices.iter().filter(|d| today.saturating_sub(d.seen) < 30 * DAY);
+            let bell = |p: &Push| Bell { to: p.clone(), note: p.show.dress(note.clone()), with: with.into() };
+            self.bells.extend(on.filter_map(|d| d.push.as_ref()).map(bell));
+        }
+        let many = self.bells.len().saturating_sub(MAX_BELLS);
+        self.bells.drain(..many);
+    }
+
+    fn bell(&mut self, org: &str, said: &Said) {
+        let (me, to) = (&said.from, said.to.as_str());
+        let about = if matches!(said.body, Body::Sealed(_)) { About::Sealed } else { About::Letter };
+        let Some(text) = said.body.brief() else { return };
+        if to == me.tag {
+            if said.id.starts_with(REMINDER) {
+                self.ring(org, &[to.into()], &Note::new("Promemoria", text, about), to);
+            }
+            return;
+        }
+        let named: &[String] = if let Body::Text { mentions, .. } = &said.body { mentions } else { &[] };
+        let place = match self.circle(org, &me.tag, to) {
+            _ if to == EVERYONE => " al team".into(),
+            Some(c) => format!(" in {}", c.group.name),
+            None => String::new(),
+        };
+        let with = if place.is_empty() { me.tag.as_str() } else { to };
+        let Some(readers) = self.readers(org, &me.tag, to) else { return };
+        let called = |h: &Home| named.iter().any(|n| *n == h.tag || n == EVERYONE);
+        let wants = |h: &&&Home| h.tag != me.tag && (called(h) || !h.wishes.mute.iter().any(|m| m == with));
+        let tags: Vec<String> = readers.iter().filter(wants).map(|h| h.tag.clone()).collect();
+        self.ring(org, &tags, &Note::new(format!("{}{place}", me.name), text, about), with);
+    }
+
+    /// Un browser vuole gli avvisi a pagina chiusa, o non li vuole più.
+    fn subscribe(&mut self, id: u64, push: Option<Push>) {
+        let Some(s) = self.sessions.get(&id) else { return };
+        let (org, tag, id) = (s.org.clone(), s.me.tag.clone(), mailbox(&s.org, &s.me.tag, &s.device));
+        if let Some(p) = &push {
+            // Lo stesso browser, prima con un altro accesso o un'altra persona.
+            self.unsubscribe(&p.url);
+        }
+        if let Some(d) = self.home(&org, &tag).devices.iter_mut().find(|d| d.id == id) {
+            d.push = push;
+            self.dirty = true;
+        }
+    }
+
+    /// Chi non fa più parte del team non riceve più avvisi.
+    fn silence(&mut self, org: &str, tag: &str) {
+        for h in self.homes.iter_mut().filter(|h| h.org == org && h.tag == tag) {
+            h.devices.iter_mut().for_each(|d| d.push = None);
+        }
+        self.dirty = true;
+    }
+
+    fn unsubscribe(&mut self, url: &str) {
+        for d in self.homes.iter_mut().flat_map(|h| h.devices.iter_mut()) {
+            if d.push.as_ref().is_some_and(|p| p.url == url) {
+                d.push = None;
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Un client che non legge più viene scollegato: rientrerà con lo stato aggiornato.
     fn send(&mut self, id: u64, m: &Tell) {
         if self.sessions.get(&id).is_some_and(|s| s.tx.try_send(text(m)).is_err()) {
@@ -1460,6 +1548,12 @@ impl Inner {
             Ask::Hello { .. } => {}
             Ask::Rename { device, name } => self.rename(id, &device, &name),
             Ask::Unplug { device } => self.unplug(id, &device),
+            Ask::Push { push } => self.subscribe(id, push),
+            Ask::Front { on } => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    s.front = on;
+                }
+            }
             Ask::Share { title, only, group } => {
                 self.shares.retain(|_, l| l.live || l.since.elapsed() < GRANT);
                 let mine = self.shares.values().filter(|l| !l.call && l.org == s.org && l.share.by.id == me.id).count();
@@ -1728,6 +1822,7 @@ impl Team {
             post: Post::new(cfg.amqp.as_ref().map(|a| a.0.as_str())),
             files: Files::new(cfg.data.as_ref(), cfg.max_file),
             mail: mail.map(Arc::new),
+            pusher: cfg.oidc.as_ref().and_then(|_| Pusher::new(cfg.data.as_deref(), cfg.push.clone())),
             admin: admin.map(|(o, z)| Admin::new(o, z.clone(), cfg.data.as_ref())),
             data: cfg.data.clone(),
             apps: Apps::new(cfg),
@@ -1868,7 +1963,9 @@ impl Team {
         if keeps {
             new |= h.boxes.insert(name.clone(), today).is_none_or(|old| today - old.min(today) > DAY);
         }
-        let ready = Tell::Ready { boot: self.boot.clone(), pass, max_file: self.files.max, mail: self.mail.is_some() };
+        let push = self.pusher.as_ref().map(|p| p.public.clone()).unwrap_or_default();
+        let ready =
+            Tell::Ready { boot: self.boot.clone(), pass, max_file: self.files.max, mail: self.mail.is_some(), push };
         i.refresh();
         drop(i);
         if new {
@@ -1993,6 +2090,7 @@ impl Team {
             None => None,
         };
         i.remind(org, &said.from, to, body);
+        i.bell(org, &said);
         Ok(Letter { said, boxes, kept, file })
     }
 
@@ -2283,6 +2381,8 @@ impl Team {
         let Some((org, person)) = i.sessions.get(&id).map(|s| (s.org.clone(), s.me.id)) else { return };
         i.tickets.retain(|_, t| t.org != org || t.me.id != person);
         i.shares.retain(|_, l| l.call || l.org != org || l.share.by.id != person);
+        let out = i.sessions.get(&id).map(|s| s.me.tag.clone()).unwrap_or_default();
+        i.silence(&org, &out);
         i.sessions.retain(|_, s| s.org != org || s.me.id != person);
         i.refresh();
     }
@@ -2306,6 +2406,9 @@ impl Team {
         i.tickets.retain(|_, t| !hit(&t.org, &t.me.tag));
         i.shares.retain(|_, l| l.call && gone.1.is_some() || !hit(&l.org, &l.share.by.tag));
         out.into_iter().for_each(|id| i.forget(id));
+        if let Some(t) = &gone.1 {
+            i.silence(gone.0, t);
+        }
         if !matches!(c, Change::Out { forever: false, .. }) {
             i.homes.retain(|h| !hit(&h.org, &h.tag));
             i.later.retain(|l| !hit(&l.org, &l.said.from.tag));
@@ -2423,6 +2526,7 @@ impl Team {
             chat: None,
             email: u.email,
             rank: u.rank,
+            front: false,
             shot: Instant::now(),
         };
         i.sessions.insert(id, s);
@@ -2565,6 +2669,10 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                 match m {
                     Some(Ok(_)) if count > MESSAGES_PER_SECOND => {}
                     Some(Ok(Message::Text(t))) => match parse(&t) {
+                        Ok(Ask::Push { push: Some(p) }) if !team.pusher.as_ref().is_some_and(|x| x.valid(&p)) => {
+                            let m = "questo browser usa un servizio di avvisi che il server non conosce";
+                            team.inner.lock().unwrap().notice(id, m);
+                        }
                         Ok(Ask::Inbox { keeps }) => {
                             inbox = None;
                             name = None;
@@ -2684,7 +2792,6 @@ struct Letter {
     file: Option<(String, String, PathBuf)>,
 }
 
-/// I lavori da fare ogni tanto: salvare, mandare gli avvisi, buttare il vecchio.
 /// L'ora in quel fuso. None se il fuso non esiste.
 fn local(zone: &str, secs: u64) -> Option<jiff::ZonedDateTime> {
     let fine = !zone.is_empty() && zone.len() <= 64;
@@ -2704,6 +2811,7 @@ fn again(m: &mut Meeting) -> Option<()> {
     Some(())
 }
 
+/// I lavori da fare ogni tanto: salvare, mandare gli avvisi, buttare il vecchio.
 pub async fn chores(team: Arc<Team>) {
     let mut tick = interval(Duration::from_secs(1));
     let mut n = 0u64;
@@ -2733,6 +2841,16 @@ pub async fn chores(team: Arc<Team>) {
                 i.later.push(Pending { org, said: Said { at: now() + 60_000, ..said } });
                 i.dirty = true;
             }
+        }
+        let bells = std::mem::take(&mut team.inner.lock().unwrap().bells);
+        if !bells.is_empty() {
+            let team = team.clone();
+            tokio::spawn(async move {
+                let Some(p) = &team.pusher else { return };
+                for url in p.ring(bells).await {
+                    team.inner.lock().unwrap().unsubscribe(&url);
+                }
+            });
         }
         if let Some(mail) = &team.mail {
             for (to, from) in team.overdue() {

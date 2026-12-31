@@ -3,6 +3,7 @@
 use crate::chat;
 use crate::dom::*;
 use crate::look::{change, look};
+use crate::push;
 use crate::team::ask;
 use seal::Standing;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,8 @@ use video::chat::{Rule, Status};
 use video::look::*;
 use video::team::Ask;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Element, HtmlElement, HtmlInputElement, Notification, NotificationOptions, NotificationPermission};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{Element, HtmlElement, HtmlInputElement, Notification, NotificationOptions};
 
 /// L'ultima è solo per gli amministratori.
 const TOPICS: [&str; 7] =
@@ -144,7 +146,7 @@ fn looks() -> Vec<Element> {
     ];
     out.extend(Part::ALL.iter().copied().map(|p| check(p.label(), l.shows(p), move |on| change(|l| l.set(p, on)))));
     out.push(button("", "Torna com'era all'inizio", || {
-        change(|l| *l = Look { enter: l.enter, preview: l.preview, ..Look::default() });
+        change(|l| *l = Look { enter: l.enter, show: l.show, ..Look::default() });
         draw();
     }));
     out
@@ -182,6 +184,9 @@ fn profile() -> Vec<Element> {
             crate::team::update();
         }),
     ];
+    if push::can_install() {
+        all.push(button("", "Installa Rustrovo su questo dispositivo", push::install));
+    }
     let v = crate::team::app();
     if !v.is_empty() {
         let a = el("a", "", &format!("Scarica Rustrovo {v} per computer"));
@@ -240,15 +245,23 @@ fn messages() -> Vec<Element> {
         check("Invio manda il messaggio", l.enter, |on| change(|l| l.enter = on)),
         hint("Altrimenti lo manda Ctrl+Invio."),
     ];
-    if js_sys::Reflect::has(&web_sys::window().unwrap(), &"Notification".into()).unwrap_or(false) {
-        let on = Notification::permission() == NotificationPermission::Granted && kept::<u8>("avvisi") == Some(1);
-        out.push(check("Notifiche del browser", on, |on| {
+    if push::offered() {
+        out.push(check("Notifiche del browser", push::wanted(), |on| {
             keep("avvisi", &(on as u8));
-            if on {
-                let _ = Notification::request_permission();
-            }
+            spawn_local(async move {
+                if let Ok(p) = Notification::request_permission().map(JsFuture::from).ok().filter(|_| on).ok_or(()) {
+                    let _ = p.await;
+                }
+                push::renew();
+                draw();
+            });
         }));
-        out.push(check("Mostra il testo nelle notifiche", l.preview, |on| change(|l| l.preview = on)));
+        out.push(hint(&push::story()));
+        out.push(label("Cosa si vede"));
+        out.push(pick(l.show, Show::ALL, Show::label, |show| {
+            change(|l| l.show = show);
+            push::renew();
+        }));
     }
     let (o, me, _) = chat::office();
     if me.tag.is_empty() {
@@ -392,11 +405,13 @@ fn privacy() -> Vec<Element> {
     out
 }
 
-pub fn notify(title: &str, body: &str) {
-    if kept::<u8>("avvisi") != Some(1) || Notification::permission() != NotificationPermission::Granted {
+/// Se il browser è iscritto agli avvisi, ci pensa il server.
+pub fn notify(n: Note) {
+    if push::on() || !push::wanted() {
         return;
     }
+    let n = look().show.dress(n);
     let o = NotificationOptions::new();
-    o.set_body(body);
-    let _ = Notification::new_with_options(title, &o);
+    o.set_body(&n.text);
+    let _ = Notification::new_with_options(&n.title, &o);
 }

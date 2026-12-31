@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
 /// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
-pub const LEVEL: u32 = 3;
+pub const LEVEL: u32 = 4;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -128,6 +128,18 @@ pub enum Input {
         #[serde(default)]
         meta: bool,
     },
+}
+
+/// L'iscrizione di un browser agli avvisi a pagina chiusa.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Push {
+    pub url: String,
+    pub key: String,
+    pub auth: String,
+    /// La pagina di questo server, per dire al servizio chi manda gli avvisi.
+    pub site: String,
+    #[serde(default)]
+    pub show: crate::look::Show,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -273,6 +285,14 @@ pub enum Ask {
     /// Ferma una mia trasmissione, da qualunque dei miei dispositivi.
     End {
         share: u32,
+    },
+    /// Avvisa questo browser anche a pagina chiusa, o smetti.
+    Push {
+        push: Option<Push>,
+    },
+    /// La finestra è sotto gli occhi, o non lo è più: se lo è, gli altri dispositivi non suonano.
+    Front {
+        on: bool,
     },
     /// Fa uscire un ospite che è già dentro.
     Oust {
@@ -424,6 +444,9 @@ pub enum Tell {
         max_file: u64,
         /// Il server può mandare inviti per posta.
         mail: bool,
+        /// Chiave per gli avvisi a pagina chiusa; vuota se il server non li manda.
+        #[serde(default)]
+        push: String,
     },
     Contacts {
         contacts: Vec<Contact>,

@@ -19,11 +19,9 @@ use tokio::time::timeout;
 use video::admin::Desk;
 use video::board::{Board, Op};
 use video::chat::*;
+use video::look::{About, Note};
 use video::proto::Shape;
 use video::team::*;
-
-/// Come cominciano gli id dei promemoria.
-const REMINDER: &str = "promemoria-";
 
 /// Il server si fa sentire ogni 50 secondi.
 const SILENCE: Duration = Duration::from_secs(120);
@@ -112,7 +110,9 @@ pub struct State {
     /// Qualcosa non è andato, da far sapere.
     pub notice: Option<String>,
     /// Novità da notificare: titolo e testo.
-    pub notes: Vec<(String, String)>,
+    pub notes: Vec<Note>,
+    /// Il server sa che questa finestra è davanti.
+    pub front: bool,
     /// Com'è andata con l'ultima riunione salvata.
     pub planned: Option<(String, bool)>,
     /// La pagina di chi amministra, e com'è andata l'ultima richiesta.
@@ -296,6 +296,12 @@ impl Lobby {
         let _ = self.tx.send(Cmd::Ask(a));
     }
 
+    /// Dice al server se la finestra è sotto gli occhi: se lo è, il telefono non suona.
+    pub fn front(&self, on: bool) {
+        self.shared.update(|s| s.front = on);
+        self.ask(Ask::Front { on });
+    }
+
     /// Prima di una nuova richiesta da amministratore: la risposta di prima non vale più.
     pub fn forget_ruled(&self) {
         self.shared.update(|s| s.ruled = None);
@@ -402,7 +408,7 @@ impl Lobby {
     }
 
     /// Con "Non disturbare" non ce ne sono.
-    pub fn take_notes(&self) -> Vec<(String, String)> {
+    pub fn take_notes(&self) -> Vec<Note> {
         let mut s = self.shared.state.lock().unwrap();
         let all = std::mem::take(&mut s.notes);
         let me = s.me.as_ref().and_then(|m| s.card(&m.tag));
@@ -836,7 +842,7 @@ async fn connected(
                         }
                         match m {
                             Tell::Said { n, said } => received(shared, back, n, said),
-                            Tell::Ready { boot, pass, max_file, mail } => {
+                            Tell::Ready { boot, pass, max_file, mail, .. } => {
                                 if shared.kind == Kind::Window {
                                     // L'agente può averci scritto mentre ci si collegava.
                                     let mut b = shared.book.lock().unwrap();
@@ -951,8 +957,9 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
         _ => None,
     };
     if let (true, Some(text)) = (new && mine && said.id.starts_with(REMINDER), &text) {
-        shared.update(|s| s.notes.push(("Promemoria".into(), text.clone())));
+        shared.update(|s| s.notes.push(Note::new("Promemoria", text.clone(), About::Letter)));
     }
+    let about = if matches!(said.body, Body::Sealed(_)) { About::Sealed } else { About::Letter };
     if let Some(text) = text.filter(|_| new && !mine) {
         let title = match group {
             _ if with == EVERYONE => format!("{} al team", said.from.name),
@@ -962,7 +969,7 @@ fn received(shared: &Arc<Shared>, back: &UnboundedSender<Cmd>, n: u64, said: Sai
         shared.update(|s| {
             s.typing.remove(&with);
             if called || !s.office.mine.mute.contains(&with) {
-                s.notes.push((title, text));
+                s.notes.push(Note::new(title, text, about));
             }
         });
         if with != EVERYONE && !is_group(&with) {
@@ -1119,7 +1126,7 @@ fn news(shared: &Shared, m: Tell) {
         Tell::Knocks { list } => {
             for k in list.iter().filter(|k| !s.knocks.iter().any(|o| o.id == k.id)) {
                 let text = format!("Vuole entrare in {}", s.title(&k.group).unwrap_or_default());
-                s.notes.push((format!("{} (ospite)", k.name), text));
+                s.notes.push(Note::new(format!("{} (ospite)", k.name), text, About::Event));
             }
             s.knocks = list;
         }
@@ -1159,7 +1166,7 @@ fn news(shared: &Shared, m: Tell) {
                     && (c.ring || c.meeting.is_some())
                 {
                     let text = if c.ring { "Ti sta chiamando".into() } else { format!("È iniziata: {}", c.title) };
-                    s.notes.push((c.by.name.clone(), text));
+                    s.notes.push(Note::new(c.by.name.clone(), text, About::Call));
                 }
             }
             rung.retain(|r| calls.iter().any(|c| c.id == *r));

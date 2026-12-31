@@ -11,6 +11,7 @@ mod jump;
 mod look;
 mod people;
 mod plan;
+mod push;
 mod rooms;
 mod setup;
 mod team;
@@ -24,5 +25,6 @@ pub fn start() {
     look::setup();
     jump::setup();
     home::setup();
+    push::setup();
     team::setup();
 }

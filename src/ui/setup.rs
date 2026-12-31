@@ -10,7 +10,7 @@ use crate::team::{Phase, State};
 use crate::voice::{self, Noise};
 use gpui_kit::component::{Disableable, Sizable};
 use video::chat::{Rule, Status};
-use video::look::{Accent, Clock, Density, How, Look, Part, Shape, Theme};
+use video::look::{Accent, Clock, Density, How, Look, Part, Shape, Show, Theme};
 use video::team::Ask;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -160,7 +160,7 @@ impl App {
             parts = parts.child(check(p.label(), on, cx, move |a, on, w, cx| a.dressed(w, cx, |l| l.set(*p, on))));
         }
         let again = button("Torna com'era all'inizio").on_click(does(cx, |a, w, cx| {
-            a.dressed(w, cx, |l| *l = Look { enter: l.enter, preview: l.preview, ..Look::default() })
+            a.dressed(w, cx, |l| *l = Look { enter: l.enter, show: l.show, ..Look::default() })
         }));
         kit::column()
             .gap_4()
@@ -325,10 +325,10 @@ impl App {
         let l = self.squad.prefs.look.clone();
         let enter = check("Invio manda il messaggio", l.enter, cx, |a, on, w, cx| a.dressed(w, cx, |l| l.enter = on));
         let how = if l.enter { "Con Maiusc+Invio vai a capo." } else { "Con Ctrl+Invio mandi il messaggio." };
-        let name = "Mostra il testo nelle notifiche";
-        let preview = check(name, l.preview, cx, |a, on, w, cx| a.dressed(w, cx, |l| l.preview = on));
+        let show = pills(Show::ALL, l.show, Show::label, cx, |a, v, w, cx| a.dressed(w, cx, |l| l.show = v));
+        let show = kit::column().gap_2().child(strong("Cosa si vede nelle notifiche")).child(show.flex_wrap());
         let page = kit::column().gap_4();
-        let page = page.child(kit::column().gap_1().child(enter).child(weak(how, cx))).child(preview);
+        let page = page.child(kit::column().gap_1().child(enter).child(weak(how, cx))).child(show);
         let Some(s) = s else { return page };
         let mut mail = kit::column().gap_2().child(strong("Avvisi per posta"));
         if !s.office.rules.mail {

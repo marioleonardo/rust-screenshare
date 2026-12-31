@@ -271,7 +271,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     wait("risposta", || find(&b_id("1")).is_some());
     wait("letto", || find(&first.id).is_some_and(|m| m.tick == Tick::Read && m.reactions[&b] == "🎉"));
     assert_eq!(anna.book(|k| k.unread()), Some(1));
-    assert!(anna.take_notes().iter().any(|n| n == &("Bruno Prova".to_string(), "eccomi".to_string())));
+    assert!(anna.take_notes().iter().any(|n| n.title == "Bruno Prova" && n.text == "eccomi"));
     anna.read(&b);
     let read = hear(&mut bruno, |t| match t {
         Tell::Said { said: Said { body: Body::Seen { ids, read: true }, .. }, .. } => Some(ids),
@@ -314,7 +314,7 @@ async fn messaggi_e_file_restano_sui_computer() {
     let agent = lobby(&s.addr, Kind::Agent);
     ready(&agent);
     say(&mut bruno, Ask::Say { id: b_id("5"), to: me.tag.clone(), body: text("mentre non c'eri") }).await;
-    wait("notifica dell'agente", || agent.take_notes().iter().any(|n| n.1 == "mentre non c'eri"));
+    wait("notifica dell'agente", || agent.take_notes().iter().any(|n| n.text == "mentre non c'eri"));
     let anna = lobby(&s.addr, Kind::Window);
     ready(&anna);
     let new = anna.book(|k| k.thread(&b).unwrap().messages.clone()).unwrap();

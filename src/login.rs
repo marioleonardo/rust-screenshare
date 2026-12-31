@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use video::look::{How, Opening};
+use video::look::{How, Note, Opening};
 use video::team::Login;
 
 const WAIT: Duration = Duration::from_secs(300);
@@ -261,9 +261,9 @@ mod secret {
 
 impl Prefs {
     /// Le notifiche come le vuole chi le legge.
-    pub fn hush(&self, notes: Vec<(String, String)>) -> Vec<(String, String)> {
-        let hide = |(t, n)| (t, if self.look.preview { n } else { "Nuovo messaggio".into() });
-        notes.into_iter().map(hide).collect()
+    pub fn hush(&self, notes: Vec<Note>) -> Vec<(String, String)> {
+        let dress = |n| self.look.show.dress(n);
+        notes.into_iter().map(dress).map(|n| (n.title, n.text)).collect()
     }
 }
 

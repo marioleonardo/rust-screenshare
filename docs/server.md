@@ -192,6 +192,8 @@ I ruoli possono avere altri nomi: `OIDC_ADMIN_ROLE` e `OIDC_OWNER_ROLE`.
 
 **Cronologia.** Sta nella cartella `DATA`, o su un archivio compatibile con S3 come [RustFS](https://rustfs.com), se c'è `S3_ENDPOINT`. Il bucket va creato prima. I messaggi delle chat cifrate ci finiscono cifrati. Chi scrive in una chat conservata lo vede scritto in alto. Il server può anche avvisare per posta chi non legge un messaggio, se ha `SMTP_URL` e la persona lo accende: l'avviso dice solo chi ha scritto.
 
+**Notifiche nel browser.** Arrivano anche a pagina chiusa passando dal servizio del browser (Google, Apple, Mozilla o Microsoft): il server deve poterlo raggiungere in uscita, porta 443. Il contenuto è cifrato e il servizio non lo legge; vede solo che è arrivato un avviso. La chiave sta in `DATA/push.key`: senza `DATA` cambia a ogni riavvio, e fino a quando non si riapre la pagina gli avvisi non arrivano.
+
 **In due senza passare dal server.** Quando guarda una sola persona dall'app, il server fa incontrare i due computer e il video va diretto; se arriva un terzo si torna sul server, senza interruzioni. Voce, puntatori e permessi passano sempre di qui.
 
 Bisogna aprire in UDP la porta del server e quella dopo (7878 e 7879): servono a dire a ognuno con che indirizzo si vede da fuori. In alternativa `STUN=host:porta,host:porta`. `DIRECT=off` spegne tutto, per esempio se le persone non devono conoscere l'indirizzo l'una dell'altra.

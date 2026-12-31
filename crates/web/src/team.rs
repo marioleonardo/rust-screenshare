@@ -78,14 +78,28 @@ fn browser() -> String {
 
 /// Il codice di questa scheda: resta ricaricando, così non sembra un dispositivo nuovo.
 fn device() -> String {
-    saved("device").unwrap_or_else(|| {
+    held("device").unwrap_or_else(|| {
         let new = window().crypto().map(|c| c.random_uuid()).unwrap_or_default();
-        let _ = store().set_item("device", &new);
+        let _ = vault().set_item("device", &new);
         new
     })
 }
 
-/// Il refresh token resta in questa scheda e sparisce con lei.
+/// Resta collegato anche dopo aver chiuso la pagina. In quella installata sì, se non si dice di no.
+fn stays() -> bool {
+    kept::<u8>("resta").map_or_else(crate::push::installed, |r| r == 1)
+}
+
+/// Dove sta l'accesso: in questa scheda, e sparisce con lei, oppure in questo browser.
+fn vault() -> Storage {
+    let local = stays().then(|| window().local_storage().ok().flatten()).flatten();
+    local.unwrap_or_else(store)
+}
+
+fn held(k: &str) -> Option<String> {
+    vault().get_item(k).ok().flatten().filter(|v| !v.is_empty())
+}
+
 fn store() -> Storage {
     window().session_storage().ok().flatten().expect("sessionStorage")
 }
@@ -137,15 +151,21 @@ pub fn setup() {
             }
         })
     });
+    get::<HtmlInputElement>("stay").set_checked(stays());
+    on("stay", "change", || keep("resta", &(get::<HtmlInputElement>("stay").checked() as u8)));
     on("signout", "click", || {
         set_mic(false);
         set_cam(false);
         chat::forget();
+        crate::push::leave();
+        for k in ["refresh", "device"] {
+            let _ = vault().remove_item(k);
+        }
         let _ = store().clear();
         with(|t| *t = Team { login: t.login.take(), ..Team::default() });
         calls();
         show("inside", false);
-        show("signin", true);
+        show_login(true);
         ["tshare", "orlink", "newmeeting", "plan"].into_iter().for_each(|i| show(i, false));
         fill(&get("meetings"), []);
         text("mstate", "Per vedere le riunioni entra prima nel team.");
@@ -201,7 +221,7 @@ pub fn setup() {
     if let Some((meeting, pin)) = invited() {
         // Chi ha il link entra senza account: il resto della pagina non serve.
         let room = meeting.is_empty();
-        let known = saved("refresh").is_some();
+        let known = held("refresh").is_some();
         let code = pin.clone();
         let staff = move || {
             let _ = store().set_item("room", &code);
@@ -274,7 +294,7 @@ pub fn setup() {
                 return state(&format!("Accesso non riuscito: {e}"));
             }
         }
-        if saved("refresh").is_some() {
+        if held("refresh").is_some() {
             connect().await;
         } else if q("entra").is_some() {
             if let Err(e) = sign_in().await {
@@ -569,22 +589,24 @@ async fn tokens(what: &[(&str, &str)]) -> Result<(String, String), String> {
     all.push(("client_id", &l.web_client_id));
     let r = fetch(&to, Some(form(&all))).await?;
     if let Some(t) = field(&r, "refresh_token") {
-        let _ = store().set_item("refresh", &t);
+        let _ = vault().set_item("refresh", &t);
     }
     Ok((field(&r, "id_token").ok_or("risposta incompleta")?, field(&r, "access_token").ok_or("risposta incompleta")?))
 }
 
 async fn connect() {
-    let Some(refresh) = saved("refresh") else { return };
+    let Some(refresh) = held("refresh") else { return };
     state("Collegamento…");
     let t = tokens(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)]).await;
     let (id_token, access_token) = match t {
         Ok(t) => t,
+        // Un'altra scheda lo ha rinnovato nello stesso momento.
+        Err(_) if held("refresh").is_some_and(|r| r != refresh) => return later(500, || spawn_local(connect())),
         Err(e) if e.contains("400") || e.contains("401") => {
-            let _ = store().remove_item("refresh");
+            let _ = vault().remove_item("refresh");
             set_mic(false);
             show("inside", false);
-            show("signin", true);
+            show_login(true);
             return state("L'accesso è scaduto: rifallo per tornare nel team.");
         }
         Err(_) => {
@@ -604,6 +626,11 @@ async fn connect() {
     };
     let s = Socket::raw("/team", json(&hello), event);
     with(|t| (t.socket, t.listen) = (Some(s), true));
+}
+
+fn show_login(on: bool) {
+    show("signin", on);
+    show("staying", on);
 }
 
 /// La versione dell'app che offre il server; vuota se non c'è.
@@ -634,7 +661,7 @@ fn event(r: Raw) {
                     later(4000, visit);
                     return;
                 }
-                if saved("refresh").is_some() {
+                if held("refresh").is_some() {
                     state("Connessione persa, riprovo…");
                     later(2000 + (js_sys::Math::random() * 3000.0) as i32, || spawn_local(connect()));
                 }
@@ -666,7 +693,7 @@ fn event(r: Raw) {
                 false => format!("Collegato come {}", me.name),
             });
             let _ = store().remove_item("fresh");
-            show("signin", false);
+            show_login(false);
             show("inside", true);
             with(|t| (t.me, t.app) = (me.id, app));
             if with(|t| t.guest.is_some()) {
@@ -695,13 +722,13 @@ fn event(r: Raw) {
         }
         Tell::Error { message, again, cut } => {
             if cut {
-                let _ = store().remove_item("device");
+                let _ = vault().remove_item("device");
                 let _ = store().set_item("fresh", "1");
                 show("inside", false);
-                show("signin", true);
+                show_login(true);
             }
             if !again {
-                let _ = store().remove_item("refresh");
+                let _ = vault().remove_item("refresh");
                 set_mic(false);
             }
             state(&message);

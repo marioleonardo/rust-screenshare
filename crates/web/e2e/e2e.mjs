@@ -19,7 +19,9 @@ const run = (name, args = [], env = {}) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
+// SOLO=parola fa girare solo le prove che la contengono (regola: "una|altra").
 const test = async (name, f) => {
+  if (!new RegExp(process.env.SOLO ?? "").test(name)) return;
   try {
     const skipped = await f();
     console.log(skipped ? `saltato  ${name}: ${skipped}` : `ok       ${name}`);
@@ -55,11 +57,14 @@ run("relay", [], { LISTEN: `127.0.0.1:${port}` });
 await sleep(400);
 const browser = await chromium.launch();
 const errors = [];
+// Il browser completo chiede l'icona anche al finto accesso, e in incognito non ha il servizio degli avvisi.
+const known = (m) => m.location().url === `http://127.0.0.1:${port + 200}/favicon.ico` || m.text().includes("Push API in incognito");
+const complain = (m) => known(m) || errors.push(m.text());
 const open = async (url, opts = {}) => {
   const ctx = await browser.newContext(opts);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("console", (m) => m.type() === "error" && complain(m));
   await page.goto(url);
   return page;
 };
@@ -272,12 +277,12 @@ run("relay", [], { LISTEN: `127.0.0.1:${tport}`, GUESTS: "on", HISTORY: "choice"
 await sleep(500);
 // Il primo byte dice se è voce o webcam.
 const kind = (page, b) => (b[0] === 2 ? page.voice : page.cam);
-const member = async (who) => {
-  const ctx = await loud.newContext({ permissions: ["microphone", "camera"], viewport: { width: 1100, height: 700 } });
+const member = async (who, from = loud) => {
+  const ctx = await from.newContext({ permissions: ["microphone", "camera"], viewport: { width: 1100, height: 700 } });
   await ctx.addInitScript(fakeScreen);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("console", (m) => m.type() === "error" && complain(m));
   // Conta i pacchetti voce, per vedere davvero chi parla e quando.
   page.voice = { out: 0, in: 0 };
   page.cam = { out: 0, in: 0 };
@@ -583,6 +588,62 @@ await test("una room col suo link, e un ospite alla porta", async () => {
   await anna.waitForFunction(() => /Gina \(ospite\)/.test(document.getElementById("cpeople").textContent));
   await anna.click("#hangup");
   for (const p of [guest, anna, bruno]) await p.close();
+});
+await test("pagina installabile, avvisi a pagina chiusa, resta collegato", async () => {
+  // Il Chromium ridotto nega sempre le notifiche.
+  const whole = await chromium.launch({ channel: "chromium" });
+  const anna = await member("anna", whole);
+  const ctx = anna.context();
+  const manifest = await anna.evaluate(async () => (await fetch("manifest.webmanifest")).json());
+  for (const i of manifest.icons) assert.equal((await ctx.request.get(`${tbase}/${i.src}`)).status(), 200);
+  await ctx.grantPermissions(["notifications", "microphone"]);
+  await anna.click("#tab-settings");
+  await anna.click("#topics >> text=Messaggi e avvisi");
+  await anna.click("text=Notifiche del browser");
+  // Qui il servizio del browser non c'è: la pagina lo dice, e suona da sola.
+  await anna.waitForSelector("text=/Arrivano (solo a pagina aperta|anche a pagina chiusa)/", { timeout: 30000 });
+  await anna.click("text=Solo chi scrive");
+  assert.equal(await anna.evaluate(() => JSON.parse(localStorage.aspetto).show), "who");
+  if (shots) await anna.screenshot({ path: `${shots}/avvisi.png` });
+
+  // L'avviso arriva al browser come se lo mandasse il servizio.
+  const cdp = await ctx.newCDPSession(anna);
+  const found = new Promise((ok) => cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => e.registrations[0] && ok(e.registrations[0])));
+  await cdp.send("ServiceWorker.enable");
+  const { registrationId } = await found;
+  const page = await ctx.newPage();
+  await page.goto("about:blank");
+  await anna.close();
+  const cdp2 = await ctx.newCDPSession(page);
+  await cdp2.send("ServiceWorker.enable");
+  const data = JSON.stringify({ title: "Bruno Prova", text: "Nuovo messaggio", with: "g1" });
+  await cdp2.send("ServiceWorker.deliverPushMessage", { origin: tbase, registrationId, data });
+  await sleep(500);
+  await page.goto(`${tbase}/sw.js`);
+  const shown = await page.evaluate(async () => {
+    const r = await navigator.serviceWorker.getRegistration("/");
+    return (await r.getNotifications()).map((n) => [n.title, n.body, n.data.chat]);
+  });
+  assert.deepEqual(shown, [["Bruno Prova", "Nuovo messaggio", "g1"]]);
+
+  // Senza chiederlo, chiudendo la scheda si esce; chiedendolo no.
+  await page.goto(tbase);
+  await page.waitForSelector("#signin:not([hidden])");
+  await page.check("#stay");
+  await page.click("#signin");
+  await page.click("#anna");
+  await page.waitForSelector("#inside:not([hidden])");
+  await page.close();
+  const again = await ctx.newPage();
+  // Il clic su un avviso apre quella conversazione.
+  await again.goto(`${tbase}/#chat=`);
+  await again.waitForSelector('#chead:has-text("Tutto il team")');
+  await again.click("#tab-team");
+  await again.click("#signout");
+  await again.reload();
+  await again.waitForSelector("#signin:not([hidden])");
+  assert.equal(await again.evaluate(() => localStorage.refresh ?? null), null);
+  await whole.close();
 });
 await test("la stessa persona da due browser, e uno si scollega", async () => {
   const one = await member("anna");
