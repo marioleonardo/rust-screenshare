@@ -12,6 +12,7 @@ mod mjpeg;
 pub mod ogg;
 mod params;
 pub mod proto;
+pub mod segment;
 pub mod stun;
 pub mod synth;
 pub mod team;

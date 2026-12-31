@@ -20,7 +20,6 @@ use web_sys::*;
 
 const KEEP: usize = 2000;
 const PAGE: usize = 150;
-const MAX_FILE: f64 = 20e6;
 /// Un vocale dura al massimo dieci minuti.
 const LONG: f64 = 600e3;
 const QUICK: [&str; 4] = ["👍", "❤", "😂", "🎉"];
@@ -65,6 +64,8 @@ struct Chat {
     with: Option<String>,
     filter: Filter,
     pass: String,
+    /// Il file più grande che il server accetta.
+    max_file: u64,
     /// Numero di consegna dei file non ancora scaricati: finché non si conferma il server li tiene.
     files: HashMap<String, u64>,
     typing: HashMap<String, (String, f64)>,
@@ -694,8 +695,9 @@ pub async fn bytes(b: &Blob) -> Result<Vec<u8>, String> {
 }
 
 async fn upload(f: &Blob, key: Option<&str>) -> Result<String, String> {
-    if f.size() > MAX_FILE {
-        return Err("dal browser si arriva a 20 MB, per quelli più grandi usa l'app".into());
+    let most = with(|c| c.max_file);
+    if f.size() > most as f64 {
+        return Err(format!("questo server accetta file fino a {} MB", most >> 20));
     }
     let body: JsValue = match key {
         Some(k) => js_sys::Uint8Array::from(&seal::seal_file(k, &bytes(f).await?)?[..]).into(),
@@ -807,8 +809,8 @@ fn received(n: Option<u64>, said: Said) {
 
 pub fn event(m: Tell) {
     match m {
-        Tell::Ready { pass, push, .. } => {
-            with(|c| c.pass = pass);
+        Tell::Ready { pass, push, max_file, .. } => {
+            with(|c| (c.pass, c.max_file) = (pass, max_file));
             crate::push::ready(push);
             // Quello che non era partito parte adesso.
             let old: Vec<(String, String, Body)> = with(|c| {

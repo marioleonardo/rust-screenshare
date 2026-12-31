@@ -2,6 +2,7 @@
 # transcribe.cpp non deve adattarsi al computer che lo compila, ma andare bene per tutti.
 TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF"
 
+# I conti sulle immagini vanno a quattro per volta: tutti i browser lo sanno fare dal 2023.
 [target.wasm32-unknown-unknown]
 # WebCodecs in web-sys è ancora dietro questa opzione.
-rustflags = ["--cfg=web_sys_unstable_apis"]
+rustflags = ["--cfg=web_sys_unstable_apis", "-C", "target-feature=+simd128"]

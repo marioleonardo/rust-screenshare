@@ -11,13 +11,16 @@ use std::cell::RefCell;
 use video::chat::{Rule, Status};
 use video::look::*;
 use video::team::Ask;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::{prelude::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{Element, HtmlElement, HtmlInputElement, Notification, NotificationOptions};
+use web_sys::{
+    Element, HtmlElement, HtmlInputElement, HtmlSelectElement, MediaDeviceInfo, MediaDeviceKind, MediaStream,
+    MediaStreamConstraints, MediaStreamTrack, Notification, NotificationOptions,
+};
 
 /// L'ultima è solo per gli amministratori.
 const TOPICS: [&str; 7] =
-    ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio", "Privacy", "I miei dispositivi", "Organizzazione"];
+    ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio e webcam", "Privacy", "I miei dispositivi", "Organizzazione"];
 
 /// Lavoro che il browser fa sul microfono.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -36,6 +39,28 @@ impl Default for Sound {
 
 pub fn sound() -> Sound {
     kept("audio").unwrap_or_default()
+}
+
+/// Quale microfono e quale webcam, se non quelli del sistema.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gear {
+    pub mic: String,
+    pub cam: String,
+    pub blur: bool,
+}
+
+pub fn gear() -> Gear {
+    kept("scelti").unwrap_or_default()
+}
+
+/// Chiede quello scelto; se non è attaccato ne va bene un altro.
+pub fn choose(want: &js_sys::Object, id: &str) {
+    if !id.is_empty() {
+        let ideal = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&ideal, &"ideal".into(), &id.into());
+        let _ = js_sys::Reflect::set(want, &"deviceId".into(), &ideal);
+    }
 }
 
 /// Aprire subito gli schermi di chi trasmette.
@@ -196,6 +221,32 @@ fn profile() -> Vec<Element> {
     all
 }
 
+/// Il codice da inquadrare per entrare anche dal telefono. Dice solo dove andare: l'accesso si fa là.
+fn phone() -> Element {
+    let card = el("div", "device", "");
+    let _ = card.append_child(&label("Aggiungi il telefono"));
+    let _ = card.append_child(&hint("Inquadra il codice e accedi: vale come secondo dispositivo, anche in chiamata."));
+    if let Ok(code) = qrcode::QrCode::new(format!("{}?entra", crate::team::origin())) {
+        let n = code.width();
+        let dark = code.to_colors().into_iter().enumerate().filter(|(_, c)| *c == qrcode::Color::Dark);
+        let d: String = dark.map(|(i, _)| format!("M{} {}h1v1h-1z", i % n + 4, i / n + 4)).collect();
+        let make = |tag| document().create_element_ns(Some("http://www.w3.org/2000/svg"), tag).unwrap();
+        let (svg, path) = (make("svg"), make("path"));
+        let _ = path.set_attribute("d", &d);
+        for (k, v) in [
+            ("viewBox", format!("0 0 {0} {0}", n + 8).as_str()),
+            ("class", "qr"),
+            ("role", "img"),
+            ("aria-label", "Codice da inquadrare"),
+        ] {
+            let _ = svg.set_attribute(k, v);
+        }
+        let _ = svg.append_child(&path);
+        let _ = card.append_child(&svg);
+    }
+    card
+}
+
 /// I computer e i browser da cui si entra.
 fn devices() -> Vec<Element> {
     let (o, me, _) = chat::office();
@@ -203,6 +254,7 @@ fn devices() -> Vec<Element> {
         return vec![hint("I tuoi dispositivi si vedono quando sei collegato al team.")];
     }
     let mut out = vec![hint("I computer e i browser da cui entri. Se ne perdi uno, scollegalo da qui.")];
+    out.push(phone());
     for d in o.devices {
         let when = match (d.here, d.online) {
             (true, _) => "è questo".into(),
@@ -302,12 +354,79 @@ fn audio() -> Vec<Element> {
             text("sstate", "Vale dalla prossima volta che apri il microfono.");
         }
     };
+    let (mics, cams) = (el("div", "stack", ""), el("div", "stack", ""));
+    let show = (mics.clone(), cams.clone());
+    spawn_local(async move {
+        let _ = list(&show.0, &show.1).await;
+    });
     vec![
+        label("Microfono"),
+        mics,
         check("Riduzione del rumore", s.noise, set(|s, on| s.noise = on)),
         check("Togli l'eco", s.echo, set(|s, on| s.echo = on)),
         check("Volume automatico", s.gain, set(|s, on| s.gain = on)),
-        hint("Qui ci pensa il browser. Nell'app si sceglie anche quanto, e quale microfono usare."),
+        hint("Qui ci pensa il browser. Nell'app si sceglie anche quanto."),
+        label("Webcam"),
+        cams,
+        check("Sfoca lo sfondo", gear().blur, |on| {
+            keep("scelti", &Gear { blur: on, ..gear() });
+            text("sstate", "Vale dalla prossima volta che accendi la webcam.");
+        }),
+        hint("Lo fa il tuo computer: l'immagine della stanza non esce da qui."),
     ]
+}
+
+/// Gli apparecchi attaccati. I nomi il browser li dice solo dopo aver dato il permesso.
+async fn list(mics: &Element, cams: &Element) -> Result<(), JsValue> {
+    let media = web_sys::window().unwrap().navigator().media_devices()?;
+    let all = js_sys::Array::from(&JsFuture::from(media.enumerate_devices()?).await?);
+    let all: Vec<MediaDeviceInfo> = all.iter().map(|d| d.unchecked_into()).collect();
+    let now = gear();
+    for (to, kind, id, cam) in
+        [(mics, MediaDeviceKind::Audioinput, now.mic, false), (cams, MediaDeviceKind::Videoinput, now.cam, true)]
+    {
+        let found: Vec<_> = all.iter().filter(|d| d.kind() == kind).collect();
+        if found.iter().any(|d| d.label().is_empty()) {
+            let b = button("", "Mostra quelli collegati", move || {
+                spawn_local(async move {
+                    let ask = MediaStreamConstraints::new();
+                    if cam {
+                        ask.set_video(&JsValue::TRUE)
+                    } else {
+                        ask.set_audio(&JsValue::TRUE)
+                    }
+                    let asked = web_sys::window().unwrap().navigator().media_devices();
+                    let Ok(got) = asked.and_then(|m| m.get_user_media_with_constraints(&ask)) else { return };
+                    if let Ok(s) = JsFuture::from(got).await {
+                        // Serviva solo il permesso.
+                        for t in s.unchecked_into::<MediaStream>().get_tracks() {
+                            t.unchecked_into::<MediaStreamTrack>().stop();
+                        }
+                    }
+                    draw();
+                })
+            });
+            fill(to.unchecked_ref(), [b]);
+            continue;
+        }
+        let s: HtmlSelectElement = el("select", "", "").unchecked_into();
+        let _ = s.set_attribute("aria-label", if cam { "Webcam" } else { "Microfono" });
+        let ids: Vec<String> = std::iter::once(String::new()).chain(found.iter().map(|d| d.device_id())).collect();
+        let _ = s.append_child(&el("option", "", "Quello del sistema"));
+        for d in &found {
+            let _ = s.append_child(&el("option", "", &d.label()));
+        }
+        s.set_selected_index(ids.iter().position(|i| *i == id).unwrap_or(0) as i32);
+        let k = s.clone();
+        let c = Closure::<dyn FnMut()>::new(move || {
+            let id = ids.get(k.selected_index().max(0) as usize).cloned().unwrap_or_default();
+            keep("scelti", &if cam { Gear { cam: id, ..gear() } } else { Gear { mic: id, ..gear() } });
+            text("sstate", "Vale dalla prossima volta che lo accendi.");
+        });
+        s.set_onchange(Some(c.into_js_value().unchecked_ref()));
+        fill(to.unchecked_ref(), [s.into()]);
+    }
+    Ok(())
 }
 
 fn ruled(out: &mut Vec<Element>, r: Rule, name: &str, what: &str, on: bool, f: impl Fn(bool) + 'static) {

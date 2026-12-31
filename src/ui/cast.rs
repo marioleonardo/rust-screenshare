@@ -48,7 +48,7 @@ pub struct View {
 }
 
 /// Il codice da inquadrare, disegnato a quadratini.
-fn qr(text: &str) -> Option<impl IntoElement> {
+pub fn qr(text: &str) -> Option<impl IntoElement> {
     let code = qrcode::QrCode::new(text).ok()?;
     let (n, dots) = (code.width(), code.to_colors());
     let paint = move |b: Area, _: (), w: &mut Window, _: &mut Gpui| {

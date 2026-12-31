@@ -1,6 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 //! Versione web: guarda e trasmette dal browser, con gli stessi moduli dell'app desktop.
 
+mod blur;
 mod board;
 mod camera;
 mod caster;
@@ -15,6 +16,7 @@ mod plan;
 mod push;
 mod rooms;
 mod setup;
+mod tape;
 mod team;
 mod viewer;
 mod voice;
@@ -28,5 +30,6 @@ pub fn start() {
     home::setup();
     push::setup();
     draw::setup();
+    tape::setup();
     team::setup();
 }

@@ -74,12 +74,16 @@ pub async fn open(address: &str, hello: &Msg) -> Result<Socket, String> {
 
 /// Pagina da aprire nel browser per guardare. Il PIN sta dopo `#`, quindi non arriva al server.
 pub fn page_url(address: &str, room: &str, pin: &str) -> String {
-    let ws = ws_url(address);
     let pin: String = pin
         .bytes()
         .map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") })
         .collect();
-    format!("http{}/#stanza={room}&pin={pin}", ws.trim_start_matches("ws").trim_end_matches("/ws"))
+    format!("{}#stanza={room}&pin={pin}", site_url(address))
+}
+
+/// La pagina di un server.
+pub fn site_url(address: &str) -> String {
+    format!("http{}/", ws_url(address).trim_start_matches("ws").trim_end_matches("/ws"))
 }
 
 /// Inverso della codifica usata nei link; quello che non è codificato resta com'è.
