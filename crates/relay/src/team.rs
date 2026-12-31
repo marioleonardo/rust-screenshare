@@ -2500,8 +2500,10 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                     return refuse(ws, "non ti hanno fatto entrare".into(), false).await;
                 }
                 team.inner.lock().unwrap().met.insert((room.1, device.clone()), true);
-                way = team.guest((&name, &device), &meeting, &pin, tx);
+                way = team.guest((&name, &device), &meeting, &pin, tx.clone());
             }
+            // Ne resta una sola copia, nella sessione: chi viene mandato via si scollega subito.
+            drop(tx);
             match way {
                 Ok(Way::In(id)) => (id, None),
                 Ok(Way::Wait(..)) => return,
