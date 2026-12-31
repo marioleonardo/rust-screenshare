@@ -28,7 +28,7 @@ Poiché `rust-screenshare` è pubblica e i runner self-hosted vivono solo su rep
 `attrovio-bot/*`, il runner `lenovo-teams` è registrato su **`ambra-stack`** e la
 pipeline di deploy sta lì (`.github/workflows/teams-deploy.yml`, trigger
 workflow_dispatch + push su `stacks/teams/**`): builda l'immagine da
-`rust-screenshare@dev-lenovo-teams` (GHCR `marioleonardo/rust-screenshare-relay`),
+`rust-screenshare@dev-lenovo-teams` (GHCR `attrovio-bot/rust-screenshare-relay`),
 poi `deploy.sh` sul Lenovo. In alternativa: push su `rust-screenshare:main`
 builda solo l'immagine GHCR (job `build` in `deploy.yml`); il deploy resta
 avviato dal dispatch su `ambra-stack`.

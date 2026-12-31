@@ -15,7 +15,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: marioleonardo/rust-screenshare-relay
+  IMAGE_NAME: attrovio-bot/rust-screenshare-relay
 
 jobs:
   build:

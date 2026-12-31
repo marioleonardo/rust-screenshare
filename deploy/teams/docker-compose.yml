@@ -14,7 +14,7 @@ x-logging: &default-logging
 
 services:
   relay:
-    image: ghcr.io/marioleonardo/rust-screenshare-relay:${IMAGE_TAG:-latest}
+    image: ghcr.io/attrovio-bot/rust-screenshare-relay:${IMAGE_TAG:-latest}
     container_name: teams-relay
     restart: unless-stopped
     read_only: true
