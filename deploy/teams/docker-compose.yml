@@ -34,7 +34,7 @@ services:
       OIDC_WEB_CLIENT_ID: ${OIDC_WEB_CLIENT_ID:-}
       OIDC_ROLE: ${OIDC_ROLE:-}
       OIDC_ROLE_CLAIM: ${OIDC_ROLE_CLAIM:-}
-      OIDC_SCOPES: ${OIDC_SCOPES:-openid profile offline_access}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid profile offline_access urn:zitadel:iam:org:project:roles}
       DATA: /data
       AMQP_URL: ${AMQP_URL:-}
       SMTP_URL: ${SMTP_URL:-}
