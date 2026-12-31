@@ -64,7 +64,7 @@ impl Blur {
         let seen = self.eye.get_image_data(0, 0, WIDTH as i32, HEIGHT as i32)?.data().0;
         let now = self.net.run(&seen);
         let mut dots = vec![0; WIDTH * HEIGHT * 4];
-        for ((old, new), dot) in self.last.borrow_mut().iter_mut().zip(now).zip(dots.chunks_exact_mut(4)) {
+        for ((old, new), dot) in self.last.borrow_mut().iter_mut().zip(now).zip(dots.as_chunks_mut::<4>().0) {
             *old += (new - *old) * 0.7;
             dot[3] = ((*old - 0.3) / 0.4 * 255.0) as u8;
         }
