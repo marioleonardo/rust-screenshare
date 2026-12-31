@@ -51,7 +51,8 @@ fn webcam_lavagna_e_stanze(h: &mut Hand, rt: &tokio::runtime::Runtime, bruno: &m
     let at = |x: f32, y: f32| {
         [(paper.left() + paper.size.width * x).as_f32(), (paper.top() + paper.size.height * y).as_f32()]
     };
-    h.drag(at(0.2, 0.8), at(0.7, 0.6));
+    // Vicino al centro: con la finestra bassa il foglio non arriva ai lati.
+    h.drag(at(0.4, 0.8), at(0.6, 0.6));
     let mine = rt.block_on(hear(bruno, |t| match t {
         Tell::Board { op: Op::Add { stroke }, .. } if stroke.color == 0 => Some(stroke),
         _ => None,
