@@ -104,6 +104,9 @@ enum Answer {
 
 /// Una riga dell'elenco.
 struct Line {
+    /// Di che server è, e come si chiama se ce n'è più d'uno.
+    server: String,
+    site: String,
     tag: String,
     name: String,
     under: String,
@@ -219,11 +222,21 @@ fn smiles(cx: &Cx, f: impl Fn(&mut App, &'static str) + 'static) -> Div {
     }))
 }
 
+/// Prima tutto il team, poi chi ha scritto per ultimo.
+fn order(a: &Line, b: &Line) -> std::cmp::Ordering {
+    (a.tag != EVERYONE, b.at, &a.name).cmp(&(b.tag != EVERYONE, a.at, &b.name))
+}
+
 impl Talk {
     pub fn open(&mut self, tag: String, message: Option<String>) {
         (self.with, self.shown, self.jump) = (Some(tag), PAGE, message);
         (self.sure, self.answer, self.poll, self.find, self.digits) = (None, None, None, None, false);
         (self.group, self.over) = (None, None);
+    }
+
+    /// Si passa a un altro server: niente resta in registrazione o in ascolto.
+    pub fn pause(&mut self) {
+        (self.recorder, self.player, self.picking) = (None, None, None);
     }
 
     /// Allinea la lista ai messaggi di adesso, senza perdere il punto in cui si era.
@@ -290,11 +303,12 @@ impl App {
         if self.talk.group.is_some() {
             return page.child(self.edit_group(&s, w, cx));
         }
-        let list = self.lines(&s);
+        let Some(here) = self.squad.lobby.clone() else { return page };
+        let list = self.lines(&here, &s);
         let mut body = div().flex_1().min_h_0().flex();
         if !narrow || self.talk.with.is_none() {
             let c = colors(cx);
-            let side = div().h_full().flex_none().bg(c.card).child(self.list(&list, cx));
+            let side = div().h_full().flex_none().bg(c.card).child(self.list(&here, &list, cx));
             body = body.child(if narrow { side.w_full() } else { side.w(u(300.0)).border_r_1().border_color(c.line) });
             if narrow {
                 return page.child(body);
@@ -307,7 +321,11 @@ impl App {
         page.child(body.child(self.thread(&s, &with, &list, narrow, w, cx)))
     }
 
-    fn list(&mut self, all: &[Line], cx: &mut Cx) -> Div {
+    fn list(&mut self, here: &Lobby, mine: &[Line], cx: &mut Cx) -> Div {
+        let others = self.squad.all().iter().filter(|l| l.server != here.server);
+        let others: Vec<Line> = others.flat_map(|l| self.lines(l, &l.state())).collect();
+        let mut all: Vec<&Line> = mine.iter().chain(&others).collect();
+        all.sort_by(|a, b| order(a, b));
         let new = tool("square-pen", "Crea un gruppo o un canale", false, cx);
         let new = new.on_click(does(cx, |a, _, _| a.talk.group = Some(Group::default())));
         let head = div().flex().items_center().justify_between().px_3().pt_3().child(kit::title("Chat")).child(new);
@@ -318,11 +336,11 @@ impl App {
             );
         }
         // Quella aperta resta, anche se intanto si è letta.
-        let shown = |p: &&Line| {
+        let shown = |p: &&&Line| {
             let group = p.tag == EVERYONE || is_group(&p.tag);
-            self.talk.with.as_ref() == Some(&p.tag) || self.talk.filter.keeps(group, p.unread, p.called)
+            self.showing(p) || self.talk.filter.keeps(group, p.unread, p.called)
         };
-        let shown: Vec<&Line> = all.iter().filter(shown).collect();
+        let shown: Vec<&Line> = all.iter().filter(shown).copied().collect();
         let mut rows = div().id("elenco").flex_1().min_h_0().overflow_y_scroll().px_2().pb_2().flex().flex_col();
         if shown.is_empty() {
             rows = rows.child(weak("Niente da mostrare con questo filtro.", cx).p_2());
@@ -333,9 +351,14 @@ impl App {
         div().size_full().flex().flex_col().child(head).child(filters).child(rows)
     }
 
+    /// È la conversazione aperta adesso.
+    fn showing(&self, p: &Line) -> bool {
+        self.talk.with.as_ref() == Some(&p.tag) && self.squad.prefs.site.server == p.server
+    }
+
     fn line(&self, p: &Line, cx: &Cx) -> impl IntoElement {
         let (c, l) = (colors(cx), look(cx));
-        let on = self.talk.with.as_ref() == Some(&p.tag);
+        let on = self.showing(p);
         let date = local(p.at).date();
         let when = match p.at {
             0 => String::new(),
@@ -351,7 +374,8 @@ impl App {
         };
         let alone = p.tag != EVERYONE && !is_group(&p.tag);
         let dot = alone.then(|| kit::state_color(p.online, p.status));
-        let label = if p.unread > 0 { format!("{} ({})", p.name, p.unread) } else { p.name.clone() };
+        let full = if p.site.is_empty() { p.name.clone() } else { format!("{}, {}", p.name, p.site) };
+        let label = if p.unread > 0 { format!("{full} ({})", p.unread) } else { full };
         let under = match (p.draft, p.unread > 0) {
             (true, _) => c.accent,
             (_, true) => c.text,
@@ -359,7 +383,9 @@ impl App {
         };
         let name = div().flex_1().truncate().child(p.name.clone());
         let name = name.when(p.unread > 0, |d| d.font_weight(FontWeight::SEMIBOLD));
+        let site = || div().flex_none().max_w(u(90.0)).truncate().text_size(u(11.5)).child(p.site.clone());
         let top = div().flex().items_center().gap_2().child(name);
+        let top = top.when(!p.site.is_empty(), |d| d.child(site().text_color(c.accent)));
         let top = top.child(div().flex_none().text_size(u(11.5)).text_color(c.soft).child(when));
         let mut low = div().flex().items_center().gap_1().text_size(u(12.5)).text_color(under);
         low = low.child(div().flex_1().truncate().child(if two { p.under.clone() } else { String::new() }));
@@ -371,7 +397,11 @@ impl App {
         }
         let some = two || p.sealed || p.called || p.unread > 0;
         let low = low.when(p.unread > 0, |d| d.child(badge(p.unread, cx)));
-        let b = div().id(SharedString::from(p.tag.clone())).role(Role::Button).aria_label(label).aria_selected(on);
+        let b = div()
+            .id(SharedString::from(format!("{}{}", p.tag, p.site)))
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_selected(on);
         let b = b.test_support().flex().flex_none().items_center().gap_3().px_2().h(u(high)).rounded_lg();
         let b = b.cursor_pointer().focusable().tab_stop(true).hover(move |s| s.bg(c.accent.opacity(0.08)));
         let b = b.focus_visible(move |s| s.border_2().border_color(c.accent));
@@ -381,16 +411,19 @@ impl App {
             (_, Some(d)) => b.child(div().flex_none().size(u(8.0)).rounded_full().bg(d)),
             _ => b,
         };
-        let tag = p.tag.clone();
+        let (tag, server) = (p.tag.clone(), p.server.clone());
         b.child(div().flex_1().min_w_0().child(top).when(some, |d| d.child(low)))
-            .on_click(does(cx, move |a, _, _| a.talk.open(tag.clone(), None)))
+            .on_click(does(cx, move |a, _, _| a.open_chat(&server, tag.clone(), None)))
     }
 
     /// Prima tutto il team, poi chi ha scritto per ultimo.
-    fn lines(&self, s: &State) -> Vec<Line> {
+    fn lines(&self, l: &Lobby, s: &State) -> Vec<Line> {
+        let site = self.squad.label(l);
         let me = s.me.as_ref().map(|m| m.tag.clone()).unwrap_or_default();
         let mut all: HashMap<String, Line> = HashMap::new();
         let line = |tag: &str, name: String| Line {
+            server: l.server.clone(),
+            site: site.clone(),
             tag: tag.into(),
             name,
             under: String::new(),
@@ -412,29 +445,29 @@ impl App {
             all.insert(g.id.clone(), line(&g.id, g.name.clone()));
         }
         all.insert(EVERYONE.into(), line(EVERYONE, "Tutto il team".into()));
-        self.with(|l| {
-            l.book(|b| {
-                for (w, t) in b.threads() {
-                    let gone = || {
-                        let known = t.messages.iter().rev().find(|m| m.from.tag == *w).map(|m| m.from.name.clone());
-                        let none = if is_group(w) { "Gruppo di prima" } else { "Persona non più nel team" };
-                        line(w, known.unwrap_or_else(|| none.into()))
-                    };
-                    let e = all.entry(w.clone()).or_insert_with(gone);
-                    (e.unread, e.called) = (t.unread(), t.called(&me));
-                    if let Some(m) = t.messages.last() {
-                        let who = if m.mine { "Tu: " } else { "" };
-                        (e.at, e.under) = (m.at, format!("{who}{}", m.preview()));
-                    }
+        l.book(|b| {
+            for (w, t) in b.threads() {
+                let gone = || {
+                    let known = t.messages.iter().rev().find(|m| m.from.tag == *w).map(|m| m.from.name.clone());
+                    let none = if is_group(w) { "Gruppo di prima" } else { "Persona non più nel team" };
+                    line(w, known.unwrap_or_else(|| none.into()))
+                };
+                let e = all.entry(w.clone()).or_insert_with(gone);
+                (e.unread, e.called) = (t.unread(), t.called(&me));
+                if let Some(m) = t.messages.last() {
+                    let who = if m.mine { "Tu: " } else { "" };
+                    (e.at, e.under) = (m.at, format!("{who}{}", m.preview()));
                 }
-                for (w, e) in &mut all {
-                    e.sealed = b.sealed(w);
-                }
-            })
+            }
+            for (w, e) in &mut all {
+                e.sealed = b.sealed(w);
+            }
         });
-        let t = &self.talk;
+        let here = self.squad.prefs.site.server == l.server;
+        let t = if here { Some(&self.talk) } else { self.talks.get(&l.server) };
         for (w, e) in &mut all {
-            let draft = t.drafts.get(w).filter(|d| !d.trim().is_empty() && t.with.as_ref() != Some(w));
+            let draft = t.filter(|t| !here || t.with.as_ref() != Some(w)).and_then(|t| t.drafts.get(w));
+            let draft = draft.filter(|d| !d.trim().is_empty());
             if let Some(d) = draft {
                 (e.under, e.draft) = (format!("Bozza: {}", d.replace('\n', " ")), true);
             }
@@ -446,7 +479,7 @@ impl App {
             }
         }
         let mut all: Vec<Line> = all.into_values().collect();
-        all.sort_by(|a, b| (a.tag != EVERYONE, b.at, &a.name).cmp(&(b.tag != EVERYONE, a.at, &b.name)));
+        all.sort_by(order);
         all
     }
 
@@ -666,7 +699,7 @@ impl App {
             let free = s.phase == Phase::Online && s.call.is_none();
             let call = tool("phone", "Chiama", false, cx).disabled(!free);
             bar = bar.child(call.on_click(does(cx, move |a, _, _| {
-                a.with(|l| l.call(title.clone(), only.clone(), None));
+                a.with(|l| a.squad.call(l, title.clone(), only.clone(), None));
             })));
         }
         bar = bar.child(menu(

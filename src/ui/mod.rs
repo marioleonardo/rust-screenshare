@@ -102,6 +102,8 @@ pub struct App {
     wall: wall::Wall,
     record: record::Panel,
     talk: talk::Talk,
+    /// Le chat com'erano negli altri server, per ritrovarle tornandoci.
+    talks: std::collections::HashMap<String, talk::Talk>,
     agenda: agenda::Agenda,
     stage: stage::Stage,
     setup: setup::Setup,
@@ -177,7 +179,7 @@ impl App {
             kept: settings.clone(),
             settings,
             page: Page::Home,
-            tab: if prefs.signed_in || prefs.server.is_empty() { Tab::Team } else { Tab::Cast },
+            tab: if prefs.site.signed_in || prefs.site.server.is_empty() { Tab::Team } else { Tab::Cast },
             notice: None,
             choices: Vec::new(),
             choice: 0,
@@ -193,6 +195,7 @@ impl App {
             wall: Default::default(),
             record: Default::default(),
             talk: Default::default(),
+            talks: Default::default(),
             agenda: Default::default(),
             stage: Default::default(),
             setup: Default::default(),
@@ -222,6 +225,40 @@ impl App {
     /// Il team, se si è entrati.
     fn with<T>(&self, f: impl FnOnce(&Lobby) -> T) -> Option<T> {
         self.squad.lobby.as_deref().map(f)
+    }
+
+    /// Il server in cui si è in chiamata; se no, quello che si sta guardando.
+    fn live<T>(&self, f: impl FnOnce(&Lobby) -> T) -> Option<T> {
+        self.squad.live().as_deref().map(f)
+    }
+
+    /// Il server a cui appartiene uno schermo o una chiamata.
+    fn at<T>(&self, share: u32, f: impl FnOnce(&Lobby) -> T) -> Option<T> {
+        self.squad.at(share).as_deref().map(f)
+    }
+
+    /// Guarda un altro server. Quelli lasciati restano collegati, e le chiamate continuano.
+    fn go_to(&mut self, server: &str) {
+        let old = self.squad.prefs.site.server.clone();
+        if old == server {
+            return;
+        }
+        self.squad.prefs.pick(server);
+        self.squad.save();
+        self.moved(old);
+    }
+
+    /// Dopo aver cambiato server: ognuno ha le sue chat, il resto riparte da capo.
+    fn moved(&mut self, old: String) {
+        self.squad.connect();
+        self.talk.pause();
+        let new = self.talks.remove(&self.squad.prefs.site.server).unwrap_or_default();
+        let old_talk = std::mem::replace(&mut self.talk, new);
+        self.talk.side = old_talk.side;
+        self.talks.insert(old, old_talk);
+        (self.agenda, self.squad.error) = (Default::default(), None);
+        self.setup.other_server();
+        self.fields = Default::default();
     }
 
     /// Ridisegna tra poco: qualcosa cambia col passare del tempo.
@@ -359,7 +396,7 @@ impl App {
 
     /// Il server ha dato il permesso: si trasmette nella stanza riservata al team.
     fn start_team_cast(&mut self, target: source::Target, g: crate::team::Granted) {
-        let Some(l) = &self.squad.lobby else { return };
+        let Some(l) = &self.squad.asked_to() else { return };
         let Ok(server) = crate::login::base(&l.server) else { return };
         let cfg = caster::Config {
             target,
@@ -519,7 +556,7 @@ impl Render for App {
         }
         all = all.children(self.soon(cx)).children(self.update_bar(cx));
         all = all.children(self.call_bar(!home, w, cx));
-        let busy = watching || self.with(|l| l.state().call.is_some()).unwrap_or(false);
+        let busy = watching || self.live(|l| l.calling()).unwrap_or(false);
         if home && !busy && self.record.speaks() {
             all = all.children(self.captions(w, cx));
         }

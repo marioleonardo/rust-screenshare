@@ -10,11 +10,12 @@ use std::cell::RefCell;
 use video::chat::{Rule, Status};
 use video::look::*;
 use video::team::Ask;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Element, HtmlElement, HtmlInputElement, Notification, NotificationOptions, NotificationPermission};
 
 /// L'ultima è solo per gli amministratori.
-const TOPICS: [&str; 6] = ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio", "Privacy", "Organizzazione"];
+const TOPICS: [&str; 7] =
+    ["Profilo", "Aspetto", "Messaggi e avvisi", "Audio", "Privacy", "I miei dispositivi", "Organizzazione"];
 
 /// Lavoro che il browser fa sul microfono.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -107,7 +108,8 @@ pub fn draw() {
         1 => looks(),
         2 => messages(),
         3 => audio(),
-        5 => crate::people::draw(),
+        5 => devices(),
+        6 => crate::people::draw(),
         _ => privacy(),
     };
     fill(&get("topic"), all);
@@ -187,6 +189,49 @@ fn profile() -> Vec<Element> {
         all.push(a);
     }
     all
+}
+
+/// I computer e i browser da cui si entra.
+fn devices() -> Vec<Element> {
+    let (o, me, _) = chat::office();
+    if me.tag.is_empty() {
+        return vec![hint("I tuoi dispositivi si vedono quando sei collegato al team.")];
+    }
+    let mut out = vec![hint("I computer e i browser da cui entri. Se ne perdi uno, scollegalo da qui.")];
+    for d in o.devices {
+        let when = match (d.here, d.online) {
+            (true, _) => "è questo".into(),
+            (_, true) => "collegato adesso".into(),
+            _ => {
+                let day = js_sys::Date::new(&JsValue::from_f64(d.seen as f64 * 1000.0));
+                format!("visto {}/{}/{}", day.get_date(), day.get_month() + 1, day.get_full_year())
+            }
+        };
+        let kind = if d.web { "Browser" } else { "Computer" };
+        let card = el("div", "device", "");
+        let _ = card.append_child(&label(&d.name));
+        let _ = card.append_child(&hint(&format!("{kind}, {when} · codice {}", d.code())));
+        let row = el("div", "chips", "");
+        let (device, name) = (d.id.clone(), d.name.clone());
+        let _ = row.append_child(&button("", "Cambia nome", move || {
+            let new = web_sys::window().unwrap().prompt_with_message_and_default("Nome del dispositivo", &name);
+            if let Some(name) = new.ok().flatten().filter(|n| !n.trim().is_empty()) {
+                ask(Ask::Rename { device: device.clone(), name });
+            }
+        }));
+        if !d.here {
+            let (device, name) = (d.id, d.name);
+            let _ = row.append_child(&button("danger", "Scollega", move || {
+                let q = format!("Scollegare {name}? Per rientrare da lì servirà di nuovo la password. Le chat già salvate su quel computer restano sul suo disco.");
+                if web_sys::window().unwrap().confirm_with_message(&q).unwrap_or(false) {
+                    ask(Ask::Unplug { device: device.clone() });
+                }
+            }));
+        }
+        let _ = card.append_child(&row);
+        out.push(card);
+    }
+    out
 }
 
 fn messages() -> Vec<Element> {

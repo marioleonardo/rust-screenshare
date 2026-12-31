@@ -154,7 +154,7 @@ impl App {
             From::Watch => return None,
             From::Tile(id) | From::Call(id) => id,
         };
-        self.with(|l| l.state().call.unwrap_or(share))
+        self.at(share, |l| l.state().call.unwrap_or(share))
     }
 
     fn screen(&self, from: From) -> Option<(Screen, Tap<'_>)> {
@@ -239,7 +239,7 @@ impl App {
         let o = &self.record.options;
         let text = o.text.then(|| (MODELS[o.model].path(), o.language.clone()));
         let plan = Plan { video: o.video && screen.is_some(), audio: o.audio, text, dir: None };
-        let team = self.squad.lobby.as_ref().zip(share);
+        let team = share.and_then(|s| Some((self.squad.at(s)?, s)));
         let names = team.as_ref().map_or_else(|| Box::new(|_| "Qualcuno".into()) as _, |(l, _)| l.names());
         let screen = screen.unwrap_or_else(|| Box::new(|| None));
         let (r, to) = Recording::start(plan, screen, names, self.waker.all()).map_err(|e| e.to_string())?;
@@ -415,10 +415,11 @@ impl App {
 
 /// Chi sta registrando, ben visibile a tutti.
 pub fn who(s: &State, share: u32, cx: &Gpui) -> Vec<Div> {
-    let me = s.me.as_ref().map(|m| m.id);
-    let guests = s.share(share).into_iter().flat_map(|s| &s.guests).filter(|g| g.recording).map(|g| g.person);
+    let me = s.me.as_ref().map_or(0, |m| m.id);
+    let guests = s.share(share).into_iter().flat_map(|s| &s.guests);
+    let guests = guests.filter(|g| g.recording && !g.is_me(me)).map(|g| g.person);
     let people = s.calls.iter().filter(|c| c.id == share).flat_map(|c| &c.people);
-    let all = guests.chain(people.filter(|p| p.recording).map(|p| p.person)).filter(|p| Some(*p) != me);
+    let all = guests.chain(people.filter(|p| p.recording && !p.is_me(me)).map(|p| p.person));
     let one = |p| {
         let t = say(format!("{} sta registrando", s.name(p)));
         div().px_2().py_1().rounded_md().bg(kit::colors(cx).danger).text_color(white()).text_size(u(12.5)).child(t)

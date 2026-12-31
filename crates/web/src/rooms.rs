@@ -130,8 +130,10 @@ fn split(c: &Call, me: u32) -> Vec<Element> {
             draw();
         }),
     ];
-    let others: Vec<(u32, String)> =
+    let mut others: Vec<(u32, String)> =
         c.people.iter().filter(|p| p.person != me).map(|p| (p.person, p.name.clone())).collect();
+    // I dispositivi della stessa persona si spostano insieme.
+    others.dedup_by_key(|p| p.0);
     for (i, (p, name)) in others.iter().enumerate() {
         let place = with(|r| {
             let at = r.places.entry(*p).or_insert(i % count);

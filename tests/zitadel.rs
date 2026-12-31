@@ -19,6 +19,12 @@ fn computer(who: &str) {
     std::env::set_var("PROJ_HOME", std::env::temp_dir().join(format!("proj-zitadel-{}-{who}", std::process::id())));
 }
 
+fn moment(token: &str) -> u64 {
+    use base64::prelude::*;
+    let claims = BASE64_URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap();
+    serde_json::from_slice::<serde_json::Value>(&claims).unwrap()["auth_time"].as_u64().unwrap_or(0)
+}
+
 async fn enter(addr: &str, who: &str) {
     computer(who);
     let who = who.to_string();
@@ -26,7 +32,7 @@ async fn enter(addr: &str, who: &str) {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/zitadel/accedi.mjs");
         std::process::Command::new("node").args([script, url, &who]).spawn().map(drop).map_err(|e| e.to_string())
     };
-    login::sign_in(addr, None, browse).await.unwrap();
+    login::sign_in(addr, None, false, browse).await.unwrap();
 }
 
 async fn until(l: &Lobby, what: &str, ok: impl Fn(&State) -> bool) -> State {
@@ -125,8 +131,10 @@ async fn con_zitadel_vero() {
 
     enter(&addr, "anna").await;
     // Il token di rinnovo vale una volta sola: il secondo giro prova che si salva quello nuovo.
-    assert!(login::refresh(&addr).await.unwrap().fresh());
-    assert!(login::refresh(&addr).await.unwrap().fresh());
+    let (one, two) = (login::refresh(&addr).await.unwrap(), login::refresh(&addr).await.unwrap());
+    assert!(one.fresh() && two.fresh());
+    // Il momento dell'accesso resta lo stesso ai rinnovi: serve a scollegare un dispositivo perso.
+    assert!(moment(&one.id) > 0 && moment(&one.id) == moment(&two.id));
     let anna = lobby(&addr, "anna");
     let s = until(&anna, "anna", |s| s.phase == Phase::Online).await;
     assert_eq!(s.me.unwrap().name, "Anna Prova");
@@ -167,7 +175,8 @@ async fn con_zitadel_vero() {
 
     // Uscire annulla davvero il token in Zitadel.
     computer("dario");
-    let file = login::folder().join("accesso");
+    let mut all = std::fs::read_dir(login::folder()).unwrap().flatten();
+    let file = all.find(|f| f.file_name().to_string_lossy().starts_with("accesso-")).unwrap().path();
     let old = std::fs::read(&file).unwrap();
     login::sign_out(&addr);
     tokio::time::sleep(Duration::from_secs(2)).await;

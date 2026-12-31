@@ -2,7 +2,7 @@
 //! Non carica interfaccia, codec né audio.
 
 use crate::chat;
-use crate::login::Prefs;
+use crate::login::{Prefs, Site};
 use crate::team::{Lobby, Phase, State};
 use std::collections::HashSet;
 use std::process::{Child, Command};
@@ -72,7 +72,7 @@ fn describe(p: &Phase, team: &str) -> String {
         Phase::Online => format!("Collegato a {team}"),
         Phase::Connecting => "Collegamento…".into(),
         Phase::Offline(_) => "Non collegato, riprovo".into(),
-        Phase::Login => "Serve rifare l'accesso".into(),
+        Phase::Login | Phase::Cut(_) => "Serve rifare l'accesso".into(),
         Phase::Denied(m) => format!("Accesso negato: {m}"),
     }
 }
@@ -91,76 +91,112 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn work(rx: Receiver<Event>, tx: Sender<Event>, show: impl Fn(&str, bool)) {
-    let (mut quiet, mut seen) = (chat::quiet(), HashSet::new());
-    let (mut rung, mut told) = (HashSet::new(), HashSet::new());
-    let mut child: Option<Child> = None;
-    loop {
-        let mut read = changed();
-        let prefs = Prefs::load();
-        let lobby = (prefs.signed_in && !prefs.server.is_empty()).then(|| {
+/// Un server seguito, con quello che si è già detto di lui. Se cade, gli altri non se ne accorgono.
+struct Post {
+    site: Site,
+    lobby: Lobby,
+    seen: HashSet<String>,
+    rung: HashSet<u32>,
+}
+
+impl Post {
+    fn stuck(&self) -> bool {
+        matches!(self.lobby.state().phase, Phase::Login | Phase::Denied(_) | Phase::Cut(_))
+    }
+
+    /// Scollegato da un altro dispositivo: l'accesso si dimentica anche a finestra chiusa.
+    fn unplugged(&self) {
+        let mut p = Prefs::load();
+        if let Some(s) = p.site_mut(&self.site.server).filter(|s| s.device == self.site.device) {
+            crate::login::sign_out(&self.site.server);
+            s.unplugged();
+            let _ = p.save();
+        }
+    }
+}
+
+/// Tiene i collegamenti ancora buoni, chiude gli altri, apre quelli nuovi.
+fn follow(posts: &mut Vec<Post>, tx: &Sender<Event>) {
+    let p = Prefs::load();
+    let on: Vec<&Site> = p.sites().filter(|s| s.signed_in && !s.server.is_empty()).collect();
+    let same = |a: &Site, b: &Site| (&a.server, &a.device) == (&b.server, &b.device);
+    posts.retain(|x| !x.stuck() && on.iter().any(|s| same(s, &x.site)));
+    for s in on {
+        if !posts.iter().any(|x| same(&x.site, s)) {
             let tx = tx.clone();
-            Lobby::start(
-                prefs.server.clone(),
-                prefs.device.clone(),
-                Kind::Agent,
-                Arc::new(move || drop(tx.send(Event::News))),
-            )
-        });
-        show(if lobby.is_some() { "Collegamento…" } else { "Accesso non fatto" }, quiet);
-        loop {
-            // Dorme finché non arriva qualcosa; ogni tanto guarda se dalla finestra si è entrati o usciti.
-            let stuck = lobby.as_ref().is_none_or(|l| matches!(l.state().phase, Phase::Login | Phase::Denied(_)));
-            let e = rx.recv_timeout(Duration::from_secs(if stuck { 5 } else { 20 }));
-            let now = changed();
-            if now != read && matches!(e, Ok(Event::News) | Err(RecvTimeoutError::Timeout)) {
-                read = now;
-                let p = Prefs::load();
-                if stuck || (p.signed_in, &p.server, &p.device) != (prefs.signed_in, &prefs.server, &prefs.device) {
-                    break;
-                }
-            }
+            let news = Arc::new(move || drop(tx.send(Event::News)));
+            let lobby = Lobby::start(s.server.clone(), s.device.clone(), Kind::Agent, news);
+            posts.push(Post { site: s.clone(), lobby, seen: HashSet::new(), rung: HashSet::new() });
+        }
+    }
+}
+
+fn summary(posts: &[Post]) -> String {
+    match posts {
+        [] => "Accesso non fatto".into(),
+        [one] => {
+            let s = one.lobby.state();
+            describe(&s.phase, &s.team)
+        }
+        all => {
+            let on = all.iter().filter(|p| p.lobby.state().phase == Phase::Online).count();
+            format!("Collegato a {on} server su {}", all.len())
+        }
+    }
+}
+
+fn work(rx: Receiver<Event>, tx: Sender<Event>, show: impl Fn(&str, bool)) {
+    let (mut quiet, mut told) = (chat::quiet(), HashSet::new());
+    let mut child: Option<Child> = None;
+    let mut read = changed();
+    let mut posts = Vec::new();
+    follow(&mut posts, &tx);
+    loop {
+        show(&summary(&posts), quiet);
+        // Dorme finché non arriva qualcosa; ogni tanto guarda se dalla finestra si è entrati o usciti.
+        let stuck = posts.is_empty() || posts.iter().any(Post::stuck);
+        let first = match rx.recv_timeout(Duration::from_secs(if stuck { 5 } else { 20 })) {
+            Ok(e) => Some(e),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let seen = |posts: &[Post]| posts.iter().flat_map(|p| p.seen.clone()).collect::<HashSet<_>>();
+        for e in first.into_iter().chain(rx.try_iter().collect::<Vec<_>>()) {
             match e {
-                Ok(Event::News) => {}
-                Ok(Event::Open) => drop(window(&[], &seen)),
-                Ok(Event::Quiet) => (quiet, _) = (!quiet, chat::set_quiet(!quiet)),
-                Ok(Event::Quit) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {}
+                Event::News => {}
+                Event::Open => drop(window(&[], &seen(&posts))),
+                Event::Quiet => (quiet, _) = (!quiet, chat::set_quiet(!quiet)),
+                Event::Quit => return,
             }
-            while let Ok(e) = rx.try_recv() {
-                match e {
-                    Event::News => {}
-                    Event::Open => drop(window(&[], &seen)),
-                    Event::Quiet => (quiet, _) = (!quiet, chat::set_quiet(!quiet)),
-                    Event::Quit => return,
-                }
-            }
-            let Some(l) = &lobby else { continue };
-            let s = l.state();
-            show(&describe(&s.phase, &s.team), quiet);
+        }
+        for p in posts.iter().filter(|p| matches!(p.lobby.state().phase, Phase::Cut(_))) {
+            p.unplugged();
+        }
+        let now = changed();
+        if now != read {
+            read = now;
+            follow(&mut posts, &tx);
+        }
+        let running = alive(&mut child);
+        let (mut rooms, mut rings) = (Vec::new(), false);
+        for p in &mut posts {
+            let s = p.lobby.state();
             // Se c'è la finestra ci pensa lei.
-            let mut notes = l.take_notes();
+            let mut notes = p.lobby.take_notes();
             notes.extend(chat::remind(&s.meetings, &mut told));
-            if !s.window && !quiet {
+            if !notes.is_empty() && !s.window && !quiet {
                 Prefs::load().hush(notes).into_iter().for_each(|(t, n)| chat::notify(t, n));
             }
-            if ringing(&s, &mut rung) && !s.window && !quiet && !alive(&mut child) {
-                child = window(&[], &seen);
-                continue;
-            }
-            if s.shares.is_empty() && seen.is_empty() {
+            rings |= ringing(&s, &mut p.rung) && !s.window && !quiet;
+            // Se la finestra si sta collegando, quello che è nuovo adesso lo troverà lei.
+            if (s.shares.is_empty() && p.seen.is_empty()) || (running && !s.window) {
                 continue;
             }
             // Preferenze rilette solo quando servono: la finestra può averle cambiate.
-            let running = alive(&mut child);
-            if running && !s.window {
-                // La finestra si sta collegando: quello che è nuovo adesso lo troverà lei.
-                continue;
-            }
-            let rooms = choose(&s, &Prefs::load(), quiet, &mut seen);
-            if !rooms.is_empty() && !running {
-                child = window(&rooms, &seen);
-            }
+            rooms.extend(choose(&s, &Prefs::load(), quiet, &mut p.seen));
+        }
+        if !running && (rings || !rooms.is_empty()) {
+            child = window(&rooms, &seen(&posts));
         }
     }
 }

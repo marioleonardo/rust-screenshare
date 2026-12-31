@@ -180,7 +180,7 @@ impl App {
             let text = call.map_or("Inizia".into(), |c| format!("Entra ({} dentro)", c.people.len()));
             let id = m.id.clone();
             foot = foot.child(primary(text).small().on_click(does(cx, move |a, _, _| {
-                a.with(|l| l.call(String::new(), vec![], Some(id.clone())));
+                a.with(|l| a.squad.call(l, String::new(), vec![], Some(id.clone())));
             })));
         }
         if let Some(u) = m.url(&server) {

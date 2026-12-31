@@ -34,9 +34,9 @@ struct Team {
     /// Il link aperto a tutti è acceso.
     open: bool,
     mic: bool,
-    /// Lo stesso finché la pagina è aperta: il PIN del video dipende da questo.
-    device: String,
     listen: bool,
+    /// Sento la chiamata. Spento da solo se ci sono già dentro da un altro dispositivo.
+    hear: bool,
     seq: u16,
     asked: Option<u32>,
     pointers: HashMap<u32, ([f32; 2], f64)>,
@@ -57,7 +57,7 @@ impl Team {
     /// Ho la mano alzata.
     fn hand(&self) -> bool {
         let call = self.calls.iter().find(|c| Some(c.id) == self.call);
-        call.is_some_and(|c| c.people.iter().any(|p| p.person == self.me && p.hand))
+        call.is_some_and(|c| c.people.iter().any(|p| p.is_me(self.me) && p.hand))
     }
 }
 
@@ -67,6 +67,22 @@ thread_local! {
 
 fn with<T>(f: impl FnOnce(&mut Team) -> T) -> T {
     TEAM.with_borrow_mut(f)
+}
+
+/// Il nome con cui questo browser appare tra i miei dispositivi.
+fn browser() -> String {
+    let agent = window().navigator().user_agent().unwrap_or_default();
+    let known = [("Edg", "edge"), ("OPR", "opera"), ("Firefox", "firefox"), ("Chrome", "chrome"), ("Safari", "safari")];
+    known.into_iter().find(|k| agent.contains(k.0)).map_or("browser", |k| k.1).into()
+}
+
+/// Il codice di questa scheda: resta ricaricando, così non sembra un dispositivo nuovo.
+fn device() -> String {
+    saved("device").unwrap_or_else(|| {
+        let new = window().crypto().map(|c| c.random_uuid()).unwrap_or_default();
+        let _ = store().set_item("device", &new);
+        new
+    })
 }
 
 /// Il refresh token resta in questa scheda e sparisce con lei.
@@ -143,6 +159,16 @@ pub fn setup() {
     });
     on("mic", "click", || set_mic(!with(|t| t.mic)));
     on("cmic", "click", || set_mic(!with(|t| t.mic)));
+    on("chear", "click", || {
+        let on = with(|t| {
+            t.hear = !t.hear;
+            t.hear
+        });
+        if !on {
+            voice::silence();
+        }
+        calls();
+    });
     on("ccam", "click", || set_cam(!camera::on()));
     board::setup();
     rooms::setup();
@@ -275,7 +301,13 @@ fn enter(call: u32) {
     // Microfono e webcam li riapre chi vuole, sapendo chi c'è.
     set_mic(false);
     set_cam(false);
-    with(|t| t.call = Some(call));
+    with(|t| {
+        // In una stanza si va con l'audio com'era; se ci sono già da un altro dispositivo, qui parte spento.
+        let inside = t.calls.iter().find(|c| c.id == call);
+        let twin = inside.is_some_and(|c| c.people.iter().any(|p| p.person == t.me && !p.is_me(t.me)));
+        t.hear = if t.call.is_some() { t.hear } else { !twin };
+        t.call = Some(call);
+    });
     ask(Ask::Join { share: call });
     // L'elenco con questa chiamata arriva subito dopo. Il microfono della trasmissione lascia il posto a quello della chiamata.
     show("mic", false);
@@ -343,23 +375,33 @@ fn calls() {
     if now.is_none() {
         board::toggle(false);
     }
+    let hear = with(|t| t.hear);
+    let (icon, name) = if hear { (Icon::Sound, "Audio acceso") } else { (Icon::Deaf, "Audio spento") };
+    crate::look::named("chear", icon, name);
+    pressed("chear", hear);
+    let twin = now.iter().flat_map(|c| &c.people).find(|p| p.person == me && !p.is_me(me)).filter(|_| !hear);
+    show("twin", twin.is_some());
+    if let Some(p) = twin {
+        let other = if p.seat.device.is_empty() { "un altro dispositivo" } else { &p.seat.device };
+        text("twin", &format!("Sei dentro anche da {other}: qui l'audio è spento per non fischiare."));
+    }
     camera::draw(now.as_ref(), me);
     cam_label();
     let (all, call, guest) = with(|t| (t.calls.clone(), t.call, t.guest.is_some()));
     rooms::update(&all, call, me, guest);
     if let Some(c) = &now {
         text("ctopic", &c.title);
-        let mut others: Vec<_> = c.people.iter().filter(|p| p.person != me).collect();
+        let mut others: Vec<_> = c.people.iter().filter(|p| !p.is_me(me)).collect();
         others.sort_by_key(|p| (!p.hand, !p.mic));
         let tags = with(|t| t.people.clone());
         let faces = others.iter().map(|p| {
             let tag = tags.iter().find(|x| x.id == p.person).map_or(p.name.as_str(), |x| &x.tag);
             let e = el("span", "seat", "");
-            let _ = e.set_attribute("data-id", &p.person.to_string());
+            let _ = e.set_attribute("data-id", &p.seat().to_string());
             let _ = e.append_child(&crate::look::face(tag, &p.name, None));
             let hand = if p.hand { "✋ " } else { "" };
             let mute = if p.mic { "" } else { " (muto)" };
-            let _ = e.append_child(&el("span", "", &format!("{hand}{}{mute}", p.name)));
+            let _ = e.append_child(&el("span", "", &format!("{hand}{}{mute}", p.label())));
             e
         });
         let mut faces: Vec<_> = faces.collect();
@@ -455,7 +497,10 @@ async fn sign_in() -> Result<(), String> {
         ("state", &check),
         ("code_challenge", &proof),
         ("code_challenge_method", "S256"),
+        // Scollegato da un altro dispositivo: non basta che il browser ricordi l'accesso.
+        ("prompt", if saved("fresh").is_some() { "login" } else { "" }),
     ]);
+    let q = q.trim_end_matches("&prompt=");
     let to = field(&d, "authorization_endpoint").ok_or("configurazione incompleta")?;
     window().location().set_href(&format!("{to}?{q}")).map_err(|e| explain(&e))
 }
@@ -508,14 +553,16 @@ async fn connect() {
             return later(5000, || spawn_local(connect()));
         }
     };
-    let new = window().crypto().map(|c| c.random_uuid()).unwrap_or_default();
-    let device = with(|t| {
-        if t.device.is_empty() {
-            t.device = new;
-        }
-        t.device.clone()
-    });
-    let hello = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device, kind: Kind::Window };
+    let hello = Ask::Hello {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        id_token,
+        access_token,
+        device: device(),
+        kind: Kind::Window,
+        name: browser(),
+        web: true,
+    };
     let s = Socket::raw("/team", json(&hello), event);
     with(|t| (t.socket, t.listen) = (Some(s), true));
 }
@@ -556,7 +603,8 @@ fn event(r: Raw) {
         }
         Raw::Binary(b) => {
             if let Ok((v, opus)) = unpack_voice(&b) {
-                if with(|t| t.listen && (t.now == Some(v.share) || t.call == Some(v.share))) {
+                let on = |t: &mut Team| t.listen && t.now == Some(v.share) || t.hear && t.call == Some(v.share);
+                if with(on) {
                     voice::play(v.by, v.seq.into(), opus);
                 }
             } else if let Ok((v, jpeg)) = unpack_camera(&b) {
@@ -578,6 +626,7 @@ fn event(r: Raw) {
                 true => "È uscita una versione nuova: ricarica la pagina.".into(),
                 false => format!("Collegato come {}", me.name),
             });
+            let _ = store().remove_item("fresh");
             show("signin", false);
             show("inside", true);
             with(|t| (t.me, t.app) = (me.id, app));
@@ -601,7 +650,13 @@ fn event(r: Raw) {
                 ask(Ask::Camera { share, on: true });
             }
         }
-        Tell::Error { message, again } => {
+        Tell::Error { message, again, cut } => {
+            if cut {
+                let _ = store().remove_item("device");
+                let _ = store().set_item("fresh", "1");
+                show("inside", false);
+                show("signin", true);
+            }
             if !again {
                 let _ = store().remove_item("refresh");
                 set_mic(false);

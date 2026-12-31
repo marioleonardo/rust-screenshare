@@ -83,6 +83,8 @@ pub struct User {
     pub email: Option<String>,
     /// Secondi Unix.
     pub expires: u64,
+    /// Quando ha scritto la password, in secondi Unix. Resta uguale a ogni rinnovo; 0 se il provider non lo dice.
+    pub since: u64,
     pub rank: Rank,
 }
 
@@ -246,11 +248,11 @@ impl Verifier {
     }
 
     pub async fn check(&self, id_token: &str, access_token: &str) -> Result<User, Denied> {
-        let (sub, expires) = self.id_token(id_token).await?;
-        self.user(&sub, expires, access_token).await
+        let (sub, expires, since) = self.id_token(id_token).await?;
+        Ok(User { since, ..self.user(&sub, expires, access_token).await? })
     }
 
-    async fn id_token(&self, token: &str) -> Result<(String, u64), Denied> {
+    async fn id_token(&self, token: &str) -> Result<(String, u64, u64), Denied> {
         let bad = |m: &str| Denied::Login(format!("accesso non valido: {m}"));
         let parts: Vec<&str> = token.split('.').collect();
         let [head, body, sig] = parts[..] else { return Err(bad("formato")) };
@@ -282,7 +284,7 @@ impl Verifier {
             return Err(bad("non ancora valido"));
         }
         let sub = claims["sub"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("senza utente"))?;
-        Ok((sub.into(), expires))
+        Ok((sub.into(), expires, claims["auth_time"].as_f64().unwrap_or(0.0) as u64))
     }
 
     /// Ripetuto ogni tanto: chi viene disattivato in Zitadel esce anche da qui.
@@ -326,6 +328,7 @@ impl Verifier {
             // Un indirizzo non verificato potrebbe essere di qualcun altro.
             email: text("email").filter(|e| info["email_verified"] == true && crate::mail::valid(e)).map(String::from),
             expires,
+            since: 0,
             rank,
         })
     }

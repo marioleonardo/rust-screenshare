@@ -119,7 +119,7 @@ async fn sign_in(addr: &str, who: &str) {
         });
         Ok(())
     };
-    login::sign_in(addr, None, browser).await.unwrap();
+    login::sign_in(addr, None, false, browser).await.unwrap();
 }
 
 fn lobby(addr: &str, kind: Kind) -> Lobby {
@@ -144,7 +144,16 @@ async fn peer(s: &Server, who: &str, keeps: bool) -> Socket {
     let (id_token, access_token) = s.fake.login(who, "app");
     let mut ws = dial(&format!("{}/team", s.addr.replace("http", "ws")), 1 << 20).await.unwrap();
     let kind = Kind::Window;
-    let hello = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device: who.into(), kind };
+    let hello = Ask::Hello {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        id_token,
+        access_token,
+        device: who.into(),
+        kind,
+        name: "portatile".into(),
+        web: false,
+    };
     say(&mut ws, hello).await;
     say(&mut ws, Ask::Inbox { keeps }).await;
     ws
@@ -357,7 +366,7 @@ async fn riunioni_chiamate_e_ospiti() {
         }
     };
     let error = |t| match t {
-        Tell::Error { message, again } => Some((message, again)),
+        Tell::Error { message, again, .. } => Some((message, again)),
         _ => None,
     };
     let pin = m.link.clone().unwrap();

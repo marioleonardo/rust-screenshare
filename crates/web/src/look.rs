@@ -39,6 +39,7 @@ pub fn setup() {
         ("showlater", Icon::Clock, "Manda più tardi"),
         ("send", Icon::Send, "Invia"),
         ("cmic", Icon::Muted, "Microfono chiuso"),
+        ("chear", Icon::Sound, "Audio acceso"),
         ("ccam", Icon::Camera, "Webcam"),
         ("cboard", Icon::Board, "Lavagna"),
         ("crooms", Icon::Rooms, "Stanze"),

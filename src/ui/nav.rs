@@ -94,6 +94,15 @@ impl App {
         bar = bar.child(div().flex_1().flex().justify_center().child(find));
         let state = self.with(|l| l.state()).unwrap_or_default();
         let mut mine = div().flex().justify_end().when(wide, |d| d.w(u(200.0)));
+        let here = self.with(|l| self.squad.label(l)).filter(|t| !t.is_empty());
+        if let Some(here) = here {
+            let one = |l: &std::rc::Rc<Lobby>| {
+                let (server, on) = (l.server.clone(), l.server == self.squad.prefs.site.server);
+                kit::tick(self.squad.label(l), on, move |a, _, _| a.go_to(&server))
+            };
+            let all = self.squad.all().iter().map(one).collect();
+            mine = mine.items_center().gap_2().child(kit::choose("Server", here, all, cx));
+        }
         if let Some(me) = &state.me {
             let status = state.card(&me.tag).map_or(video::chat::Status::Free, |c| c.status);
             let dot = state_color(self.squad.online(), status);

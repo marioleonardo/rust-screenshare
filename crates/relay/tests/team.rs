@@ -35,7 +35,16 @@ async fn generic(oidc: Oidc, cfg: Config) -> (String, Arc<Fake>) {
 
 async fn hello(addr: &str, (id_token, access_token): (String, String), device: &str, kind: Kind) -> Socket {
     let mut ws = dial(&format!("ws://{addr}/team"), 1 << 20).await.unwrap();
-    let h = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device: device.into(), kind };
+    let h = Ask::Hello {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        id_token,
+        access_token,
+        device: device.into(),
+        kind,
+        name: "portatile".into(),
+        web: false,
+    };
     ask(&mut ws, h).await;
     ws
 }
@@ -461,7 +470,7 @@ async fn versioni_diverse_si_capiscono() {
         let mut ws = dial(&format!("ws://{addr}/team"), 1 << 20).await.unwrap();
         ws.send(Message::text(first(version, ""))).await.unwrap();
         let e = tell(&mut ws, |m| matches!(m, Tell::Error { .. })).await;
-        assert!(matches!(&e, Tell::Error { message, again: false } if message.contains(who)), "{e:?}");
+        assert!(matches!(&e, Tell::Error { message, again: false, .. } if message.contains(who)), "{e:?}");
     }
     // Un tipo di messaggio nuovo non fa perdere quello che lo contiene.
     let new = r#"{"t":"said","n":7,"said":{"id":"x","from":{"tag":"a","name":"A"},"to":"b","at":1,"body":{"k":"ologramma","dati":[1,2]}}}"#;
@@ -493,4 +502,110 @@ async fn l_app_si_scarica_dal_server() {
     let mut ws = hello(&addr, fake.login("anna", APP), "a", Kind::Window).await;
     tell(&mut ws, |m| matches!(m, Tell::Welcome { app, .. } if app == "9.8.7")).await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Entra da un dispositivo e apre la posta: da lì arriva l'elenco dei dispositivi.
+async fn plug(addr: &str, login: (String, String), device: &str) -> Socket {
+    let mut ws = hello(addr, login, device, Kind::Window).await;
+    tell(&mut ws, |m| matches!(m, Tell::Welcome { .. })).await;
+    ask(&mut ws, Ask::Inbox { keeps: false }).await;
+    ws
+}
+
+async fn devices(ws: &mut Socket, want: impl Fn(&[video::chat::Device]) -> bool) -> Vec<video::chat::Device> {
+    match tell(ws, |m| matches!(m, Tell::Office { office } if want(&office.devices))).await {
+        Tell::Office { office } => office.devices,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn un_dispositivo_perso_non_rientra() {
+    let (addr, fake) = start(None).await;
+    let (mut casa, mut perso) = (
+        plug(&addr, fake.login_at("anna", APP, 10), "casa").await,
+        plug(&addr, fake.login_at("anna", APP, 20), "perso").await,
+    );
+    let all = devices(&mut casa, |d| d.len() == 2 && d.iter().all(|d| d.online)).await;
+    assert!(all[0].here && !all[1].here && all[0].name.ends_with("-portatile"), "{all:?}");
+    let lost = all[1].id.clone();
+
+    ask(&mut casa, Ask::Rename { device: lost.clone(), name: "ufficio".into() }).await;
+    devices(&mut casa, |d| d.iter().any(|d| d.name == "ufficio")).await;
+    // Un altro non può toccarlo, e il proprio non si stacca da qui.
+    let mut bruno = plug(&addr, fake.login("bruno", APP), "b").await;
+    ask(&mut bruno, Ask::Unplug { device: lost.clone() }).await;
+    ask(&mut casa, Ask::Unplug { device: all[0].id.clone() }).await;
+    tell(&mut casa, |m| matches!(m, Tell::Notice { .. })).await;
+    silent(&mut perso, |m| matches!(m, Message::Text(t) if t.contains("\"cut\":true"))).await;
+
+    let (share, _video) = go_live(&addr, &mut perso, vec![]).await;
+    shares(&mut casa, |s| s.iter().any(|s| s.id == share)).await;
+    ask(&mut casa, Ask::Unplug { device: lost }).await;
+    tell(&mut perso, |m| matches!(m, Tell::Error { cut: true, again: false, .. })).await;
+    // L'elenco dei dispositivi arriva prima di quello degli schermi.
+    devices(&mut casa, |d| d.len() == 1).await;
+    shares(&mut casa, |s| s.is_empty()).await;
+
+    // Né col suo codice, né con un altro ma con lo stesso accesso rinnovato.
+    for (device, since) in [("perso", 20), ("perso", 30), ("finto", 20)] {
+        let mut ws = hello(&addr, fake.login_at("anna", APP, since), device, Kind::Window).await;
+        tell(&mut ws, |m| matches!(m, Tell::Error { cut: true, .. })).await;
+    }
+    // Con la password e un codice nuovo sì.
+    plug(&addr, fake.login_at("anna", APP, 40), "nuovo").await;
+    devices(&mut casa, |d| d.len() == 2).await;
+}
+
+#[tokio::test]
+async fn la_stessa_persona_in_chiamata_con_due_dispositivi() {
+    let (addr, fake) = start(None).await;
+    let mut pc = plug(&addr, fake.login("anna", APP), "pc").await;
+    let mut tel = plug(&addr, fake.login("anna", APP), "tel").await;
+    let mut bruno = plug(&addr, fake.login("bruno", APP), "b").await;
+    async fn call(ws: &mut Socket, n: usize) -> video::chat::Call {
+        let full = |m: &Tell| matches!(m, Tell::Calls { calls } if calls.first().is_some_and(|c| c.people.len() == n));
+        match tell(ws, full).await {
+            Tell::Calls { calls } => calls[0].clone(),
+            _ => unreachable!(),
+        }
+    }
+    ask(&mut pc, Ask::Call { title: "Prova".into(), only: vec![], meeting: None }).await;
+    let one = call(&mut bruno, 1).await;
+    assert_eq!((one.people[0].seat(), one.people[0].label()), (one.people[0].person, one.people[0].name.clone()));
+    ask(&mut tel, Ask::Join { share: one.id }).await;
+    ask(&mut bruno, Ask::Join { share: one.id }).await;
+    let (p, t, b) = (call(&mut pc, 3).await, call(&mut tel, 3).await, call(&mut bruno, 3).await);
+    let mine = |c: &video::chat::Call| {
+        let all: Vec<u32> = c.people.iter().filter(|p| p.seat.mine).map(|p| p.seat()).collect();
+        assert_eq!(all.len(), 1);
+        all[0]
+    };
+    let (p, t, b) = (mine(&p), mine(&t), (mine(&b), b));
+    assert!(p != t && t != b.0 && p == one.people[0].person);
+    assert!(b.1.people.iter().filter(|x| x.person == p).all(|x| x.label().contains(" · ")));
+
+    // Ognuno ha il suo microfono, e si sente da che posto parla.
+    ask(&mut tel, Ask::Mic { share: one.id, on: true }).await;
+    let heard = tell(&mut bruno, |m| matches!(m, Tell::Calls { calls } if calls[0].people.iter().any(|p| p.mic))).await;
+    let Tell::Calls { calls } = heard else { unreachable!() };
+    assert_eq!(calls[0].people.iter().filter(|p| p.mic).map(|p| p.seat()).collect::<Vec<_>>(), [t]);
+    let packet = pack_voice(Voice { seq: 1, share: one.id, by: 0 }, &[1, 2, 3]);
+    tel.send(Message::binary(packet)).await.unwrap();
+    for ws in [&mut bruno, &mut pc] {
+        let v = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Binary(b) = ws.next().await.unwrap().unwrap() {
+                    return unpack_voice(&b).unwrap().0.by;
+                }
+            }
+        });
+        assert_eq!(v.await.unwrap(), t);
+    }
+    // Chi rientra dallo stesso computer riprende il suo posto, senza lasciarne uno vuoto.
+    let mut again = plug(&addr, fake.login("anna", APP), "tel").await;
+    ask(&mut again, Ask::Join { share: one.id }).await;
+    let seated = |m: &Tell| matches!(m, Tell::Calls { calls } if calls[0].people.iter().any(|p| p.seat.mine));
+    let Tell::Calls { calls } = tell(&mut again, seated).await else { unreachable!() };
+    assert!(mine(&calls[0]) != p && calls[0].people.len() == 3);
 }

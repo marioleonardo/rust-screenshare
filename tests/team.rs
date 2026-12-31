@@ -70,7 +70,16 @@ async fn peer(addr: &str, fake: &Fake, who: &str) -> Socket {
     let (id_token, access_token) = fake.login(who, "app");
     let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();
     let kind = Kind::Window;
-    let h = Ask::Hello { version: TEAM_VERSION, level: LEVEL, id_token, access_token, device: who.into(), kind };
+    let h = Ask::Hello {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        id_token,
+        access_token,
+        device: who.into(),
+        kind,
+        name: "portatile".into(),
+        web: false,
+    };
     ws.send(Message::text(json(&h))).await.unwrap();
     ws
 }
@@ -92,12 +101,18 @@ async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), find).await.expect("messaggio mai arrivato")
 }
 
+/// Dove sta il token salvato.
+fn secret() -> std::path::PathBuf {
+    let mut all = std::fs::read_dir(login::folder()).unwrap().flatten();
+    all.find(|f| f.file_name().to_string_lossy().starts_with("accesso-")).unwrap().path()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn accesso_rinnovo_e_uscita() {
     let _one = ONE.lock().await;
     let (addr, fake) = server().await;
     assert_eq!(login::refresh(&addr).await.err(), Some(Failure::Login));
-    login::sign_in(&addr, None, browser("anna")).await.unwrap();
+    login::sign_in(&addr, None, false, browser("anna")).await.unwrap();
     // Finestra e agente si rinnovano insieme, con un token che vale una volta sola.
     let all = (0..6).map(|_| {
         let a = addr.clone();
@@ -109,20 +124,20 @@ async fn accesso_rinnovo_e_uscita() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let m = std::fs::metadata(login::folder().join("accesso")).unwrap().permissions().mode();
+        let m = std::fs::metadata(secret()).unwrap().permissions().mode();
         assert_eq!(m & 0o077, 0, "il segreto è leggibile da altri");
     }
     fake.revoke("anna");
     assert_eq!(login::refresh(&addr).await.err(), Some(Failure::Login));
-    login::sign_in(&addr, None, browser("anna")).await.unwrap();
+    login::sign_in(&addr, None, false, browser("anna")).await.unwrap();
     // Un provider diverso da quello scelto non apre nemmeno il browser.
     let never = |_: &str| panic!("browser aperto");
-    assert!(login::sign_in(&addr, Some(("https://altrove.example", "app")), never).await.is_err());
+    assert!(login::sign_in(&addr, Some(("https://altrove.example", "app")), false, never).await.is_err());
     let never = |_: &str| panic!("browser aperto");
-    assert!(login::sign_in(&addr, Some((&fake.issuer, "altra")), never).await.is_err());
+    assert!(login::sign_in(&addr, Some((&fake.issuer, "altra")), false, never).await.is_err());
     assert_eq!(login::ask(&addr).await.unwrap(), (fake.issuer.clone(), "app".to_string()));
     // Se il server indica un altro Zitadel, il token salvato non parte.
-    let file = login::folder().join("accesso");
+    let file = secret();
     let mine = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, mine.replace(&fake.issuer, "https://altrove.example")).unwrap();
     assert_eq!(login::refresh(&addr).await.err(), Some(Failure::Login));
@@ -144,7 +159,7 @@ async fn accesso_rinnovo_e_uscita() {
 async fn il_microfono_non_si_apre_da_solo() {
     let _one = ONE.lock().await;
     let (addr, fake) = server().await;
-    login::sign_in(&addr, None, browser("anna")).await.unwrap();
+    login::sign_in(&addr, None, false, browser("anna")).await.unwrap();
     let anna = lobby(&addr, Kind::Window);
     let me = until(&anna, "collegata", |s| s.phase == Phase::Online).await.me.unwrap();
     let mut bruno = peer(&addr, &fake, "bruno").await;
@@ -200,7 +215,7 @@ async fn il_microfono_non_si_apre_da_solo() {
 async fn comandi_solo_dopo_il_mio_permesso() {
     let _one = ONE.lock().await;
     let (addr, fake) = server().await;
-    login::sign_in(&addr, None, browser("anna")).await.unwrap();
+    login::sign_in(&addr, None, false, browser("anna")).await.unwrap();
     let anna = lobby(&addr, Kind::Window);
     until(&anna, "collegata", |s| s.phase == Phase::Online).await;
     anna.ask(Ask::Share { title: "x".into(), only: vec![] });
@@ -260,7 +275,7 @@ async fn comandi_solo_dopo_il_mio_permesso() {
 async fn si_ricollega_e_si_ferma_se_revocato() {
     let _one = ONE.lock().await;
     let (addr, fake) = server().await;
-    login::sign_in(&addr, None, browser("anna")).await.unwrap();
+    login::sign_in(&addr, None, false, browser("anna")).await.unwrap();
     *fake.ttl.lock().unwrap() = 2;
     let anna = lobby(&addr, Kind::Agent);
     until(&anna, "collegata", |s| s.phase == Phase::Online).await;

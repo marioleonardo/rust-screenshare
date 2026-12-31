@@ -549,6 +549,43 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
   await anna.click("#signout");
   assert.equal(await anna.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("chat")).length), 0);
 });
+await test("la stessa persona da due browser, e uno si scollega", async () => {
+  const one = await member("anna");
+  const two = await member("anna");
+  const bruno = await member("bruno");
+  await one.click("#tab-chat");
+  await one.click('#talks button:has-text("Bruno Prova")');
+  await one.click("#ring");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  assert.equal(await one.getAttribute("#chear", "aria-pressed"), "true");
+  await two.click("text=/Entra: /");
+  await two.waitForSelector("#twin:not([hidden])");
+  assert.equal(await two.getAttribute("#chear", "aria-pressed"), "false");
+  // Un posto per ognuno, col nome del dispositivo.
+  await bruno.waitForFunction(() => document.querySelectorAll("#cpeople .seat").length === 2);
+  assert.match(await bruno.textContent("#cpeople"), /Anna Prova · anna-chrome/);
+  if (shots) await two.screenshot({ path: `${shots}/due-dispositivi.png` });
+  await two.click("#chear");
+  assert.ok(!(await two.isVisible("#twin")));
+  for (const p of [two, one, bruno]) await p.click("#hangup");
+  await one.click("#tab-settings");
+  await one.click("#topics >> text=I miei dispositivi");
+  await one.waitForSelector("#topic .device >> nth=1");
+  if (shots) await one.screenshot({ path: `${shots}/dispositivi.png` });
+  one.on("dialog", (d) => d.accept(d.type() === "prompt" ? "Fisso di casa" : undefined));
+  await one.click('.device:has-text("è questo") >> text=Cambia nome');
+  await one.waitForSelector('.device:has-text("Fisso di casa")');
+  await one.click('.device:has-text("collegato adesso") >> text=Scollega');
+  await two.waitForSelector("#signin:not([hidden])", { state: "attached" });
+  await two.click("#tab-team");
+  assert.match(await two.textContent("#tstate"), /scollegato/i);
+  // Ricaricare non basta per rientrare.
+  await two.reload();
+  await sleep(500);
+  assert.ok(await two.isVisible("#signin"));
+  for (const p of [one, two, bruno]) await p.close();
+});
+
 await test("webcam, lavagna e stanze separate", async () => {
   const anna = await member("anna");
   const bruno = await member("bruno");

@@ -17,6 +17,7 @@ use video::team::Ask;
 enum Topic {
     #[default]
     Profile,
+    Devices,
     Look,
     Chat,
     Sound,
@@ -27,8 +28,9 @@ enum Topic {
     About,
 }
 
-const TOPICS: [(Topic, &str, &str); 9] = [
+const TOPICS: [(Topic, &str, &str); 10] = [
     (Topic::Profile, "Profilo", "user-round"),
+    (Topic::Devices, "I miei dispositivi", "monitor-smartphone"),
     (Topic::Look, "Aspetto", "palette"),
     (Topic::Chat, "Messaggi e avvisi", "bell"),
     (Topic::Sound, "Audio", "headphones"),
@@ -55,7 +57,18 @@ pub struct Setup {
     sure: bool,
     message: Option<(String, bool)>,
     autostart: Option<bool>,
+    /// Il dispositivo a cui si sta cambiando nome, e quello che si sta per scollegare.
+    naming: Option<(String, String)>,
+    cutting: Option<String>,
     pub people: super::people::People,
+}
+
+impl Setup {
+    /// Si passa a un altro server: quello che si stava scrivendo per questo non vale.
+    pub fn other_server(&mut self) {
+        (self.note, self.code, self.show_code, self.sure) = (None, String::new(), false, false);
+        (self.naming, self.cutting, self.message, self.people) = (None, None, None, Default::default());
+    }
 }
 
 impl App {
@@ -73,7 +86,7 @@ impl App {
     fn sounding(&mut self, f: impl FnOnce(&mut voice::Tuning)) {
         self.prefer(|p| f(&mut p.sound));
         let t = self.squad.prefs.sound.clone();
-        self.with(|l| l.tune(t));
+        self.squad.all().iter().for_each(|l| l.tune(t.clone()));
     }
 
     pub(super) fn settings_form(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
@@ -107,6 +120,7 @@ impl App {
         let error = self.squad.error.clone().map(|e| alert(e, cx));
         let page = match self.setup.topic {
             Topic::Profile => self.profile(s, w, cx),
+            Topic::Devices => self.my_devices(s, w, cx),
             Topic::Look => self.looks(cx),
             Topic::Chat => self.messages(s, cx),
             Topic::Sound => self.sounds(w, cx),
@@ -213,7 +227,7 @@ impl App {
         };
         let card = s.card(&me.tag).cloned().unwrap_or_default();
         let dot = kit::state_color(s.phase == Phase::Online, card.status);
-        let team = if s.team.is_empty() { self.squad.prefs.server.clone() } else { s.team.clone() };
+        let team = if s.team.is_empty() { self.squad.prefs.site.server.clone() } else { s.team.clone() };
         let names = div().child(strong(me.name.clone())).child(weak(team, cx));
         let face = kit::person(&me.tag, &me.name, 52.0, Some(dot), cx);
         page = page.child(div().flex().items_center().gap_4().child(face).child(names));
@@ -229,6 +243,70 @@ impl App {
             .child(named("Una frase per gli altri", line, cx).w_full())
             .child(kit::line(cx))
             .child(row().child(button("Esci dal team").on_click(does(cx, |a, _, _| a.sign_out()))))
+    }
+
+    fn my_devices(&mut self, s: Option<State>, w: &mut Window, cx: &mut Cx) -> Div {
+        let mut page = kit::column().gap_3();
+        let Some(s) = s.filter(|s| s.phase == Phase::Online) else {
+            return page.child(say("I tuoi dispositivi si vedono quando sei collegato al team."));
+        };
+        if s.level < 2 {
+            return page.child(say("Questo server è di una versione che non tiene l'elenco dei dispositivi."));
+        }
+        page = page.child(weak("I computer e i browser da cui entri. Se ne perdi uno, scollegalo da qui.", cx));
+        for d in &s.office.devices {
+            let id = d.id.clone();
+            let mut card = kit::panel(cx).id(SharedString::from(id.clone())).flex().flex_col().gap_2();
+            if let Some((_, now)) = self.setup.naming.clone().filter(|n| n.0 == id) {
+                let save = |a: &mut App| {
+                    let Some((device, name)) = a.setup.naming.take() else { return };
+                    a.with(|l| l.ask(Ask::Rename { device, name }));
+                };
+                let enter = Some(kit::run(move |a, _, _| save(a)));
+                let shape = Input { most: 40, focus: true, enter, ..Input::default() };
+                let field = self.field("nome-dispositivo", "Nome del dispositivo", &now, shape, w, cx, |a, t| {
+                    if let Some(n) = &mut a.setup.naming {
+                        n.1 = t;
+                    }
+                });
+                let ok = primary("Salva").disabled(now.trim().is_empty()).on_click(does(cx, move |a, _, _| save(a)));
+                let no = button("Annulla").on_click(does(cx, |a, _, _| a.setup.naming = None));
+                let line = div().flex().w_full().gap_2().child(div().flex_1().child(field)).child(ok).child(no);
+                page = page.child(card.child(line));
+                continue;
+            }
+            let kind = if d.web { "Browser" } else { "Computer" };
+            let when = match (d.here, d.online) {
+                (true, _) => "è questo".into(),
+                (_, true) => "collegato adesso".into(),
+                _ => format!("visto {}", super::talk::local(d.seen * 1000).strftime("%d/%m/%Y")),
+            };
+            let icon = icon(if d.web { "globe" } else { "monitor" }, 20.0, colors(cx).soft);
+            let text = div().flex_1().min_w_0().child(strong(d.name.clone()));
+            let text = text.child(weak(format!("{kind}, {when} · codice {}", d.code()), cx));
+            let (key, name) = (id.clone(), d.name.clone());
+            let change = button("Cambia nome").small().on_click(does(cx, move |a, _, _| {
+                (a.setup.naming, a.setup.cutting) = (Some((key.clone(), name.clone())), None);
+            }));
+            let mut line = div().flex().items_center().gap_3().child(icon).child(text).child(change);
+            if !d.here {
+                let key = id.clone();
+                let cut = danger("Scollega").small();
+                line = line.child(cut.on_click(does(cx, move |a, _, _| a.setup.cutting = Some(key.clone()))));
+            }
+            card = card.child(line);
+            if self.setup.cutting.as_ref() == Some(&id) {
+                let why = "Per rientrare da lì servirà di nuovo la password. Le chat già salvate su quel computer restano sul suo disco.";
+                let yes = danger("Sì, scollegalo").on_click(does(cx, move |a, _, _| {
+                    a.setup.cutting = None;
+                    a.with(|l| l.ask(Ask::Unplug { device: id.clone() }));
+                }));
+                let no = button("No").on_click(does(cx, |a, _, _| a.setup.cutting = None));
+                card = card.child(weak(why, cx)).child(row().child(yes).child(no));
+            }
+            page = page.child(card);
+        }
+        page
     }
 
     /// Dice agli altri lo stato e la frase.
@@ -293,7 +371,7 @@ impl App {
                 Phase::Connecting => "si sta collegando",
                 Phase::Offline(_) => "non collegato",
                 Phase::Denied(_) => "rifiutato",
-                Phase::Login => "da rifare l'accesso",
+                Phase::Login | Phase::Cut(_) => "da rifare l'accesso",
             };
             facts.push(("Team", format!("{phase}, livello {}", s.level)));
         }
@@ -315,7 +393,7 @@ impl App {
     }
 
     pub(super) fn get_update(&self, cx: &Cx) -> Button {
-        let server = self.squad.prefs.server.clone();
+        let server = self.squad.prefs.site.server.clone();
         primary("Scarica").on_click(does(cx, move |_, _, cx| {
             if let Ok(b) = crate::login::base(&server) {
                 cx.open_url(&format!("{b}/app"));
@@ -389,9 +467,9 @@ impl App {
             let copy =
                 button("Copia").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(c.clone())));
             foot = foot.child(copy);
-            if !self.squad.prefs.code_saved {
+            if !self.squad.prefs.site.code_saved {
                 let ok = primary("L'ho messo al sicuro");
-                foot = foot.child(ok.on_click(does(cx, |a, _, _| a.prefer(|p| p.code_saved = true))));
+                foot = foot.child(ok.on_click(does(cx, |a, _, _| a.prefer(|p| p.site.code_saved = true))));
             }
             page = page.child(part.child(foot));
         }

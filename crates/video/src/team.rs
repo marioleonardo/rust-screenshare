@@ -3,7 +3,7 @@
 
 use crate::admin::{Act, Desk};
 use crate::board::Op;
-use crate::chat::{Body, Call, Card, Contact, Group, Meeting, Office, Said, Status, Wishes};
+use crate::chat::{Body, Call, Card, Contact, Group, Meeting, Office, Said, Seat, Status, Wishes};
 use crate::proto::Shape;
 use crate::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
 /// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
-pub const LEVEL: u32 = 1;
+pub const LEVEL: u32 = 2;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -54,6 +54,18 @@ pub struct Guest {
     pub hand: bool,
     #[serde(default)]
     pub cam: bool,
+    #[serde(flatten)]
+    pub seat: Seat,
+}
+
+impl Guest {
+    pub fn seat(&self) -> u32 {
+        self.seat.number(self.person)
+    }
+
+    pub fn is_me(&self, me: u32) -> bool {
+        self.seat.mine || self.seat.id == 0 && self.person == me
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +139,20 @@ pub enum Ask {
         /// Casuale, uguale per agente e finestra dello stesso computer.
         device: String,
         kind: Kind,
+        /// Come si chiama il computer. Il server lo unisce al nome della persona: `mario-portatile`.
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        web: bool,
+    },
+    /// Cambia nome a un mio dispositivo.
+    Rename {
+        device: String,
+        name: String,
+    },
+    /// Scollega un mio dispositivo: per rientrare lì serve un accesso nuovo.
+    Unplug {
+        device: String,
     },
     /// Chiede di trasmettere; in `only` i `tag` di chi può vedere, vuoto = tutto il team.
     Share {
@@ -311,6 +337,9 @@ pub enum Tell {
         message: String,
         #[serde(default)]
         again: bool,
+        /// L'ho scollegato io da un altro dispositivo: l'accesso salvato qui non vale più.
+        #[serde(default)]
+        cut: bool,
     },
     /// Chi è collegato adesso.
     People {

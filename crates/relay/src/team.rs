@@ -39,6 +39,9 @@ const MESSAGES_PER_SECOND: u32 = 400;
 const COSTLY_PER_SECOND: f32 = 10.0;
 const COSTLY_BURST: f32 = 30.0;
 const MAX_SESSIONS: usize = 8;
+/// Quanti dispositivi si ricordano per persona, e quanti scollegati.
+const MAX_DEVICES: usize = 30;
+const MAX_CUT: usize = 200;
 /// Quanti possono comandare insieme lo stesso computer.
 const MAX_HANDS: usize = 8;
 /// Una chiamata vuota resta aperta un po': chi è caduto la ritrova.
@@ -62,6 +65,8 @@ struct Here {
     recording: bool,
     hand: bool,
     cam: bool,
+    /// Il suo posto, per distinguere due dispositivi della stessa persona.
+    seat: u32,
 }
 
 struct Session {
@@ -108,6 +113,28 @@ struct Home {
     email: Option<String>,
     #[serde(default)]
     read: Marks,
+    #[serde(default)]
+    devices: Vec<Plugged>,
+    #[serde(default)]
+    cut: Vec<Cut>,
+}
+
+/// Un computer o un browser di una persona. `id` è il nome della sua casella.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Plugged {
+    id: String,
+    name: String,
+    web: bool,
+    seen: u64,
+    /// L'accesso con cui è entrato.
+    since: u64,
+}
+
+/// Un dispositivo scollegato: non rientra, né lui né chi usa quell'accesso con un altro nome.
+#[derive(Clone, Serialize, Deserialize)]
+struct Cut {
+    id: String,
+    since: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -270,6 +297,18 @@ fn conversation(org: &str, me: &str, to: &str) -> String {
     short_hash(&format!("{org}\n{who}"))
 }
 
+/// `mario-portatile`: il primo nome della persona e quello del computer.
+fn device_name(person: &str, computer: &str) -> String {
+    let plain = |s: &str| {
+        let s: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+        s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
+    };
+    let first = plain(person.split_whitespace().next().unwrap_or(""));
+    let computer: String = plain(computer).chars().take(40).collect();
+    let computer = if computer.is_empty() { "dispositivo".into() } else { computer };
+    format!("{first}-{computer}").trim_matches('-').into()
+}
+
 fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().into()
 }
@@ -409,6 +448,23 @@ impl Inner {
         self.tickets.retain(|_, t| guest_of(&t.me.tag) != Some(meeting));
     }
 
+    /// Dà un posto a un dispositivo. Il primo di una persona usa il numero della persona: così lo capiscono anche le
+    /// app che non conoscono i posti.
+    fn sit(&mut self, id: u64, share: u32) {
+        let Some(s) = self.sessions.get(&id).filter(|s| !s.joined.contains_key(&share)) else { return };
+        let (org, person, device) = (s.org.clone(), s.me.id, s.device.clone());
+        let mut taken = false;
+        for (_, o) in self.sessions.iter_mut().filter(|(_, o)| o.org == org && o.me.id == person) {
+            if o.device == device {
+                // È lo stesso computer che rientra dopo una caduta.
+                o.joined.remove(&share);
+            }
+            taken |= o.joined.get(&share).is_some_and(|h| h.seat == person);
+        }
+        let seat = if taken { 1 << 31 | id as u32 } else { person };
+        self.sessions.get_mut(&id).unwrap().joined.insert(share, Here { seat, ..Here::default() });
+    }
+
     /// Entra in una chiamata, uscendo da quella di prima.
     fn enter_call(&mut self, id: u64, call: u32) {
         let old: Vec<u32> = match self.sessions.get(&id) {
@@ -419,7 +475,7 @@ impl Inner {
         };
         let s = self.sessions.get_mut(&id).unwrap();
         old.iter().for_each(|o| _ = s.joined.remove(o));
-        s.joined.entry(call).or_default();
+        self.sit(id, call);
         old.into_iter().for_each(|o| self.if_empty(o));
         // Anche vuota: chi rientra dopo una caduta può averne una vecchia.
         if let Some(l) = self.shares.get(&call) {
@@ -653,7 +709,105 @@ impl Inner {
             read: mine.read.clone(),
             email: s.email.is_some(),
             admin: self.desk && s.rank > Rank::Member,
+            devices: self.devices(s, mine),
         }
+    }
+
+    fn devices(&self, s: &Session, mine: &Home) -> Vec<Device> {
+        let here = mailbox(&s.org, &s.me.tag, &s.device);
+        let on: HashSet<String> = self
+            .sessions
+            .values()
+            .filter(|o| o.org == s.org && o.me.id == s.me.id)
+            .map(|o| mailbox(&o.org, &o.me.tag, &o.device))
+            .collect();
+        let look = |d: &Plugged| Device {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            web: d.web,
+            seen: d.seen,
+            online: on.contains(&d.id),
+            here: d.id == here,
+        };
+        let mut all: Vec<Device> = mine.devices.iter().map(look).collect();
+        all.sort_by_key(|d| (!d.here, !d.online, std::cmp::Reverse(d.seen)));
+        all
+    }
+
+    fn device(&self, s: &Session) -> String {
+        let id = mailbox(&s.org, &s.me.tag, &s.device);
+        let home = self.homes.iter().find(|h| h.org == s.org && h.tag == s.me.tag);
+        home.and_then(|h| h.devices.iter().find(|d| d.id == id)).map(|d| d.name.clone()).unwrap_or_default()
+    }
+
+    /// Segna che un dispositivo è entrato, e dimentica quelli che non si vedono da tanto.
+    fn plug(&mut self, u: &User, tag: &str, d: &Gadget) {
+        let (id, today) = (mailbox(&u.org, tag, &d.code), now() / 1000);
+        let h = self.home(&u.org, tag);
+        if h.name.is_empty() {
+            h.name.clone_from(&u.name);
+        }
+        let mut new = false;
+        match h.devices.iter_mut().find(|p| p.id == id) {
+            Some(p) => {
+                new |= today.saturating_sub(p.seen) > DAY || p.since != u.since;
+                (p.seen, p.since) = (today, u.since);
+            }
+            None => {
+                let mut name = device_name(&u.name, &d.name);
+                let taken = |n: &str| h.devices.iter().any(|p| p.name == n);
+                if let Some(n) = (2..).map(|i| format!("{name}-{i}")).find(|n| !taken(n)).filter(|_| taken(&name)) {
+                    name = n;
+                }
+                h.devices.push(Plugged { id, name, web: d.web, seen: today, since: u.since });
+                new = true;
+            }
+        }
+        // Un browser cambia codice a ogni accesso: si tiene meno di un computer.
+        h.devices.retain(|p| today.saturating_sub(p.seen) < if p.web { 30 } else { 365 } * DAY);
+        if h.devices.len() > MAX_DEVICES {
+            h.devices.sort_by_key(|p| std::cmp::Reverse(p.seen));
+            h.devices.truncate(MAX_DEVICES);
+        }
+        self.dirty |= new;
+    }
+
+    fn rename(&mut self, id: u64, device: &str, name: &str) {
+        let Some(s) = self.sessions.get(&id) else { return };
+        let (org, tag, name) = (s.org.clone(), s.me.tag.clone(), clean(name, 60));
+        let h = self.home(&org, &tag);
+        let Some(d) = h.devices.iter_mut().find(|d| d.id == device && !name.is_empty()) else { return };
+        d.name = name;
+        self.dirty = true;
+        self.refresh();
+    }
+
+    /// Scollega un dispositivo perso: fuori subito, con la posta che lo aspettava e quello che trasmetteva.
+    fn unplug(&mut self, id: u64, device: &str) {
+        let Some(s) = self.sessions.get(&id) else { return };
+        let (org, tag) = (s.org.clone(), s.me.tag.clone());
+        if mailbox(&org, &tag, &s.device) == device {
+            return self.notice(id, "per questo dispositivo usa \"Esci\"");
+        }
+        let h = self.home(&org, &tag);
+        let Some(at) = h.devices.iter().position(|d| d.id == device) else { return };
+        let d = h.devices.remove(at);
+        h.boxes.remove(device);
+        h.cut.push(Cut { id: d.id, since: d.since });
+        let many = h.cut.len().saturating_sub(MAX_CUT);
+        h.cut.drain(..many);
+        let hit = |o: &str, t: &str, code: &str| o == org && t == tag && mailbox(o, t, code) == device;
+        let out: Vec<u64> =
+            self.sessions.iter().filter(|(_, s)| hit(&s.org, &s.me.tag, &s.device)).map(|(i, _)| *i).collect();
+        for o in out {
+            let message = "hai scollegato questo dispositivo da un altro: accedi di nuovo per usarlo".into();
+            self.send(o, &Tell::Error { message, again: false, cut: true });
+            self.forget(o);
+        }
+        self.tickets.retain(|_, t| !hit(&t.org, &t.me.tag, &t.device));
+        self.shares.retain(|_, l| l.call || !hit(&l.org, &l.share.by.tag, &l.device));
+        self.dirty = true;
+        self.refresh();
     }
 
     fn notice(&mut self, id: u64, message: &str) {
@@ -852,17 +1006,9 @@ impl Inner {
         for s in self.sessions.values() {
             names.insert(s.me.id, s.me.name.clone());
             for (share, here) in &s.joined {
-                let list = guests.entry(*share).or_default();
-                match list.iter_mut().find(|g| g.person == s.me.id) {
-                    Some(g) => {
-                        (g.mic, g.recording) = (g.mic | here.mic, g.recording | here.recording);
-                        (g.hand, g.cam) = (g.hand | here.hand, g.cam | here.cam);
-                    }
-                    None => {
-                        let Here { mic, recording, hand, cam } = *here;
-                        list.push(Guest { person: s.me.id, mic, recording, hand, cam })
-                    }
-                }
+                let Here { mic, recording, hand, cam, seat } = *here;
+                let seat = Seat { id: seat, device: self.device(s), ..Seat::default() };
+                guests.entry(*share).or_default().push(Guest { person: s.me.id, mic, recording, hand, cam, seat });
             }
         }
         for (id, l) in &mut self.shares {
@@ -872,10 +1018,14 @@ impl Inner {
             // Anche chi guarda senza dirlo deve comparire.
             for p in l.watching.keys() {
                 if !g.iter().any(|g| g.person == *p) {
-                    g.push(Guest { person: *p, mic: false, recording: false, hand: false, cam: false });
+                    let seat = Seat { id: *p, ..Seat::default() };
+                    g.push(Guest { person: *p, mic: false, recording: false, hand: false, cam: false, seat });
                 }
             }
-            g.sort_by_key(|g| g.person);
+            g.sort_by_key(|g| (g.person, g.seat.id));
+            // Il nome del dispositivo si dice solo se serve.
+            let twice: Vec<u32> = g.windows(2).filter(|w| w[0].person == w[1].person).map(|w| w[0].person).collect();
+            g.iter_mut().filter(|g| !twice.contains(&g.person)).for_each(|g| g.seat.device.clear());
             l.empty = if g.is_empty() { l.empty.or(Some(Instant::now())) } else { None };
             l.share.guests = g;
         }
@@ -919,7 +1069,11 @@ impl Inner {
                 })
                 .map(|l| l.share.clone())
                 .collect();
-            shares.iter_mut().for_each(|x| x.pin.clone_from(&s.ticket));
+            for x in &mut shares {
+                x.pin.clone_from(&s.ticket);
+                let seat = s.joined.get(&x.id).map(|h| h.seat);
+                x.guests.iter_mut().for_each(|g| g.seat.mine = Some(g.seat.id) == seat);
+            }
             shares.sort_by_key(|s| s.id);
             let mut out = Vec::new();
             let guest = guest_of(&s.me.tag).is_some();
@@ -930,6 +1084,7 @@ impl Inner {
                     .filter(|l| l.call && l.visible(&s.org, &s.me))
                     .map(|l| {
                         let name = |p: u32| names.get(&p).cloned().unwrap_or_default();
+                        let seat = s.joined.get(&l.share.id).map(|h| h.seat);
                         let people = l.share.guests.iter().map(|g| Caller {
                             person: g.person,
                             name: name(g.person),
@@ -937,6 +1092,7 @@ impl Inner {
                             recording: g.recording,
                             hand: g.hand,
                             cam: g.cam,
+                            seat: Seat { mine: Some(g.seat.id) == seat, ..g.seat.clone() },
                         });
                         Call {
                             id: l.share.id,
@@ -1054,6 +1210,8 @@ impl Inner {
         let owner = |share: &u32| self.shares.get(share).is_some_and(|l| l.owned(s));
         match ask {
             Ask::Hello { .. } => {}
+            Ask::Rename { device, name } => self.rename(id, &device, &name),
+            Ask::Unplug { device } => self.unplug(id, &device),
             Ask::Share { title, only } => {
                 self.shares.retain(|_, l| l.live || l.since.elapsed() < GRANT);
                 let mine = self.shares.values().filter(|l| !l.call && l.org == s.org && l.share.by.id == me.id).count();
@@ -1119,7 +1277,7 @@ impl Inner {
                 if self.shares.get(&share).is_some_and(|l| l.call) {
                     self.enter_call(id, share);
                 } else {
-                    self.sessions.get_mut(&id).unwrap().joined.insert(share, Here::default());
+                    self.sit(id, share);
                 }
                 self.refresh();
             }
@@ -1242,7 +1400,7 @@ impl Inner {
             return;
         }
         s.shot = Instant::now();
-        let out = Bytes::from(pack_camera(Voice { by: s.me.id, ..v }, jpeg));
+        let out = Bytes::from(pack_camera(Voice { by: s.joined[&v.share].seat, ..v }, jpeg));
         for (to, o) in &self.sessions {
             if *to != id && o.joined.contains_key(&v.share) && o.tx.capacity() > QUEUE - CAMERA_QUEUE {
                 let _ = o.tx.try_send(Message::Binary(out.clone()));
@@ -1256,7 +1414,7 @@ impl Inner {
         }
         let Ok((v, opus)) = unpack_voice(data) else { return };
         let Some(s) = self.sessions.get(&id).filter(|s| s.joined.get(&v.share).is_some_and(|h| h.mic)) else { return };
-        let out = Bytes::from(pack_voice(Voice { by: s.me.id, ..v }, opus));
+        let out = Bytes::from(pack_voice(Voice { by: s.joined[&v.share].seat, ..v }, opus));
         for (to, o) in &self.sessions {
             if *to != id && o.joined.contains_key(&v.share) && o.tx.capacity() > QUEUE - VOICE_QUEUE {
                 let _ = o.tx.try_send(Message::Binary(out.clone()));
@@ -1729,9 +1887,10 @@ impl Team {
             org_name: String::new(),
             email: None,
             expires: 0,
+            since: 0,
             rank: Rank::Member,
         };
-        let id = self.enter(u, secret(), Kind::Window, tx);
+        let id = self.enter(u, Gadget { code: secret(), ..Gadget::default() }, Kind::Window, tx);
         let mut i = self.inner.lock().unwrap();
         i.enter_call(id, call);
         i.send(id, &Tell::Called { share: call });
@@ -1874,13 +2033,30 @@ impl Team {
         i.refresh();
     }
 
-    fn enter(&self, u: User, device: String, kind: Kind, tx: Sender<Message>) -> u64 {
+    /// Questo dispositivo, o l'accesso che usa, è stato scollegato.
+    fn is_cut(&self, u: &User, device: &str) -> bool {
+        let i = self.inner.lock().unwrap();
+        let tag = tag(&u.org, &u.sub);
+        let id = mailbox(&u.org, &tag, device);
+        let home = i.homes.iter().find(|h| h.org == u.org && h.tag == tag);
+        home.is_some_and(|h| {
+            // Browser e app dello stesso computer possono avere lo stesso accesso: chi c'era già resta.
+            let known = h.devices.iter().any(|d| d.id == id);
+            h.cut.iter().any(|c| c.id == id || !known && c.since != 0 && c.since == u.since)
+        })
+    }
+
+    fn enter(&self, u: User, gadget: Gadget, kind: Kind, tx: Sender<Message>) -> u64 {
         let mut i = self.inner.lock().unwrap();
         i.next += 1;
         let id = i.next;
         let n = i.ids.len() as u32 + 1;
         // `expires` a zero lo mette solo `guest`: un accesso vero non può fingersi ospite, né il contrario.
         let tag = if u.expires == 0 { u.sub.clone() } else { tag(&u.org, &u.sub) };
+        if u.expires != 0 {
+            i.plug(&u, &tag, &gadget);
+        }
+        let device = gadget.code;
         let person = *i.ids.entry((u.org.clone(), u.sub)).or_insert(n);
         let me = Person { id: person, tag, name: u.name };
         let mut same: Vec<u64> =
@@ -1932,8 +2108,16 @@ impl Team {
 }
 
 async fn refuse(mut ws: WebSocket, message: String, again: bool) {
-    let _ = ws.send(text(&Tell::Error { message, again })).await;
+    let _ = ws.send(text(&Tell::Error { message, again, cut: false })).await;
     let _ = ws.send(Message::Close(None)).await;
+}
+
+/// Il dispositivo da cui si entra, come si presenta.
+#[derive(Default)]
+struct Gadget {
+    code: String,
+    name: String,
+    web: bool,
 }
 
 /// Chi è entrato, e come si controlla che possa ancora restare.
@@ -1956,7 +2140,7 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
         _ => Some("questo server è troppo vecchio per la tua app: va aggiornato"),
     };
     let (id, access) = match hello {
-        Ok(Ask::Hello { version, level: _, id_token, access_token, device, kind }) => {
+        Ok(Ask::Hello { version, level: _, id_token, access_token, device, kind, name, web }) => {
             if let Some(m) = differs(version).or((device.len() > 64).then_some("primo messaggio non valido")) {
                 return refuse(ws, m.into(), false).await;
             }
@@ -1967,7 +2151,13 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
                 Err(Denied::Unavailable(_)) => return, // chi chiama riprova da solo
             };
             let access = Access { verifier, sub: user.sub.clone(), expires: user.expires.max(1), token: access_token };
-            (team.enter(User { expires: access.expires, ..user }, device, kind, tx), Some(access))
+            if team.is_cut(&user, &device) {
+                let message = "questo dispositivo è stato scollegato: accedi di nuovo".into();
+                let _ = ws.send(text(&Tell::Error { message, again: false, cut: true })).await;
+                return;
+            }
+            let gadget = Gadget { code: device, name, web };
+            (team.enter(User { expires: access.expires, ..user }, gadget, kind, tx), Some(access))
         }
         Ok(Ask::Guest { version, level: _, name, meeting, pin }) => {
             if let Some(m) = differs(version) {
@@ -2098,14 +2288,14 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                 Message::Ping(Bytes::new())
             }
             _ = &mut expiry => {
-                let _ = sink.send(text(&Tell::Error { message: "accesso scaduto".into(), again: true })).await;
+                let _ = sink.send(text(&Tell::Error { message: "accesso scaduto".into(), again: true, cut: false })).await;
                 break;
             }
             _ = recheck.tick(), if access.is_some() => {
                 let a = access.as_ref().unwrap();
                 let error = match a.verifier.user(&a.sub, a.expires, &a.token).await {
-                    Err(Denied::Login(m)) => Tell::Error { message: m, again: true },
-                    Err(Denied::Role(m)) => Tell::Error { message: m, again: false },
+                    Err(Denied::Login(m)) => Tell::Error { message: m, again: true, cut: false },
+                    Err(Denied::Role(m)) => Tell::Error { message: m, again: false, cut: false },
                     Ok(u) => {
                         let mut i = team.inner.lock().unwrap();
                         if let Some(s) = i.sessions.get_mut(&id).filter(|s| s.rank != u.rank) {

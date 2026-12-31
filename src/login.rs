@@ -23,10 +23,10 @@ pub enum Auto {
     Everyone,
 }
 
-/// Preferenze condivise tra finestra e agente.
+/// Un server del team, con il suo accesso.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Prefs {
+pub struct Site {
     pub server: String,
     /// Provider OIDC scelto in questa app: l'accesso non va mai altrove, nemmeno se lo dice il server.
     pub issuer: String,
@@ -34,6 +34,52 @@ pub struct Prefs {
     pub signed_in: bool,
     /// Casuale: riconosce agente e finestra dello stesso computer.
     pub device: String,
+    /// Il codice di recupero è stato messo al sicuro.
+    pub code_saved: bool,
+    /// Questo computer è stato scollegato da un altro: al prossimo accesso serve riscrivere la password.
+    pub fresh: bool,
+}
+
+impl Default for Site {
+    fn default() -> Self {
+        Site {
+            server: String::new(),
+            issuer: String::new(),
+            client_id: String::new(),
+            signed_in: false,
+            device: new_device(),
+            code_saved: false,
+            fresh: false,
+        }
+    }
+}
+
+impl Site {
+    /// L'accesso di prima qui non vale più: se ne fa uno da capo, con un codice nuovo.
+    pub fn unplugged(&mut self) {
+        (self.signed_in, self.fresh, self.device) = (false, true, new_device());
+    }
+}
+
+fn new_device() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+/// Come si chiama questo computer.
+pub fn computer() -> String {
+    let n = gethostname::gethostname().to_string_lossy().into_owned();
+    n.split('.').next().unwrap_or_default().into()
+}
+
+/// Preferenze condivise tra finestra e agente.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// Il server che si sta guardando. La 0.3 ne aveva uno solo, scritto così.
+    #[serde(flatten)]
+    pub site: Site,
+    /// Gli altri a cui si resta collegati.
+    pub others: Vec<Site>,
     pub auto: Auto,
     pub favorites: Vec<String>,
     /// Sentire la voce di chi trasmette appena si apre il suo schermo.
@@ -44,8 +90,6 @@ pub struct Prefs {
     /// La webcam per le chiamate; None = la prima che c'è.
     pub camera: Option<String>,
     pub look: video::look::Look,
-    /// Il codice di recupero è stato messo al sicuro.
-    pub code_saved: bool,
     /// La versione nuova di cui non si vuole più sapere.
     pub skip: String,
 }
@@ -53,11 +97,8 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            server: String::new(),
-            issuer: String::new(),
-            client_id: String::new(),
-            signed_in: false,
-            device: format!("{:032x}", rand::random::<u128>()),
+            site: Site::default(),
+            others: Vec::new(),
             auto: Auto::default(),
             favorites: Vec::new(),
             listen: true,
@@ -65,7 +106,6 @@ impl Default for Prefs {
             sound: Default::default(),
             camera: None,
             look: Default::default(),
-            code_saved: false,
             skip: String::new(),
         }
     }
@@ -90,6 +130,29 @@ impl Prefs {
 
     pub fn save(&self) -> Result<(), String> {
         write("team.json", &serde_json::to_vec_pretty(self).unwrap())
+    }
+
+    pub fn sites(&self) -> impl Iterator<Item = &Site> {
+        std::iter::once(&self.site).chain(&self.others)
+    }
+
+    /// Passa a un altro dei propri server.
+    pub fn pick(&mut self, server: &str) {
+        if let Some(o) = self.others.iter_mut().find(|o| o.server == server) {
+            std::mem::swap(&mut self.site, o);
+        }
+        self.others.retain(|o| !o.server.is_empty());
+    }
+
+    /// Un posto vuoto per un server in più.
+    pub fn add(&mut self) {
+        if !self.site.server.is_empty() {
+            self.others.insert(0, std::mem::take(&mut self.site));
+        }
+    }
+
+    pub fn site_mut(&mut self, server: &str) -> Option<&mut Site> {
+        std::iter::once(&mut self.site).chain(&mut self.others).find(|s| s.server == server)
     }
 
     pub fn opens(&self, tag: &str) -> bool {
@@ -119,14 +182,17 @@ pub(crate) fn write(name: &str, data: &[u8]) -> Result<(), String> {
 mod secret {
     use super::*;
 
-    /// Il file di riserva: uno per l'accesso, uno per ogni codice di recupero.
+    /// Dove la 0.3 metteva l'unico accesso che aveva.
+    const OLD: &str = "accesso";
+
+    /// Il file di riserva: uno per ogni accesso e per ogni codice di recupero.
     fn file(name: &str) -> PathBuf {
         let short = |c: &str| {
             let h = ring::digest::digest(&ring::digest::SHA256, c.as_bytes());
             h.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
         };
         let kind = ["codice", "chiave"].into_iter().find(|k| name.split_once(' ').is_some_and(|n| n.0 == *k));
-        folder().join(kind.map_or("accesso".into(), |k| format!("{k}-{}", short(name))))
+        folder().join(format!("{}-{}", kind.unwrap_or(OLD), short(name)))
     }
 
     fn entry(server: &str) -> Option<keyring::Entry> {
@@ -140,10 +206,20 @@ mod secret {
         entry(server)
             .and_then(|e| e.get_password().ok())
             .or_else(|| std::fs::read_to_string(file(server)).ok())
+            .or_else(|| old(server))
             .filter(|s| !s.is_empty())
     }
 
+    fn old(server: &str) -> Option<String> {
+        let t = std::fs::read_to_string(folder().join(OLD)).ok()?;
+        let s: super::Saved = serde_json::from_str(&t).ok()?;
+        (s.server == server).then_some(t)
+    }
+
     pub fn set(server: &str, token: &str) -> Result<(), String> {
+        if old(server).is_some() {
+            let _ = std::fs::remove_file(folder().join(OLD));
+        }
         if entry(server).is_some_and(|e| e.set_password(token).is_ok()) {
             let _ = std::fs::remove_file(file(server));
             return Ok(());
@@ -156,6 +232,9 @@ mod secret {
             let _ = e.delete_credential();
         }
         let _ = std::fs::remove_file(file(server));
+        if old(server).is_some() {
+            let _ = std::fs::remove_file(folder().join(OLD));
+        }
     }
 }
 
@@ -317,9 +396,11 @@ pub async fn ask(server: &str) -> Result<(String, String), String> {
 }
 
 /// `oidc` è il provider e il client id scelti da chi accede; None = quelli del server.
+/// `fresh`: la password va riscritta anche se il browser ricorda l'accesso.
 pub async fn sign_in(
     server: &str,
     oidc: Option<(&str, &str)>,
+    fresh: bool,
     browse: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let (http, login, d) = config(server).await?;
@@ -337,11 +418,12 @@ pub async fn sign_in(
     let proof = BASE64_URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()));
     let mark = if d.authorization_endpoint.contains('?') { '&' } else { '?' };
     browse(&format!(
-        "{}{mark}response_type=code&client_id={}&redirect_uri={}&scope={}&state={state}&code_challenge={proof}&code_challenge_method=S256",
+        "{}{mark}response_type=code&client_id={}&redirect_uri={}&scope={}&state={state}&code_challenge={proof}&code_challenge_method=S256{}",
         d.authorization_endpoint,
         escape(&login.client_id),
         escape(&back),
         escape(&login.scopes),
+        if fresh { "&prompt=login" } else { "" },
     ))?;
     let code = tokio::time::timeout(WAIT, callback(&listener, &state)).await;
     let code = code.map_err(|_| "accesso non completato in tempo")??;
@@ -463,6 +545,27 @@ pub fn sign_out(server: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn le_preferenze_della_0_3_diventano_il_primo_server() {
+        let old =
+            r#"{"server":"https://a.example.com","signed_in":true,"device":"d1","favorites":["x"],"listen":false}"#;
+        let mut p: Prefs = serde_json::from_str(old).unwrap();
+        assert_eq!((p.site.server.as_str(), p.site.device.as_str(), p.listen), ("https://a.example.com", "d1", false));
+        p.add();
+        p.site.server = "https://b.example.com".into();
+        assert_ne!(p.site.device, "d1");
+        let mut p: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(p.sites().count(), 2);
+        p.pick("https://a.example.com");
+        assert_eq!((p.site.device.as_str(), p.others[0].server.as_str()), ("d1", "https://b.example.com"));
+        // Un server cominciato ad aggiungere e lasciato lì non resta.
+        p.add();
+        p.pick("https://b.example.com");
+        assert_eq!(p.sites().count(), 2);
+        p.site_mut("https://a.example.com").unwrap().unplugged();
+        assert!(p.others[0].fresh && !p.others[0].signed_in && p.others[0].device != "d1");
+    }
 
     #[test]
     fn la_chiave_si_ricorda_e_si_dimentica() {

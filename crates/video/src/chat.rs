@@ -295,6 +295,73 @@ pub struct Office {
     pub email: bool,
     /// Posso gestire le persone della mia organizzazione.
     pub admin: bool,
+    /// I miei computer e browser, dall'ultimo usato.
+    pub devices: Vec<Device>,
+}
+
+/// Da dove entra una persona.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Device {
+    /// Non è il codice del dispositivo: conoscerlo non serve a entrare.
+    pub id: String,
+    pub name: String,
+    pub web: bool,
+    /// L'ultima volta che si è visto, in secondi dal 1970.
+    pub seen: u64,
+    pub online: bool,
+    /// È quello che sto usando.
+    pub here: bool,
+}
+
+impl Device {
+    /// Quel tanto del codice che basta a riconoscerlo.
+    pub fn code(&self) -> &str {
+        self.id.get(self.id.len().saturating_sub(8)..).unwrap_or_default()
+    }
+}
+
+/// Il posto di un dispositivo in una chiamata: la stessa persona ne può avere più di uno.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Seat {
+    /// Il numero con cui arrivano voce e webcam. Zero dai server che non lo conoscono: vale quello della persona.
+    #[serde(rename = "seat")]
+    pub id: u32,
+    /// Sono io, da questo dispositivo.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    /// Il nome del dispositivo, se la stessa persona ne ha più di uno dentro.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub device: String,
+}
+
+impl Seat {
+    pub fn number(&self, person: u32) -> u32 {
+        if self.id == 0 {
+            person
+        } else {
+            self.id
+        }
+    }
+}
+
+impl Caller {
+    pub fn seat(&self) -> u32 {
+        self.seat.number(self.person)
+    }
+
+    pub fn is_me(&self, me: u32) -> bool {
+        self.seat.mine || self.seat.id == 0 && self.person == me
+    }
+
+    /// Il nome, col dispositivo se serve a distinguerlo.
+    pub fn label(&self) -> String {
+        match self.seat.device.as_str() {
+            "" => self.name.clone(),
+            d => format!("{} · {d}", self.name),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -334,6 +401,8 @@ pub struct Caller {
     /// Ha la webcam accesa.
     #[serde(default)]
     pub cam: bool,
+    #[serde(flatten)]
+    pub seat: Seat,
 }
 
 /// Una chiamata in corso. Ci si entra e si parla come in una trasmissione, con lo stesso numero.
