@@ -21,7 +21,13 @@ const SILENCE: Duration = Duration::from_secs(30);
 
 async fn refuse(mut ws: WebSocket, message: &str) {
     let _ = ws.send(Message::text(Msg::Error { message: message.into() }.json())).await;
+    farewell(ws).await;
+}
+
+/// Chiudendo subito, l'ultimo messaggio può andare perso prima che l'altro lo legga: su Windows succede.
+pub async fn farewell(mut ws: WebSocket) {
     let _ = ws.send(Message::Close(None)).await;
+    let _ = timeout(Duration::from_secs(1), async { while let Some(Ok(_)) = ws.recv().await {} }).await;
 }
 
 /// Ogni quanto si ricontrolla che chi guarda o trasmette nel team possa ancora farlo.
