@@ -1,8 +1,9 @@
 //! Le webcam di una chiamata: la mia parte solo se la si accende, quelle degli altri si vedono da sole.
 
+use crate::blur::Blur;
 use crate::dom::window;
 use crate::dom::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use video::chat::Call;
 use video::team::{camera_fits, camera_size, MAX_CAMERA};
@@ -15,6 +16,9 @@ pub struct Mine {
     stream: MediaStream,
     video: HtmlVideoElement,
     canvas: HtmlCanvasElement,
+    blur: Option<Blur>,
+    /// Quando si è disegnata l'ultima volta.
+    at: Cell<f64>,
 }
 
 impl Drop for Mine {
@@ -28,6 +32,28 @@ impl Drop for Mine {
 }
 
 impl Mine {
+    /// Disegna l'immagine di adesso, con lo sfondo sfocato se si vuole.
+    fn render(&self, w: u32, h: u32) -> Result<(), JsValue> {
+        self.at.set(now());
+        if (self.canvas.width(), self.canvas.height()) != (w, h) {
+            self.canvas.set_width(w);
+            self.canvas.set_height(h);
+        }
+        let pen: CanvasRenderingContext2d = self.canvas.get_context("2d")?.ok_or("niente disegno")?.unchecked_into();
+        match &self.blur {
+            Some(b) => b.draw(&self.video, &pen),
+            None => pen.draw_image_with_html_video_element_and_dw_and_dh(&self.video, 0.0, 0.0, w as f64, h as f64),
+        }
+    }
+
+    /// Come mi vedo io: uguale a come mi vedono gli altri.
+    fn face(&self) -> Element {
+        match self.blur {
+            Some(_) => self.canvas.clone().into(),
+            None => self.video.clone().into(),
+        }
+    }
+
     /// Nell'angolo in basso a destra, come fa l'app.
     pub fn corner(&self, c: &CanvasRenderingContext2d, w: f64, h: f64) -> Result<(), JsValue> {
         let (vw, vh) = (self.video.video_width() as f64, self.video.video_height() as f64);
@@ -41,7 +67,14 @@ impl Mine {
         c.begin_path();
         c.round_rect_with_f64(x, y, wide, high, high / 10.0)?;
         c.clip();
-        let done = c.draw_image_with_html_video_element_and_dw_and_dh(&self.video, x, y, wide, high);
+        // Trovare la persona costa: non più di venti volte al secondo.
+        if self.blur.is_some() && now() - self.at.get() > 50.0 {
+            self.render(wide as u32, high as u32)?;
+        }
+        let done = match &self.blur {
+            Some(_) => c.draw_image_with_html_canvas_element_and_dw_and_dh(&self.canvas, x, y, wide, high),
+            None => c.draw_image_with_html_video_element_and_dw_and_dh(&self.video, x, y, wide, high),
+        };
         c.restore();
         done
     }
@@ -104,6 +137,8 @@ pub async fn open() -> Result<Mine, String> {
         let _ = js_sys::Reflect::set(&ideal, &"ideal".into(), &v.into());
         let _ = js_sys::Reflect::set(&want, &k.into(), &ideal);
     }
+    let gear = crate::setup::gear();
+    crate::setup::choose(&want, &gear.cam);
     let ask = MediaStreamConstraints::new();
     ask.set_video(&want);
     let media = window().navigator().media_devices().map_err(js)?;
@@ -113,7 +148,13 @@ pub async fn open() -> Result<Mine, String> {
     video.set_muted(true);
     let _ = video.set_attribute("playsinline", "");
     video.set_src_object(Some(&stream));
-    let m = Mine { stream, video, canvas: el("canvas", "", "").unchecked_into() };
+    let canvas: HtmlCanvasElement = el("canvas", "mine", "").unchecked_into();
+    let mut m = Mine { stream, video, canvas, blur: None, at: Cell::new(0.0) };
+    if gear.blur {
+        // Se non parte, meglio niente webcam che mostrare la stanza.
+        let e = |e: JsValue| format!("lo sfondo sfocato non parte ({})", explain(&e));
+        m.blur = Some(Blur::new().await.map_err(e)?);
+    }
     JsFuture::from(m.video.play().map_err(js)?).await.map_err(js)?;
     Ok(m)
 }
@@ -136,16 +177,9 @@ fn shoot(turn: u32, quality: f64, send: std::rc::Rc<dyn Fn(Vec<u8>)>) {
         return again(quality, send);
     }
     let high = high.min(h);
-    canvas.set_height(high);
-    canvas.set_width((w * high / h).max(2));
-    let pen: CanvasRenderingContext2d = canvas.get_context("2d").unwrap().unwrap().unchecked_into();
-    let _ = pen.draw_image_with_html_video_element_and_dw_and_dh(
-        &video,
-        0.0,
-        0.0,
-        canvas.width().into(),
-        canvas.height().into(),
-    );
+    if with(|c| c.mine.as_ref().is_none_or(|m| m.render((w * high / h).max(2), high).is_err())) {
+        return again(quality, send);
+    }
     let got = Closure::once_into_js(move |b: Option<Blob>| {
         spawn_local(async move {
             let mut next = quality;
@@ -225,7 +259,7 @@ pub fn draw(call: Option<&Call>, me: u32) {
         let _ = tile.set_attribute("role", "img");
         let _ = tile.set_attribute("aria-label", &label);
         tile.query_selector("span").ok().flatten().unwrap().set_text_content(Some(&name));
-        let video = with(|c| c.mine.as_ref().filter(|_| mine).map(|m| m.video.clone()));
+        let video = with(|c| c.mine.as_ref().filter(|_| mine).map(|m| m.face()));
         let has = tile.query_selector("video, canvas").ok().flatten();
         let stale = video.as_ref().is_some_and(|v| has.as_ref().is_none_or(|h| !v.is_same_node(Some(h))));
         if has.is_none() || stale {
@@ -233,7 +267,7 @@ pub fn draw(call: Option<&Call>, me: u32) {
                 h.remove();
             }
             let e: Element = match &video {
-                Some(v) => v.clone().unchecked_into(),
+                Some(v) => v.clone(),
                 None => el("canvas", "wait", ""),
             };
             let _ = tile.prepend_with_node_1(&e);

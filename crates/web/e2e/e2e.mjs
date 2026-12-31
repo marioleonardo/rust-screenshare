@@ -1,6 +1,7 @@
 // Prova la pagina in un browser vero: node crates/web/e2e/e2e.mjs [cartella dei binari] [cartella screenshot]
 // Serve playwright e i binari `relay` e `demo` (feature native).
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -759,6 +760,104 @@ await test("la stessa persona da due browser, e uno si scollega", async () => {
   for (const p of [one, two, bruno]) await p.close();
 });
 
+await test("sfondo sfocato, registrazione, telefono e file grandi", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  // Una persona disegnata davanti a un muro a righe.
+  await anna.evaluate(() => {
+    const real = MediaDevices.prototype.getUserMedia;
+    MediaDevices.prototype.getUserMedia = async function (want) {
+      if (!want.video) return real.call(this, want);
+      const c = Object.assign(document.createElement("canvas"), { width: 640, height: 360 });
+      const g = c.getContext("2d");
+      const round = (color, x, y, a, b) => ((g.fillStyle = color), g.beginPath(), g.ellipse(x, y, a, b, 0, 0, 7), g.fill());
+      setInterval(() => {
+        for (let x = 0; x < 640; x += 10) (g.fillStyle = x % 20 ? "#eee" : "#999"), g.fillRect(x, 0, 10, 360);
+        round("#28415f", 320, 375, 165, 137);
+        g.fillStyle = "#cd967d";
+        g.fillRect(295, 200, 50, 50);
+        round("#3c281e", 320, 135, 62, 75);
+        round("#e1ac91", 320, 155, 52, 68);
+      }, 50);
+      return c.captureStream(20);
+    };
+  });
+  await anna.click("#tab-settings");
+  await anna.click("#topics >> text=Audio e webcam");
+  await anna.click("text=Sfoca lo sfondo");
+  await anna.selectOption('select[aria-label="Microfono"]', { index: 2 });
+  assert.ok(await anna.evaluate(() => JSON.parse(localStorage.scelti).mic.length > 3));
+  await anna.click("#topics >> text=I miei dispositivi");
+  await anna.waitForSelector("svg.qr path");
+  assert.equal(await anna.evaluate(() => getComputedStyle(document.querySelector("svg.qr path")).stroke), "none");
+  if (shots) await anna.screenshot({ path: `${shots}/telefono.png` });
+
+  await anna.click("#tab-chat");
+  await anna.click('#talks button:has-text("Bruno Prova")');
+  await anna.click("#ring");
+  await bruno.click("text=ti sta chiamando: rispondi");
+  await bruno.waitForSelector("#callbar:not([hidden])");
+  await anna.click("#ccam");
+  await bruno.waitForSelector('#faces .tile[aria-label="Webcam di Anna Prova"] canvas:not(.wait)', { timeout: 20000 });
+  const before = anna.cam.out;
+  await sleep(2000);
+  assert.ok(anna.cam.out - before > 12, `troppo lento: ${anna.cam.out - before} immagini in due secondi`);
+  const sharp = await bruno.evaluate(() => {
+    const c = document.querySelector("#faces canvas");
+    const at = (x0, x1, y) => {
+      const d = c.getContext("2d").getImageData(c.width * x0, c.height * y, c.width * (x1 - x0), 1).data;
+      const v = d.filter((_, i) => i % 4 === 0);
+      return [Math.min(...v), Math.max(...v)];
+    };
+    return { wall: at(0.05, 0.25, 0.2), face: at(0.47, 0.53, 0.45) };
+  });
+  if (shots) await bruno.screenshot({ path: `${shots}/sfocato.png` });
+  assert.ok(sharp.wall[1] - sharp.wall[0] < 25, `le righe del muro si vedono: ${sharp.wall}`);
+  assert.ok(sharp.face[0] > 190, `la faccia è sfocata: ${sharp.face}`);
+  assert.equal(await anna.locator("#faces video").count(), 0, "anche io devo vedermi sfocato");
+
+  // Registrando le voci, tutti lo vedono; fermando, il file si scarica.
+  await anna.click("#cmic");
+  await bruno.click("#crec");
+  await anna.waitForSelector("text=Sta registrando: Bruno Prova");
+  await sleep(2500);
+  // Smettere di ascoltare non chiude il microfono.
+  await anna.click("#chear");
+  await sleep(300);
+  const n = anna.voice.out;
+  await sleep(1500);
+  assert.ok(anna.voice.out > n, "il microfono si è chiuso");
+  const [voices] = await Promise.all([bruno.waitForEvent("download"), bruno.click("#crec")]);
+  assert.match(voices.suggestedFilename(), /^Rustrovo \d{4}-\d\d-\d\d \d\d\.\d\d\.webm$/);
+  assert.ok(readFileSync(await voices.path()).length > 5000, "la registrazione è vuota");
+  await anna.waitForSelector("#recording", { state: "hidden" });
+
+  // Con uno schermo aperto si registra anche quello, e uscendo si salva da sola.
+  await anna.click("#tab-cast");
+  await anna.click("#tshare");
+  await waitPicture(bruno);
+  await bruno.click("#rec");
+  await anna.waitForSelector("text=Sta registrando: Bruno Prova");
+  await sleep(2500);
+  const [film] = await Promise.all([bruno.waitForEvent("download"), bruno.click("#leave")]);
+  assert.ok(readFileSync(await film.path()).includes("V_VP"), "manca il video");
+  await anna.waitForSelector("#recording", { state: "hidden" });
+  await anna.click("#leave");
+
+  // Sopra i 20 MB, e il limite lo dice il server.
+  await anna.click("#tab-chat");
+  await bruno.click("#tab-chat");
+  await bruno.click('#talks button:has-text("Anna Prova")');
+  const heavy = join(tmpdir(), "grande.bin");
+  writeFileSync(heavy, Buffer.alloc(30 << 20, 7));
+  await anna.setInputFiles("#file", heavy);
+  const [big] = await Promise.all([bruno.waitForEvent("download"), bruno.click("text=Scarica grande.bin", { timeout: 30000 })]);
+  assert.equal(readFileSync(await big.path()).length, 30 << 20);
+  writeFileSync(heavy, Buffer.alloc((100 << 20) + 1));
+  await anna.setInputFiles("#file", heavy);
+  await anna.waitForSelector("text=/file fino a 100 MB/");
+  for (const p of [anna, bruno]) await p.close();
+});
 await test("webcam, lavagna e stanze separate", async () => {
   const anna = await member("anna");
   const bruno = await member("bruno");

@@ -37,7 +37,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Notifiche** anche a finestra chiusa: nell'app se è attiva l'attesa, nel browser accendendole. Scegli tu cosa mostrano: di base il testo, tranne nelle chat cifrate. Se sei davanti a un dispositivo gli altri non suonano, e "Non disturbare" le spegne tutte.
 - **Dal browser** quasi tutto quello che fa l'app: si trasmette con audio e webcam, si disegnano frecce e cerchi, e lo schermo di un collega può restare in una finestrella sopra le altre. La pagina si installa su telefono e computer. Su iPhone le notifiche arrivano solo dopo averla aggiunta alla schermata Home.
 
-Dal browser i file arrivano a 20 MB. Quello che resta nel browser si cancella uscendo dal team.
+Dal browser si manda lo stesso che dall'app, fino al limite del server. Quello che resta nel browser si cancella uscendo dal team.
 
 ## Registrazione e trascrizione
 
@@ -174,7 +174,7 @@ Sul testo Riquadri è l'unico senza perdita, con banda pari o minore quando scor
 - Quando si passa dal server, lui vede le immagini. La voce passa sempre di lì. Messaggi e file li può leggere, se la chat non è cifrata.
 - La cifratura delle chat non è stata controllata da esperti esterni. Se qualcuno ruba il codice di recupero legge anche i messaggi vecchi. Il server vede comunque chi scrive a chi e quando. Dal browser bisogna fidarsi del server, che manda la pagina: per cose riservate usa l'app.
 - Senza RabbitMQ i messaggi non ancora consegnati si perdono se il server si riavvia. L'app rimanda da sola quelli diretti a una persona, non quelli al team.
-- Dal browser non si registra, non si trascrive e non si riassume. I vocali si sentono solo nei browser che leggono Ogg Opus.
+- Dal browser si registra, ma non si trascrive e non si riassume. Chi lo usa sceglie microfono e webcam e può sfocare lo sfondo; il conto lo fa la pagina, con [MediaPipe](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape) di Google (licenza Apache 2.0). I vocali si sentono solo nei browser che leggono Ogg Opus.
 - Le webcam arrivano a 360p e passano dal server; in tanti diventano più piccole. Al massimo 16 accese insieme.
 - I messaggi programmati di una chat non cifrata il server può leggerli finché non partono.
 - Gli inviti sono provati con un server di posta finto, le notifiche non sono provate su Windows e macOS.

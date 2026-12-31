@@ -256,6 +256,11 @@ impl App {
             return page.child(say("Questo server è di una versione che non tiene l'elenco dei dispositivi."));
         }
         page = page.child(weak("I computer e i browser da cui entri. Se ne perdi uno, scollegalo da qui.", cx));
+        let how = "Inquadra il codice col telefono e accedi: vale come secondo dispositivo, anche in chiamata.";
+        let link = relay::client::site_url(&self.squad.prefs.site.server) + "?entra";
+        let text = kit::column().flex_1().min_w_0().gap_1().child(strong("Aggiungi il telefono")).child(weak(how, cx));
+        let phone = div().flex().items_center().gap_3().child(text).children(super::cast::qr(&link));
+        page = page.child(kit::panel(cx).child(phone));
         for d in &s.office.devices {
             let id = d.id.clone();
             let mut card = kit::panel(cx).id(SharedString::from(id.clone())).flex().flex_col().gap_2();

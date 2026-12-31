@@ -185,7 +185,7 @@ pub fn setup() {
             t.hear
         });
         if !on {
-            voice::silence();
+            voice::deaf();
         }
         calls();
     });
@@ -456,12 +456,15 @@ fn calls() {
         pressed("hand", up);
         crate::look::named("hand", Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" });
     }
+    show("crec", crate::tape::offered() && !guest);
+    crate::tape::check();
     let all = with(|t| t.calls.clone());
     let mut list: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
     for c in all.iter().filter(|c| now.as_ref().is_none_or(|n| n.id != c.id)) {
         let id = c.id;
         let label = match c.ring && c.by.id != me {
             true => format!("{} ti sta chiamando: rispondi", c.by.name),
+            false if c.people.iter().any(|p| p.person == me) => format!("Entra anche da qui: {}", c.title),
             false => format!("Entra: {} ({})", c.title, c.people.len()),
         };
         let go = move || {
@@ -719,6 +722,7 @@ fn event(r: Raw) {
             if let (true, Some(share)) = (camera::on(), call) {
                 ask(Ask::Camera { share, on: true });
             }
+            crate::tape::again();
         }
         Tell::Error { message, again, cut } => {
             if cut {
@@ -835,6 +839,11 @@ fn event(r: Raw) {
     }
 }
 
+/// Dove sono adesso: la chiamata e lo schermo.
+pub fn places() -> Vec<u32> {
+    with(|t| t.call.into_iter().chain(t.now).collect())
+}
+
 /// Lo schermo del team che sto guardando.
 pub fn watching() -> Option<u32> {
     with(|t| t.now.filter(|_| !t.mine))
@@ -881,6 +890,7 @@ pub fn update() {
         with(|t| (t.now, t.asked) = (Some(id), None));
         ask(Ask::Join { share: id });
         tools(true);
+        crate::tape::check();
     }
     if let Some(id) = open {
         watch(id);
@@ -902,6 +912,7 @@ fn watch(id: u32) {
     ask(Ask::Join { share: id });
     viewer::start(&s.room, &s.pin, false);
     tools(true);
+    crate::tape::check();
 }
 
 fn tools(on: bool) {
@@ -909,6 +920,7 @@ fn tools(on: bool) {
     show("mic", on && voice::supported() && with(|t| t.call.is_none()));
     show("listen", on && voice::supported());
     show("control", on && !mine);
+    show("rec", on && crate::tape::offered());
     show("open", on && mine);
     crate::draw::tools(on || caster::on(), caster::on());
     if !on {
@@ -934,6 +946,7 @@ pub fn left() {
     pointers();
     show("ask", false);
     tools(false);
+    crate::tape::check();
     update();
 }
 

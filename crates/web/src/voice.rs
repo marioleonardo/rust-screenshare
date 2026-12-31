@@ -23,6 +23,7 @@ struct Speaker {
 
 struct Mic {
     stream: MediaStream,
+    source: MediaStreamAudioSourceNode,
     node: AudioWorkletNode,
     enc: AudioEncoder,
     _keep: (Callback<EncodedAudioChunk>, Callback<JsValue>, Callback<MessageEvent>),
@@ -55,6 +56,8 @@ struct Audio {
     memo: Option<Mic>,
     /// L'audio del computer che si sta trasmettendo.
     share: Option<Mic>,
+    /// Quello che si sta registrando: le voci degli altri e la mia.
+    tape: Option<MediaStreamAudioDestinationNode>,
     packets: Vec<Vec<u8>>,
     /// Cambia a ogni apertura o chiusura: un permesso arrivato tardi non apre nulla.
     turn: u32,
@@ -173,9 +176,43 @@ fn sound(a: &mut Audio, by: u32, d: &AudioData) -> Result<(), JsValue> {
     let s = ctx.create_buffer_source()?;
     s.set_buffer(Some(&b));
     s.connect_with_audio_node(&ctx.destination())?;
+    if let Some(t) = &a.tape {
+        s.connect_with_audio_node(t)?;
+    }
     s.start_with_when(*next)?;
     *next += n as f64 / d.sample_rate() as f64;
     Ok(())
+}
+
+/// Non si sente più nessuno, ma il microfono resta com'è.
+pub fn deaf() {
+    AUDIO.with_borrow_mut(|a| {
+        for (_, s) in a.speakers.drain() {
+            let _ = s.dec.close();
+        }
+        a.next.clear();
+    });
+}
+
+/// L'audio da registrare: quello che si sente, più il proprio microfono.
+pub fn tape() -> Result<MediaStream, JsValue> {
+    AUDIO.with_borrow_mut(|a| {
+        let t = context(a)?.create_media_stream_destination()?;
+        if let Some(m) = &a.mic {
+            m.source.connect_with_audio_node(&t)?;
+        }
+        let stream = t.stream();
+        a.tape = Some(t);
+        Ok(stream)
+    })
+}
+
+pub fn untape() {
+    AUDIO.with_borrow_mut(|a| {
+        if let (Some(t), Some(m)) = (a.tape.take(), &a.mic) {
+            let _ = m.source.disconnect_with_audio_node(&t);
+        }
+    });
 }
 
 /// Chiude tutto: voci e microfono.
@@ -185,9 +222,11 @@ pub fn silence() {
             let _ = s.dec.close();
         }
         let (memo, share, packets) = (a.memo.take(), a.share.take(), std::mem::take(&mut a.packets));
-        // Un messaggio vocale a metà continua, e anche l'audio che si trasmette.
-        let ctx = a.ctx.take().filter(|c| memo.is_some() || share.is_some() || c.close().is_err());
-        *a = Audio { turn: a.turn + 1, ctx, memo, share, packets, ..Audio::default() };
+        // Un messaggio vocale a metà continua, e anche l'audio che si trasmette o si registra.
+        let tape = a.tape.take();
+        let busy = memo.is_some() || share.is_some() || tape.is_some();
+        let ctx = a.ctx.take().filter(|c| busy || c.close().is_err());
+        *a = Audio { turn: a.turn + 1, ctx, memo, share, tape, packets, ..Audio::default() };
     });
 }
 
@@ -208,6 +247,9 @@ pub fn speak(send: impl Fn(Vec<u8>) + 'static, done: impl FnOnce(Result<(), Stri
         let r = open(send, true).await;
         let kept = AUDIO.with_borrow_mut(|a| match r {
             Ok(m) if a.turn == turn => {
+                if let Some(t) = &a.tape {
+                    let _ = m.source.connect_with_audio_node(t);
+                }
                 a.mic = Some(m);
                 Some(Ok(()))
             }
@@ -245,6 +287,7 @@ async fn open(send: impl Fn(Vec<u8>) + 'static, gate: bool) -> Result<Mic, JsVal
     for (k, on) in [("echoCancellation", s.echo), ("noiseSuppression", s.noise), ("autoGainControl", s.gain)] {
         js_sys::Reflect::set(&audio, &k.into(), &on.into())?;
     }
+    crate::setup::choose(&audio, &crate::setup::gear().mic);
     ask.set_audio(&audio);
     let media = window().navigator().media_devices()?;
     let stream: MediaStream = JsFuture::from(media.get_user_media_with_constraints(&ask)?).await?.unchecked_into();
@@ -308,8 +351,9 @@ async fn tap(
     });
     let node = AudioWorkletNode::new(&ctx, "mic")?;
     node.port()?.set_onmessage(Some(take.as_ref().unchecked_ref()));
-    ctx.create_media_stream_source(&stream)?.connect_with_audio_node(&node)?;
+    let source = ctx.create_media_stream_source(&stream)?;
+    source.connect_with_audio_node(&node)?;
     // Il nodo non emette suono, ma senza uscita alcuni browser non lo fanno girare.
     node.connect_with_audio_node(&ctx.destination())?;
-    Ok(Mic { stream, node, enc, _keep: (output, error, take) })
+    Ok(Mic { stream, source, node, enc, _keep: (output, error, take) })
 }
