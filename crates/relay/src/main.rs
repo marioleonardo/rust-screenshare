@@ -76,7 +76,7 @@ async fn main() -> std::io::Result<()> {
             };
             relay::admin::Zitadel { token: relay::Secret(token), project }
         }),
-        direct: var("DIRECT").unwrap_or(true),
+        direct: switch("DIRECT").unwrap_or(true),
         stun: var::<String>("STUN").iter().flat_map(|s| s.split(',')).map(|s| s.trim().into()).collect(),
         data: var("DATA"),
         amqp: var("AMQP_URL").map(relay::Secret),
@@ -102,7 +102,7 @@ async fn main() -> std::io::Result<()> {
             };
             relay::Smtp { url: relay::Secret(url), from, server }
         }),
-        trust_proxy: var("TRUST_PROXY").unwrap_or(false),
+        trust_proxy: switch("TRUST_PROXY").unwrap_or(false),
         tls: match (var("TLS_CERT"), var("TLS_KEY")) {
             (Some(cert), Some(key)) => Some(relay::tls::Files { cert, key }),
             (None, None) => None,
@@ -120,6 +120,9 @@ async fn main() -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let scheme = if cfg.tls.is_some() { "https" } else { "http" };
     println!("Relay in ascolto su {scheme}://{}", listener.local_addr()?);
+    if !cfg.direct {
+        println!("Solo WebSocket: nessuna porta UDP, tutto passa dal server.");
+    }
     relay::serve(listener, cfg, stop()).await
 }
 
