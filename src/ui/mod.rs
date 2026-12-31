@@ -234,6 +234,8 @@ impl App {
     pub fn cast_again(&mut self) {
         self.tab = Tab::Cast;
         self.recast = self.settings.last.is_some().then(Instant::now);
+        // Senza aspettare il prossimo giro, che può essere tra venti secondi.
+        self.waker.all()();
     }
 
     /// Stesso schermo e stesse persone dell'ultima volta. Se qualcosa manca si sceglie a mano.
