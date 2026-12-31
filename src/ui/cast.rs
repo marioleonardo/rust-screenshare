@@ -249,10 +249,11 @@ impl App {
     }
 
     fn cast_side(&mut self, s: &crate::caster::Status, cx: &mut Cx) -> Div {
+        let away = self.sharing().is_some_and(|t| self.at(t, |l| l.away()).unwrap_or(false));
         let v = self.cast().unwrap();
         let (team, open) = (v.team, !v.link.is_empty());
         let mut side = kit::column().gap_2();
-        if let Some(share) = team {
+        if let Some(share) = team.filter(|_| !away) {
             // Per far vedere uno schermo del team anche a chi non ha un account.
             side = side.child(kit::check("Link aperto a tutti", open, cx, move |a, on, _, _| {
                 a.at(share, |l| l.ask(video::team::Ask::OpenLink { share, on }));

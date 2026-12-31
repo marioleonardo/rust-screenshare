@@ -391,7 +391,7 @@ impl App {
     }
 
     fn list(&mut self, here: &Lobby, mine: &[Line], level: u32, w: &mut Window, cx: &mut Cx) -> Div {
-        let others = self.squad.all().iter().filter(|l| l.server != here.server);
+        let others = self.squad.homes().filter(|l| l.server != here.server);
         let others: Vec<Line> = others.flat_map(|l| self.lines(l, &l.state())).collect();
         let mut all: Vec<&Line> = mine.iter().chain(&others).collect();
         all.sort_by(|a, b| order(a, b));
@@ -850,8 +850,8 @@ impl App {
             }
             bar = bar.child(tool("info", "Com'è la room", false, cx).on_click(does(cx, |a, _, _| a.talk.room = true)));
         }
-        // Con un'altra azienda per ora ci si scrive.
-        if with != me && !closed && outside.is_none() {
+        // Con un'altra azienda ci si chiama dopo essersi accettati.
+        if with != me && !closed && outside.is_none_or(|o| o.bond == Bond::Open) {
             let my = s.me.as_ref().map_or("", |m| &m.name);
             let (title, only) = match group {
                 Some(g) => (g.name.clone(), g.members.iter().filter(|m| *m != me).cloned().collect::<Vec<String>>()),

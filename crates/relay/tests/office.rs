@@ -1333,13 +1333,13 @@ async fn due_aziende_si_parlano_solo_se_lo_vogliono_tutte_e_due() {
     anna.state(|o| o.sealed.is_empty()).await;
 
     // Chi amministra decide chi può.
-    dario.deal(Deal::Allow { only: Some(vec![dario.tag.clone()]), files: true }).await;
+    dario.deal(Deal::Allow { allow: Allow { only: Some(vec![dario.tag.clone()]), ..Allow::default() } }).await;
     fabio.state(|o| o.address.is_empty() && o.outside[0].bond == Bond::Cut).await;
     assert!(fabio.say("no", &anna.tag, Body::text("?")).await.unwrap_err().contains("amministra"));
     anna.outside(|o| !o.online).await;
     anna.say("no", &bt, Body::text("?")).await.unwrap();
     assert!(anna.unsent().await.contains("non c'è più"));
-    dario.deal(Deal::Allow { only: None, files: false }).await;
+    dario.deal(Deal::Allow { allow: Allow { files: false, ..Allow::default() } }).await;
     anna.outside(|o| o.online).await;
     let small = put(b"foto".to_vec()).await;
     anna.say("f2", &bt, body(&small)).await.unwrap();
@@ -1404,4 +1404,169 @@ async fn se_l_altra_azienda_e_spenta_i_messaggi_aspettano() {
     for s in [a.cfg, b.cfg] {
         std::fs::remove_dir_all(s.data.unwrap()).unwrap();
     }
+}
+
+/// Entra in una chiamata di un'altra azienda passando dal proprio server.
+async fn cross(s: &Server, ticket: &str) -> Option<One> {
+    let mut ws = dial(&format!("ws://{}/away/{ticket}/team", s.addr), 1 << 20).await.ok()?;
+    let hello = Ask::Guest {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        name: "Un altro nome".into(),
+        meeting: String::new(),
+        pin: String::new(),
+        device: "pc".into(),
+    };
+    ws.send(Message::text(json(&hello))).await.unwrap();
+    let mut one = One { ws, now: None, tag: String::new(), pass: String::new() };
+    one.tag = one.hear(|t| if let Tell::Welcome { me, .. } = t { Some(me.tag) } else { None }).await;
+    Some(one)
+}
+
+async fn granted(o: &mut One) -> (u32, String, String, String) {
+    o.ask(Ask::Share { title: "Schermo".into(), only: vec![], group: None }).await;
+    o.hear(|t| match t {
+        Tell::Granted { share, room, pin, key } => Some((share, room, pin, key)),
+        _ => None,
+    })
+    .await
+}
+
+async fn closed(o: &mut One) {
+    let end = async { while let Some(Ok(_)) = o.ws.next().await {} };
+    timeout(Duration::from_secs(5), end).await.expect("la chiamata doveva finire");
+}
+
+#[tokio::test]
+async fn due_aziende_si_chiamano_e_ognuno_passa_dal_suo_server() {
+    let a = company("away-a", |_| ()).await;
+    let b = company("away-b", |_| ()).await;
+    let mut anna = One::enter(&a, "anna", true).await;
+    let mut dario = One::enter(&b, "dario", true).await;
+    let mut fabio = One::enter(&b, "fabio", true).await;
+    anna.deal(add(&b, "Beta")).await;
+    dario.deal(add(&a, "Alfa")).await;
+    linked(&mut dario, true).await;
+    linked(&mut anna, true).await;
+    let ring = |to: &str| Ask::Call { title: "Chiamata".into(), only: vec![to.into()], meeting: None };
+    let refused = |t| if let Tell::Refused { message } = t { Some(message) } else { None };
+
+    // Prima di accettarsi non ci si chiama.
+    let ft = anna.find(&format!("fabio.prova@{}", b.addr)).await.unwrap();
+    anna.ask(ring(&ft)).await;
+    assert!(anna.hear(refused).await.contains("accettato"));
+    anna.say("m", &ft, Body::text("buongiorno")).await.unwrap();
+    fabio.letter().await;
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    anna.outside(|o| o.bond == Bond::Open).await;
+
+    anna.ask(ring(&ft)).await;
+    let call = anna.called().await;
+    anna.ask(Ask::Join { share: call }).await;
+    let c = calls(&mut fabio, |c| c.away.is_some() && c.people.len() == 1).await;
+    assert!(c.ring && c.by.name.ends_with("(Alfa)"), "{c:?}");
+    let ticket = c.away.unwrap();
+
+    // Con un biglietto inventato non si entra, e all'altra azienda serve la firma.
+    assert!(cross(&b, &"0".repeat(32)).await.is_none());
+    assert!(dial(&format!("ws://{}/federation/call/{}", a.addr, "0".repeat(32)), 1 << 20).await.is_err());
+
+    let mut far = cross(&b, &ticket).await.unwrap();
+    let there = far.called().await;
+    assert_eq!(there, call);
+    let c = calls(&mut anna, |c| c.people.len() == 2).await;
+    assert!(c.people.iter().any(|p| p.name == "Fabio Prova (Beta)"), "il nome lo dice il server: {c:?}");
+    // Sugli altri suoi dispositivi smette di squillare.
+    calls(&mut fabio, |c| c.away.is_some() && c.people.iter().any(|p| p.person != 0)).await;
+
+    // Lo schermo di Anna arriva a Fabio, e quello di Fabio ad Anna. Fuori dalla chiamata nessuno li vede.
+    let (_, name, pin, key) = granted(&mut anna).await;
+    let addr = format!("http://{}", a.addr);
+    let mut show = relay::client::connect(&addr, video::proto::Role::Publisher, &name, &pin, &key).await.unwrap();
+    let live = |t| if let Tell::Shares { shares } = t { shares.into_iter().find(|s| !s.pin.is_empty()) } else { None };
+    let seen = far.hear(live).await;
+    let away = format!("http://{}/away/{ticket}", b.addr);
+    let mut see = relay::client::connect(&away, video::proto::Role::Viewer, &seen.room, &seen.pin, "").await.unwrap();
+    let encoded = video::Encoded { key: true, width: 64, height: 64, data: vec![7; 300_000] };
+    let frame = video::proto::pack(video::Codec::Mjpeg, 1, 0, &encoded);
+    show.send(Message::binary(frame.clone())).await.unwrap();
+    let got = async {
+        loop {
+            if let Message::Binary(b) = see.next().await.expect("chiuso").unwrap() {
+                return b.len();
+            }
+        }
+    };
+    assert_eq!(timeout(Duration::from_secs(5), got).await.unwrap(), frame.len());
+    let (mine, name, pin, key) = granted(&mut far).await;
+    let _back = relay::client::connect(&away, video::proto::Role::Publisher, &name, &pin, &key).await.unwrap();
+    let live = |t| match t {
+        Tell::Shares { shares } => shares.into_iter().find(|s| s.id == mine && !s.pin.is_empty()),
+        _ => None,
+    };
+    assert_eq!(anna.hear(live).await.by.name, "Fabio Prova (Beta)");
+
+    // Il controllo parte spento, da tutte e due le parti.
+    let me = |c: &Call, who: &str| c.people.iter().find(|p| p.name.starts_with(who)).unwrap().person;
+    let (pf, pa) = (me(&c, "Fabio"), me(&c, "Anna"));
+    far.ask(Ask::Join { share: seen.id }).await;
+    far.ask(Ask::AskControl { share: seen.id }).await;
+    assert!(far.notice().await.contains("controllo"));
+    anna.ask(Ask::LetControl { share: seen.id, people: vec![pf] }).await;
+    assert!(anna.notice().await.contains("controllo"));
+    far.ask(Ask::LetControl { share: mine, people: vec![pa] }).await;
+    assert!(far.notice().await.contains("controllo"));
+
+    // Se chi amministra lo toglie, la chiamata finisce subito, e non se ne fanno altre.
+    dario.deal(Deal::Allow { allow: Allow { calls: false, ..Allow::default() } }).await;
+    closed(&mut far).await;
+    calls_gone(&mut fabio).await;
+    dario.deal(Deal::Allow { allow: Allow::default() }).await;
+    anna.ask(Ask::Leave { share: call }).await;
+    anna.hear(|t| matches!(t, Tell::Calls { calls } if calls.is_empty()).then_some(())).await;
+
+    // Anche bloccando una persona, o interrompendo il collegamento.
+    fabio.ask(ring(&anna.tag)).await;
+    let call = fabio.called().await;
+    fabio.ask(Ask::Join { share: call }).await;
+    let ticket = calls(&mut anna, |c| c.away.is_some()).await.away.unwrap();
+    let mut far = cross(&a, &ticket).await.unwrap();
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: false }).await;
+    closed(&mut far).await;
+    fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    let ticket = calls(&mut anna, |c| c.away.as_ref().is_some_and(|t| *t != ticket)).await.away.unwrap();
+    let mut far = cross(&a, &ticket).await.unwrap();
+    anna.deal(Deal::Remove { host: b.addr.clone() }).await;
+    closed(&mut far).await;
+    calls_gone(&mut anna).await;
+}
+
+async fn calls_gone(o: &mut One) {
+    o.hear(|t| matches!(t, Tell::Calls { calls } if calls.iter().all(|c| c.away.is_none())).then_some(())).await
+}
+
+#[tokio::test]
+async fn chi_perde_l_accesso_esce_anche_dalla_chiamata_di_un_altra_azienda() {
+    let a = company("out-a", |_| ()).await;
+    let b = company("out-b", |c| (c.recheck, c.linger) = (Duration::from_secs(3), Duration::from_secs(1))).await;
+    let mut anna = One::enter(&a, "anna", true).await;
+    let mut dario = One::enter(&b, "dario", true).await;
+    anna.deal(add(&b, "Beta")).await;
+    dario.deal(add(&a, "Alfa")).await;
+    linked(&mut dario, true).await;
+    linked(&mut anna, true).await;
+    let dt = anna.find(&format!("dario.prova@{}", b.addr)).await.unwrap();
+    anna.say("m", &dt, Body::text("buongiorno")).await.unwrap();
+    dario.letter().await;
+    dario.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
+    anna.outside(|o| o.bond == Bond::Open).await;
+    anna.ask(Ask::Call { title: "Chiamata".into(), only: vec![dt], meeting: None }).await;
+    anna.called().await;
+    let ticket = calls(&mut dario, |c| c.away.is_some()).await.away.unwrap();
+    let mut far = cross(&b, &ticket).await.unwrap();
+    far.called().await;
+    b.fake.revoke("dario");
+    let end = async { while let Some(Ok(_)) = far.ws.next().await {} };
+    timeout(Duration::from_secs(20), end).await.expect("doveva uscire");
+    assert!(cross(&b, &ticket).await.is_none());
 }

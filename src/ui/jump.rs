@@ -58,7 +58,7 @@ impl App {
                 all.push((r, Place { name: name.into(), kind: kind.into(), to }));
             }
         };
-        let sites: Vec<_> = self.squad.all().iter().map(|l| (l, l.state(), self.squad.label(l))).collect();
+        let sites: Vec<_> = self.squad.homes().map(|l| (l, l.state(), self.squad.label(l))).collect();
         for (l, state, site) in &sites {
             let kind = |k: &str| if site.is_empty() { k.to_string() } else { format!("{k} · {site}") };
             let Some(me) = &state.me else { continue };

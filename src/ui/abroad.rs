@@ -5,7 +5,7 @@ use super::team::strip;
 use super::*;
 use crate::team::{Phase, State};
 use gpui_kit::component::{Disableable, Sizable};
-use video::ally::{address, Bond, Deal, Link, Links, FIRST};
+use video::ally::{address, Allow, Bond, Deal, Link, Links, FIRST};
 use video::team::Ask;
 
 #[derive(Default)]
@@ -122,17 +122,19 @@ impl App {
             .child(form.child(row().child(add)))
             .child(kit::line(cx))
             .child(strong("Chi può parlare con l'esterno"));
-        let (only, files) = (k.only.clone(), k.files);
-        let all = only.is_none();
+        let allow = k.allow.clone();
+        let (only, all) = (allow.only.clone(), allow.only.is_none());
         let me = s.me.as_ref().map(|m| m.tag.clone()).unwrap_or_default();
+        let rest = allow.clone();
         let every = kit::check("Tutti", all, cx, move |a, on, _, _| {
-            a.deal(Deal::Allow { only: (!on).then(|| vec![me.clone()]), files })
+            let only = (!on).then(|| vec![me.clone()]);
+            a.deal(Deal::Allow { allow: Allow { only, ..rest.clone() } })
         });
         page = page.child(every);
         if let Some(some) = &only {
             let mut list = row();
             for c in &s.contacts {
-                let (on, tag, some) = (some.contains(&c.tag), c.tag.clone(), some.clone());
+                let (on, tag, some, rest) = (some.contains(&c.tag), c.tag.clone(), some.clone(), allow.clone());
                 let name = SharedString::from(c.tag.clone());
                 list = list.child(kit::pick(name, c.name.clone(), on, cx, move |a, _, _| {
                     let mut some = some.clone();
@@ -140,15 +142,21 @@ impl App {
                         true => some.retain(|t| *t != tag),
                         false => some.push(tag.clone()),
                     }
-                    a.deal(Deal::Allow { only: Some(some), files });
+                    a.deal(Deal::Allow { allow: Allow { only: Some(some), ..rest.clone() } });
                 }));
             }
             page = page.child(list);
         }
-        page.child(kit::check("Possono scambiarsi file", files, cx, move |a, on, _, _| {
-            a.deal(Deal::Allow { only: only.clone(), files: on })
-        }))
-        .child(weak("Per i dati personali scambiati tra aziende sentite chi segue la vostra parte legale.", cx))
+        page = page.child(strong("Cosa si può fare insieme"));
+        for (label, get) in Allow::RULES {
+            let rest = allow.clone();
+            page = page.child(kit::check(label, *get(&mut allow.clone()), cx, move |a, on, _, _| {
+                let mut allow = rest.clone();
+                *get(&mut allow) = on;
+                a.deal(Deal::Allow { allow });
+            }));
+        }
+        page.child(weak("Per i dati personali scambiati tra aziende sentite chi segue la vostra parte legale.", cx))
     }
 
     fn company_line(&mut self, x: &Link, cx: &mut Cx) -> Div {

@@ -123,13 +123,15 @@ cargo run --release -p relay --bin loadtest -- indirizzo:7878 1000 30 30 500
 
 ## Altre aziende
 
-Ogni azienda ha il suo server, e le persone di due aziende possono scriversi restando ognuna a casa propria. Accessi e token non escono mai: i due server si parlano firmando ogni richiesta con la loro chiave.
+Ogni azienda ha il suo server, e le persone di due aziende possono scriversi e chiamarsi restando ognuna a casa propria. Accessi e token non escono mai: i due server si parlano firmando ogni richiesta con la loro chiave.
 
 1. Tutte e due accendono `FEDERATION=on`, con `PUBLIC_URL` in https.
 2. Chi amministra apre **Impostazioni, Altre aziende** e aggiunge l'indirizzo dell'altra. Finché non l'hanno fatto tutte e due non succede niente.
 3. Confrontate a voce i due codici: se sono gli stessi, nessuno è in mezzo.
 
-Lì si sceglie anche chi può parlare con l'esterno e se passano i file. Una persona di fuori si trova solo col suo indirizzo completo (`nome.cognome@chat.example.com`), e può scrivere al massimo tre messaggi prima di essere accettata. Ognuna delle due aziende può interrompere subito. Se una obbliga la cifratura vale per entrambe, e ogni server tiene la sua copia solo se ha la cronologia accesa.
+Lì si sceglie anche chi può parlare con l'esterno, e cosa: file, chiamate e schermi, controllo di un vostro computer (spento finché non lo accendete). Una persona di fuori si trova solo col suo indirizzo completo (`nome.cognome@chat.example.com`), e può scrivere al massimo tre messaggi prima di essere accettata. Ognuna delle due aziende può interrompere subito. Se una obbliga la cifratura vale per entrambe, e ogni server tiene la sua copia solo se ha la cronologia accesa.
+
+Una chiamata vive sul server di chi chiama. Chi risponde passa dal suo, che porta voce e schermi da una parte all'altra: serve banda su tutti e due. Se la chiamata diretta è accesa, in due ci si vede l'indirizzo di rete come tra colleghi.
 
 La chiave è `federation.key`, dentro `DATA`: è nella copia, e se si perde le altre aziende devono aggiungervi di nuovo. Su un server la usa una sola organizzazione.
 

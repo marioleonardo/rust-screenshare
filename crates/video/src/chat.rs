@@ -583,6 +583,9 @@ pub struct Call {
     /// Lo decido io.
     #[serde(default)]
     pub rule: bool,
+    /// È di un'altra azienda: si raggiunge da `/away/` seguito da questo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

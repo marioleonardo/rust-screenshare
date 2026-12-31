@@ -29,6 +29,7 @@ pub fn setup() {
     }
     apply();
     rail(0);
+    let _ = get::<HtmlElement>("cshow").prepend_with_node_1(&icon(Tab::Cast.icon()));
     for (id, i, name) in [
         ("palette", Icon::Search, "Cerca o vai a…"),
         ("faraway", Icon::Contact, "Cerca una persona di un'altra azienda"),

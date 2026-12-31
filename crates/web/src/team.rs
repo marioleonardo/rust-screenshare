@@ -51,6 +51,9 @@ struct Team {
     call: Option<u32>,
     /// Entrato da un link: riunione, PIN, nome. Per una room la riunione è vuota e il PIN è il suo codice.
     guest: Option<(String, String, String)>,
+    /// Questa scheda è una chiamata di un'altra azienda, e quante volte non ci si è riusciti a collegare.
+    away: bool,
+    tries: u8,
 }
 
 impl Team {
@@ -172,6 +175,7 @@ pub fn setup() {
         state("Sei uscito dal team.");
     });
     on("tshare", "click", || ask(Ask::Share { title: "Schermo dal browser".into(), only: Vec::new(), group: None }));
+    on("cshow", "click", || get::<HtmlElement>("tshare").click());
     on("open", "click", || {
         if let Some(share) = with(|t| t.now) {
             ask(Ask::OpenLink { share, on: !with(|t| t.open) });
@@ -273,6 +277,17 @@ pub fn setup() {
         }
     });
     input();
+    if let Some(ticket) = passing() {
+        // Chi sono lo dice il mio server, che fa da tramite.
+        through(format!("/away/{ticket}"));
+        with(|t| (t.guest, t.away, t.listen) = (Some(Default::default()), true, true));
+        text("gtitle2", "Chiamata con un'altra azienda");
+        get::<HtmlElement>("gname").parent_element().into_iter().for_each(|e| drop(e.set_attribute("hidden", "")));
+        show("genter", false);
+        show("guest", true);
+        crate::look::bare();
+        return visit();
+    }
     spawn_local(async {
         // Senza team la pagina resta quella semplice.
         let c = match fetch("/team/config", None).await {
@@ -322,6 +337,13 @@ fn invited() -> Option<(String, String)> {
     Some((q("riunione=")?, q("pin=")?))
 }
 
+/// Il biglietto di una chiamata di un'altra azienda: #away=…
+fn passing() -> Option<String> {
+    let hash = window().location().hash().unwrap_or_default();
+    let t = hash.trim_start_matches('#').strip_prefix("away=")?;
+    (t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_string())
+}
+
 fn visit() {
     let Some((meeting, pin, name)) = with(|t| t.guest.clone()) else { return };
     text("gstate", "Collegamento…");
@@ -349,6 +371,13 @@ pub fn move_to(call: u32) {
 }
 
 fn enter(call: u32) {
+    let away = with(|t| t.calls.iter().find(|c| c.id == call).and_then(|c| c.away.clone()));
+    if let Some(ticket) = away {
+        // Una scheda sua: questa resta collegata al mio server.
+        hang_up();
+        let _ = window().open_with_url_and_target_and_features(&format!("/#away={ticket}"), "_blank", "noopener");
+        return;
+    }
     // Microfono e webcam li riapre chi vuole, sapendo chi c'è.
     set_mic(false);
     set_cam(false);
@@ -378,7 +407,7 @@ fn hang_up() {
     if with(|t| t.guest.take()).is_some() {
         with(|t| t.socket = None);
         viewer::stop();
-        home("Sei uscito dalla riunione.");
+        home(if with(|t| t.away) { "Sei uscito dalla chiamata." } else { "Sei uscito dalla riunione." });
         show("inside", false);
         show("team", false);
     }
@@ -501,14 +530,15 @@ pub fn calls() {
         crate::look::named("hand", Icon::Hand, if up { "Abbassa la mano" } else { "Alza la mano" });
     }
     show("crec", crate::tape::offered() && !guest);
+    show("cshow", now.is_some() && (!guest || with(|t| t.away)) && !with(|t| t.mine) && caster::blocked().is_none());
     crate::tape::check();
     let all = with(|t| t.calls.clone());
     let mut list: Vec<(String, Box<dyn FnOnce()>)> = Vec::new();
     for c in all.iter().filter(|c| now.as_ref().is_none_or(|n| n.id != c.id)) {
         let id = c.id;
         let label = match c.ring && c.by.id != me {
+            _ if c.people.iter().any(|p| p.person == me) => format!("Entra anche da qui: {}", c.title),
             true => format!("{} ti sta chiamando: rispondi", c.by.name),
-            false if c.people.iter().any(|p| p.person == me) => format!("Entra anche da qui: {}", c.title),
             false => format!("Entra: {} ({})", c.title, c.people.len()),
         };
         let go = move || {
@@ -729,7 +759,15 @@ fn event(r: Raw) {
             return later(0, || {
                 with(|t| (t.socket, t.people, t.shares) = (None, Vec::new(), Vec::new()));
                 if with(|t| t.guest.is_some()) {
-                    later(4000, visit);
+                    let over = with(|t| {
+                        t.tries += 1;
+                        t.away && t.tries > 2
+                    });
+                    if over {
+                        hang_up();
+                        return home("La chiamata è finita.");
+                    }
+                    later(if with(|t| t.away) { 1000 } else { 4000 }, visit);
                     return;
                 }
                 if held("refresh").is_some() {
@@ -756,11 +794,15 @@ fn event(r: Raw) {
             let _ = store().remove_item("fresh");
             show_login(false);
             show("inside", true);
-            with(|t| (t.me, t.app) = (me.id, app));
+            with(|t| (t.me, t.app, t.tries) = (me.id, app, 0));
             if with(|t| t.guest.is_some()) {
                 show("team", true);
                 show("guest", false);
                 show("staff", false);
+                if with(|t| t.away) {
+                    text("notice", "Tieni aperta anche la scheda di prima: se la chiudi, dopo un paio di minuti esci dalla chiamata.");
+                    show("notice", true);
+                }
             } else {
                 chat::signed_in(&me, level);
                 show("staff", true);
@@ -790,7 +832,10 @@ fn event(r: Raw) {
                 show_login(true);
             }
             if !again {
-                let _ = vault().remove_item("refresh");
+                // Un ospite può avere un accesso suo, che non c'entra.
+                if with(|t| t.guest.is_none()) {
+                    let _ = vault().remove_item("refresh");
+                }
                 set_mic(false);
             }
             state(&message);
@@ -885,6 +930,7 @@ fn event(r: Raw) {
         | Tell::Unsent { .. }) => chat::event(m),
         Tell::Granted { share, room, pin, key } => {
             with(|t| (t.asked, t.mine) = (Some(share), true));
+            calls();
             caster::start(room, pin, key, read(), false);
         }
         Tell::Link { share, pin } if with(|t| t.now == Some(share) && t.mine) => {
@@ -1002,7 +1048,7 @@ fn tools(on: bool) {
     show("listen", on && voice::supported());
     show("control", on && !mine);
     show("rec", on && crate::tape::offered());
-    show("open", on && mine);
+    show("open", on && mine && !with(|t| t.away));
     crate::draw::tools(on || caster::on(), caster::on());
     if !on {
         with(|t| t.open = false);
@@ -1023,6 +1069,7 @@ pub fn left() {
         voice::silence();
     }
     ask(Ask::Leave { share });
+    calls();
     with(|t| t.pointers.clear());
     pointers();
     show("ask", false);

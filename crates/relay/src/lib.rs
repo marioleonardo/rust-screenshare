@@ -190,6 +190,10 @@ fn router(cfg: Config, team: Arc<team::Team>) -> Router {
         .route("/team/file/{id}", get(download))
         .route("/federation", get(team::fed::card).post(team::fed::hear))
         .route("/federation/file/{id}", post(team::fed::file).layer(DefaultBodyLimit::disable()))
+        .route("/federation/call/{id}", get(team::away::call))
+        .route("/federation/video/{id}", get(team::away::video))
+        .route("/away/{ticket}/team", get(team::away::team))
+        .route("/away/{ticket}/ws", get(team::away::screen))
         .route("/app", get(apps::page))
         .route("/app/{name}", get(apps::file))
         .route("/health", get(|| async { "ok" }))
@@ -278,9 +282,9 @@ async fn join_team(
 }
 
 #[derive(serde::Deserialize)]
-struct As {
+pub(crate) struct As {
     #[serde(default)]
-    role: String,
+    pub role: String,
 }
 
 async fn upgrade(
@@ -294,6 +298,10 @@ async fn upgrade(
     // Solo chi trasmette manda messaggi grandi.
     let publisher = q.role == "publisher";
     let Some(pass) = app.gate.enter(ip, publisher) else { return StatusCode::TOO_MANY_REQUESTS.into_response() };
+    screen(ws, app, ip, publisher, pass)
+}
+
+pub(crate) fn screen(ws: WebSocketUpgrade, app: Arc<App>, ip: IpAddr, publisher: bool, pass: gate::Pass) -> Response {
     let max = if publisher { video::proto::MAX_MESSAGE } else { 64 * 1024 };
     ws.max_message_size(max)
         .max_frame_size(max)
