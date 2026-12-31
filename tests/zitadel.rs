@@ -175,7 +175,8 @@ async fn con_zitadel_vero() {
 
     // Uscire annulla davvero il token in Zitadel.
     computer("dario");
-    let file = login::folder().join("accesso");
+    let mut all = std::fs::read_dir(login::folder()).unwrap().flatten();
+    let file = all.find(|f| f.file_name().to_string_lossy().starts_with("accesso-")).unwrap().path();
     let old = std::fs::read(&file).unwrap();
     login::sign_out(&addr);
     tokio::time::sleep(Duration::from_secs(2)).await;
