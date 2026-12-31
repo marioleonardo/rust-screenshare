@@ -2769,6 +2769,7 @@ impl Team {
         };
         // Eliminata un'organizzazione, si torna alla propria.
         let org = if matches!(act, Act::RemoveCompany { .. }) { String::new() } else { act.org().to_string() };
+        let asked = act.clone();
         let (message, ok) = match admin.act(&me, act).await {
             Ok((m, change)) => {
                 if let Some(c) = change {
@@ -2778,7 +2779,16 @@ impl Team {
             }
             Err(e) => (e, false),
         };
-        match admin.desk(&me, &org).await {
+        // Gli elenchi di Zitadel arrivano un attimo dopo: si aspetta che dicano quello che si è appena fatto.
+        let mut desk = admin.desk(&me, &org).await;
+        for _ in 0..15 {
+            if !ok || desk.as_ref().is_ok_and(|d| crate::admin::shows(d, &asked)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            desk = admin.desk(&me, &org).await;
+        }
+        match desk {
             Ok(d) => Tell::Desk { desk: Some(Box::new(d)), message, ok },
             Err(e) => sorry(if message.is_empty() { e } else { message }),
         }
