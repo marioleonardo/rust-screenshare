@@ -7,6 +7,10 @@ Dominio: `https://teams.ambrasolutionsdev.it` · Relay solo WebSocket/TCP
 
 - ✅ Deploy Lenovo: `teams-relay` su, health ok, log
   `Solo WebSocket: nessuna porta UDP`, nessuna UDP `7878/7879`.
+- ✅ Scopes OIDC corretti: il compose ora chiede anche
+  `urn:zitadel:iam:org:project:roles` (senza, userinfo non portava `member`
+  e il login cadeva in silenzio). `/team/config` live conferma gli scopes
+  completi; allineato anche OpenBao `teams/app` (versione 2).
 - ✅ Catena pubblica **senza toccare IIS**: IIS catch-all
   `^(.*\.)?ambrasolutionsdev\.it$` → `http://192.168.1.11:8110/{R:1}`;
   nginx ascolta anche su `8110` con `server_name teams...` e smista
