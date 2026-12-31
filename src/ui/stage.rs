@@ -299,7 +299,15 @@ impl App {
             });
         });
         let sheet = div().id("foglio").role(Role::Image).aria_label("Foglio della lavagna").test_support();
-        let sheet = sheet.relative().flex_1().min_h_0().m_2().cursor(CursorStyle::Crosshair).child(paper.size_full());
+        let sheet = sheet
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .m_2()
+            .rounded_md()
+            .bg(c.line)
+            .cursor(CursorStyle::Crosshair)
+            .child(paper.size_full());
         let sheet = sheet.on_mouse_down(
             MouseButton::Left,
             cx.listener(|a, e: &MouseDownEvent, _, cx| {
