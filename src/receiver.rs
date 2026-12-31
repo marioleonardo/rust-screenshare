@@ -268,7 +268,7 @@ async fn network(
                                 let _ = frames.send(In::Blank).await;
                             }
                         }
-                        Ok(Msg::Meet { token, stun }) if direct::ON.load(Relaxed) => {
+                        Ok(Msg::Meet { token, stun, must }) if must || direct::ON.load(Relaxed) => {
                             attempt = Some(Attempt::start(Side::Watch, token, address, &stun));
                         }
                         Ok(Msg::Peer { token, addrs, cert, nat }) => {

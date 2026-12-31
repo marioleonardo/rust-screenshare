@@ -10,6 +10,7 @@ pub mod diary;
 pub mod direct;
 pub mod login;
 mod mp4;
+mod pair;
 pub mod receiver;
 pub mod recording;
 pub mod sound;

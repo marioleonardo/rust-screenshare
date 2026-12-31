@@ -881,6 +881,10 @@ impl App {
         let mut form = kit::column().gap_4().w_full().max_w(u(560.0)).p_5();
         form = form.child(kit::title(if new { "Nuova room" } else { "Modifica room" })).child(name);
         form = form.children(self.door_form(s, &g, w, cx));
+        let near = "In due, collegatevi direttamente senza passare dal server";
+        let near = kit::check(near, g.direct == Some(true), cx, |a, on, _, _| change(a, |g| g.direct = Some(on)));
+        let why = weak("È più veloce, ma i due si mostrano l'indirizzo di rete. Vale anche con un ospite.", cx);
+        form = form.child(kit::column().gap_1().child(near).child(why));
         if new || !g.members.is_empty() {
             let mut all = row();
             for c in s.contacts.iter().filter(|c| c.tag != me) {

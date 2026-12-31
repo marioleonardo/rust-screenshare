@@ -187,7 +187,7 @@ impl App {
         let start = || crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false));
         let on = *self.setup.autostart.get_or_insert_with(start);
         let listen = check("Fammi sentire subito la voce", p.listen, cx, |a, on, _, _| a.prefer(|p| p.listen = on));
-        let name = "In due, collegati direttamente senza passare dal server";
+        let name = "Fuori dalle room, se guarda uno solo, collegati direttamente";
         let direct = check(name, p.direct, cx, |a, on, _, _| {
             a.prefer(|p| p.direct = on);
             crate::direct::ON.store(on, Relaxed);

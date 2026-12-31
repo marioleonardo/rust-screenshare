@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 /// Cambia solo se app e server non possono più capirsi. Per il resto quello che non si conosce si ignora.
 pub const TEAM_VERSION: u32 = 2;
 /// Cresce a ogni aggiunta: chi parla con un server più vecchio sa cosa non può chiedergli. La 0.3 vale 0.
-pub const LEVEL: u32 = 4;
+pub const LEVEL: u32 = 5;
 pub const MAX_TEXT: usize = 96 * 1024;
 /// La voce: 48 kHz mono, un pacchetto ogni 20 ms.
 pub const RATE: u32 = 48_000;
@@ -365,6 +365,21 @@ pub enum Ask {
     Cancel {
         meeting: String,
     },
+    /// In due, voce e webcam senza passare dal server. Lo decide chi gestisce la room o la chiamata.
+    Direct {
+        share: u32,
+        on: bool,
+    },
+    /// Per l'altro, mentre ci si cerca: il server lo passa senza leggerlo.
+    Peer {
+        share: u32,
+        token: String,
+        news: String,
+    },
+    /// Il collegamento diretto è caduto: riproviamo.
+    Again {
+        share: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -496,6 +511,24 @@ pub enum Tell {
     Board {
         share: u32,
         op: Op,
+    },
+    /// Siete in due: provate a collegarvi senza di me. `stun` come in `Msg::Meet`, `lead` chi comincia.
+    Meet {
+        share: u32,
+        token: String,
+        stun: Vec<String>,
+        lead: bool,
+        /// Il posto dell'altro nella chiamata.
+        with: u32,
+    },
+    Peer {
+        share: u32,
+        token: String,
+        news: String,
+    },
+    /// Non si è più in due, o non si può più.
+    Apart {
+        share: u32,
     },
     /// La chiamata chiesta è aperta e si è già dentro. Anche quando si viene spostati in una stanza.
     Called {

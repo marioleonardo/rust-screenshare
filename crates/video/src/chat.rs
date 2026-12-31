@@ -129,7 +129,8 @@ impl Body {
     /// L'allegato da prendere dal server.
     pub fn file(&self) -> Option<&str> {
         match self {
-            Body::File { file, .. } => Some(file),
+            // Vuoto se è andato direttamente all'altro.
+            Body::File { file, .. } => Some(file.as_str()).filter(|f| !f.is_empty()),
             Body::Sealed(s) => s.file.as_deref(),
             _ => None,
         }
@@ -279,6 +280,8 @@ pub struct Group {
     pub members: Vec<String>,
     /// Ce l'hanno solo le room temporanee.
     pub door: Option<Door>,
+    /// In due ci si collega senza passare dal server. `None`: chi scrive non lo sa, resta com'è.
+    pub direct: Option<bool>,
 }
 
 /// Da dove entra chi non è tra i membri di una room temporanea.
@@ -493,6 +496,12 @@ pub struct Call {
     #[serde(default)]
     pub of: Option<u32>,
     pub people: Vec<Caller>,
+    /// In due ci si può collegare senza passare dal server.
+    #[serde(default)]
+    pub direct: bool,
+    /// Lo decido io.
+    #[serde(default)]
+    pub rule: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

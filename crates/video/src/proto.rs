@@ -149,6 +149,9 @@ pub enum Msg {
     Meet {
         token: String,
         stun: Vec<String>,
+        /// L'ha deciso chi gestisce la room: vale anche per chi l'ha spento nelle sue impostazioni.
+        #[serde(default)]
+        must: bool,
     },
     /// Dove trovarmi, e l'impronta del certificato da pretendere.
     Peer {
