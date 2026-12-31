@@ -1,0 +1,9 @@
+# Una porta sola e niente UDP, dietro un proxy che c'è già (IIS, nginx…):
+# PUBLISH_KEY=... docker compose -f deploy/prova.yml up -d
+services:
+  relay:
+    extends: { file: relay.yml, service: relay }
+    ports: ["7878:7878"]
+    environment: { DIRECT: "off" }
+volumes:
+  relay:
