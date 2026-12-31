@@ -378,6 +378,14 @@ impl Fed {
         self.bonds.iter().find(|b| b.me == me && b.far == far)
     }
 
+    /// Una persona di fuori con cui non ci si parla ancora, o non più.
+    pub(super) fn shy(&self, org: &str, me: &str, to: &str) -> bool {
+        self.far(to).is_some_and(|f| {
+            let on = self.ally(&f.host).is_some_and(|a| a.both) && self.may(org, me);
+            !on || self.pair(me, to).is_none_or(|p| p.bond != Bond::Open)
+        })
+    }
+
     fn far(&self, tag: &str) -> Option<&Far> {
         self.far.iter().find(|f| f.tag == tag)
     }
@@ -561,7 +569,7 @@ impl Inner {
         let p = fed.bonds.iter_mut().find(|b| b.me == me && b.far == to).unwrap();
         match p.bond {
             Bond::Blocked => return Err("hai bloccato questa persona".into()),
-            // Rispondere è accettare. Una ricevuta di lettura no: direbbe che ci sono.
+            // Rispondere è accettare.
             Bond::Asking if body.letter() => p.bond = Bond::Open,
             Bond::Asking => return Err("prima accetta questa persona".into()),
             Bond::Asked if file => return Err("per mandare file aspetta che accetti".into()),
@@ -872,20 +880,20 @@ impl Team {
     }
 
     /// Una decisione di chi amministra. Prima si richiede chi è, come per le persone.
-    pub(super) async fn deal(self: &Arc<Self>, id: u64, a: &Access, d: Deal) -> String {
-        let Some(mind) = &self.mind else { return "La federazione è spenta su questo server.".into() };
+    pub(super) async fn deal(self: &Arc<Self>, id: u64, a: &Access, d: Deal) -> Result<String, String> {
+        let Some(mind) = &self.mind else { return Err("La federazione è spenta su questo server.".into()) };
         let me = match a.verifier.user(&a.sub, a.expires, &a.token).await {
             Ok(u) if u.rank > Rank::Member => u,
-            Ok(_) => return "Lo può fare solo chi amministra.".into(),
-            Err(Denied::Login(m) | Denied::Role(m) | Denied::Unavailable(m)) => return m,
+            Ok(_) => return Err("Lo può fare solo chi amministra.".into()),
+            Err(Denied::Login(m) | Denied::Role(m) | Denied::Unavailable(m)) => return Err(m),
         };
         {
             let mut i = self.inner.lock().unwrap();
             if !i.afford(id, 3.0) {
-                return "Troppe richieste insieme: aspetta un momento.".into();
+                return Err("Troppe richieste insieme: aspetta un momento.".into());
             }
             if i.fed.links(&me.org).is_none() {
-                return "Su questo server la federazione la gestisce un'altra organizzazione.".into();
+                return Err("Su questo server la federazione la gestisce un'altra organizzazione.".into());
             }
         }
         let done = match d {
@@ -897,7 +905,7 @@ impl Team {
                     let at = i.fed.allies.iter().position(|a| a.host == host);
                     at.map(|n| (i.fed.allies.remove(n), i.fed.here.clone()))
                 };
-                let Some((ally, here)) = gone else { return "Questa azienda non è collegata.".into() };
+                let Some((ally, here)) = gone else { return Err("Questa azienda non è collegata.".into()) };
                 if let Err(e) = self.post.clear(&queue(&host)).await {
                     eprintln!("federazione: {e}");
                 }
@@ -913,7 +921,7 @@ impl Team {
             Deal::Allow { only, files } => {
                 let mut i = self.inner.lock().unwrap();
                 if only.as_ref().is_some_and(|o| o.len() > 5000 || o.iter().any(|t| !plain_tag(t))) {
-                    return "Elenco non valido.".into();
+                    return Err("Elenco non valido.".into());
                 }
                 i.fed.org.clone_from(&me.org);
                 (i.fed.only, i.fed.no_files) = (only, !files);
@@ -923,7 +931,7 @@ impl Team {
         let mut i = self.inner.lock().unwrap();
         i.dirty = true;
         i.refresh();
-        done.unwrap_or_else(|e: String| e)
+        done
     }
 
     async fn ally(&self, mind: &Mind, org: &str, host: &str, name: &str) -> Result<String, String> {

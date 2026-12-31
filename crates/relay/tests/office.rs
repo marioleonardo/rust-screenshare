@@ -1214,7 +1214,7 @@ impl One {
 
     async fn deal(&mut self, deal: Deal) -> String {
         self.ask(Ask::Deal { deal }).await;
-        self.notice().await
+        self.hear(|t| if let Tell::Desk { message, .. } = t { Some(message) } else { None }).await
     }
 
     async fn find(&mut self, address: &str) -> Result<String, String> {
@@ -1285,7 +1285,8 @@ async fn due_aziende_si_parlano_solo_se_lo_vogliono_tutte_e_due() {
     let x = fabio.outside(|o| o.bond == Bond::Asking).await;
     assert!(!x.online && x.address.ends_with(&a.addr));
     let seen = Body::Seen { ids: vec!["m0".into()], read: true };
-    fabio.say("s", &anna.tag, seen.clone()).await.unwrap_err();
+    // La ricevuta non parte, e ad Anna non arriva niente fino alla risposta.
+    fabio.say("s", &anna.tag, seen.clone()).await.unwrap();
     fabio.ask(Ask::Bond { tag: anna.tag.clone(), yes: true }).await;
     let x = anna.outside(|o| o.bond == Bond::Open && o.online).await;
     assert_eq!(x.card.note, "");

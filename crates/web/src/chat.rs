@@ -217,7 +217,8 @@ impl Chat {
             let m = self.threads.get(with)?.messages.iter().rev().find(|m| m.from.tag == with)?;
             Some(m.from.name.clone())
         };
-        p.or_else(old).unwrap_or_else(|| "Conversazione di prima".into())
+        let far = || self.office.outsider(with).map(|o| o.name.clone());
+        p.or_else(far).or_else(old).unwrap_or_else(|| "Conversazione di prima".into())
     }
 
     /// Chi c'è in questa conversazione, io per primo.
@@ -232,11 +233,11 @@ impl Chat {
     }
 
     fn card(&self, tag: &str) -> Card {
-        self.office.cards.iter().find(|c| c.tag == tag).cloned().unwrap_or_default()
+        self.office.card(tag).cloned().unwrap_or_default()
     }
 
     fn online(&self, tag: &str) -> bool {
-        self.people.iter().any(|p| p.tag == tag)
+        self.people.iter().any(|p| p.tag == tag) || self.office.outsider(tag).is_some_and(|o| o.online)
     }
 }
 
@@ -412,7 +413,8 @@ pub fn places() -> Vec<(String, String, &'static str)> {
         let people =
             c.contacts.iter().filter(|p| p.tag != c.me.tag).map(|p| (p.tag.clone(), p.name.clone(), "Persona"));
         let groups = c.office.groups.iter().map(|g| (g.id.clone(), g.name.clone(), "Room"));
-        people.chain(groups).chain([(EVERYONE.into(), "Tutto il team".into(), "Room")]).collect()
+        let far = c.office.outside.iter().map(|o| (o.card.tag.clone(), o.name.clone(), "Altra azienda"));
+        people.chain(far).chain(groups).chain([(EVERYONE.into(), "Tutto il team".into(), "Room")]).collect()
     })
 }
 
@@ -971,13 +973,18 @@ pub fn event(m: Tell) {
                     }
                 }
             });
+            crate::abroad::mine(&with(|c| c.office.address.clone()));
             learn();
         }
+        Tell::Found { tag } => crate::abroad::met(&tag),
         Tell::Typing { with: w, by } => {
             with(|c| c.typing.insert(w, (by.name, now())));
             later(5100, draw);
         }
         Tell::Notice { message } => {
+            if crate::abroad::answer(&message) {
+                return;
+            }
             text("cstate", &message);
             text("sstate", &message);
         }
@@ -1035,6 +1042,11 @@ pub fn office() -> (Office, Contact, Standing) {
 
 pub fn contacts() -> Vec<Contact> {
     with(|c| c.contacts.iter().filter(|p| p.tag != c.me.tag).cloned().collect())
+}
+
+/// Anche io, per scegliere chi può fare qualcosa.
+pub fn everybody() -> Vec<Contact> {
+    with(|c| c.contacts.clone())
 }
 
 pub fn prefer(f: impl FnOnce(&mut Wishes)) {
@@ -1239,6 +1251,7 @@ fn talks() {
     let all = with(|c| {
         let mut tags: HashSet<String> = c.contacts.iter().map(|p| p.tag.clone()).collect();
         tags.extend(c.office.groups.iter().map(|g| g.id.clone()));
+        tags.extend(c.office.outside.iter().map(|o| o.card.tag.clone()));
         tags.extend(c.threads.keys().cloned());
         tags.insert(EVERYONE.into());
         tags.insert(c.me.tag.clone());
@@ -1381,6 +1394,7 @@ fn header(w: &str) {
         let state = if on { card.status.label() } else { "Non collegato" };
         let t = if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) };
         all.push(el("span", "hint", &t));
+        all.extend(office.outsider(w).map(|o| el("span", "hint", &o.address)));
     } else if let Some(g) = &group {
         let t =
             if g.members.is_empty() { "aperta a tutto il team".into() } else { format!("{} persone", g.members.len()) };
@@ -1422,7 +1436,9 @@ fn header(w: &str) {
     {
         all.push(button("small", "Copia link", move || drop(window().navigator().clipboard().write_text(&url))));
     }
-    if !myself && !shut {
+    // Con un'altra azienda per ora ci si scrive.
+    let outside = office.outsider(w);
+    if !myself && !shut && outside.is_none() {
         all.push(ring);
     }
     let more = tool(Icon::More, "Altro", move || set(|c| c.head = !head));
@@ -1491,6 +1507,13 @@ fn header(w: &str) {
         if person && !myself && sealed {
             add(button("small", "Confronta le cifre", || set(|c| (c.digits, c.head) = (true, false))));
         }
+        if let Some(o) = outside.filter(|o| o.bond == video::ally::Bond::Open) {
+            let tag = o.card.tag.clone();
+            add(button("small", "Blocca", move || {
+                ask(Ask::Bond { tag: tag.clone(), yes: false });
+                set(|c| c.head = false);
+            }));
+        }
         if let Some(g) = group {
             if g.by == me {
                 add(button("small", "Modifica room", move || edit_group(g.clone())));
@@ -1503,6 +1526,7 @@ fn header(w: &str) {
         }
         all.push(row);
     }
+    all.extend(outside.and_then(crate::abroad::bar));
     if changed || digits {
         let row = el("div", "stack all", "");
         if changed {
@@ -1659,7 +1683,8 @@ fn thread(w: &str) {
     }
     let view = with(|c| c.view.clone());
     let (whole, new) = with(|c| (view == View::All, c.level >= 6));
-    show("say", !matches!(view, View::Tasks | View::Files));
+    let shut = with(|c| c.office.outsider(w).is_some_and(crate::abroad::shut));
+    show("say", !shut && !matches!(view, View::Tasks | View::Files));
     show("clip", view.under().is_none());
     show("showpoll", view.under().is_none());
     show("showmemo", view.under().is_none());
@@ -1681,6 +1706,7 @@ fn thread(w: &str) {
         }
         let pins: Vec<Message> = pins.filter(|m| m.pinned).take(20).cloned().collect();
         let mut names: HashMap<String, String> = c.contacts.iter().map(|p| (p.tag.clone(), p.name.clone())).collect();
+        names.extend(c.office.outside.iter().map(|o| (o.card.tag.clone(), o.name.clone())));
         names.insert(c.me.tag.clone(), "Tu".into());
         let from = if find.is_some() { 0 } else { all.len().saturating_sub(c.shown) };
         let shown = all[from..].iter().filter(|m| find.as_ref().is_none_or(|f| m.has(f)));

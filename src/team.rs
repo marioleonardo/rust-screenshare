@@ -129,6 +129,8 @@ pub struct State {
     pub knocks: Vec<Knock>,
     /// La room in cui si è appena entrati.
     pub entered: Option<String>,
+    /// La persona di un'altra azienda appena trovata.
+    pub found: Option<String>,
     /// Trasmissione da fermare: l'ho chiesto dall'icona o da un altro dispositivo.
     pub stop: Option<u32>,
 }
@@ -174,11 +176,18 @@ impl State {
             return Some("Tutto il team".into());
         }
         let group = self.office.groups.iter().find(|g| g.id == with).map(|g| g.name.clone());
-        group.or_else(|| self.contacts.iter().find(|c| c.tag == with).map(|c| c.name.clone()))
+        group
+            .or_else(|| self.contacts.iter().find(|c| c.tag == with).map(|c| c.name.clone()))
+            .or_else(|| self.office.outsider(with).map(|o| o.name.clone()))
     }
 
     pub fn card(&self, tag: &str) -> Option<&Card> {
-        self.office.cards.iter().find(|c| c.tag == tag)
+        self.office.card(tag)
+    }
+
+    /// È collegata, qui o nella sua azienda.
+    pub fn here(&self, tag: &str) -> bool {
+        self.people.iter().any(|p| p.tag == tag) || self.office.outsider(tag).is_some_and(|o| o.online)
     }
 
     pub fn in_call(&self) -> Option<&Call> {
@@ -1360,6 +1369,7 @@ fn news(shared: &Shared, m: Tell) {
             s.knocks = list;
         }
         Tell::Room { group } => s.entered = Some(group),
+        Tell::Found { tag } => s.found = Some(tag),
         Tell::Stop { share } => s.stop = Some(share),
         Tell::Board { share, op } => {
             if matches!(op, Op::All { .. }) {

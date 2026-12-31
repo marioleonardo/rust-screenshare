@@ -1,5 +1,6 @@
 //! Interfaccia dell'app desktop.
 
+mod abroad;
 mod agenda;
 mod cast;
 mod home;

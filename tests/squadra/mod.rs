@@ -45,7 +45,7 @@ pub fn hear<'a, T: 'a>(
 }
 
 /// Anna entra dall'app in questo server, che diventa quello che si guarda.
-async fn enter(addr: &str) {
+pub async fn enter(addr: &str) {
     let browser = |url: &str| {
         let url = format!("{url}&login_hint=anna");
         tokio::spawn(async move {
@@ -120,18 +120,32 @@ pub struct Other {
 }
 
 pub async fn other() -> Other {
+    let o = company("").await;
+    enter(&o.addr).await;
+    o
+}
+
+/// Con un nome, il server può parlare con quelli di altre aziende.
+pub async fn company(name: &str) -> Other {
     let fake = fakeoidc::Fake::start(0).await;
     let (issuer, client_id, web_client_id) = (fake.issuer.clone(), "app".into(), "web".into());
     let oidc = Oidc { issuer, client_id, web_client_id, ..Default::default() };
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let addr = format!("http://{}", l.local_addr().unwrap());
-    let cfg = relay::Config { oidc: Some(oidc), ..Default::default() };
+    let mut cfg = relay::Config { oidc: Some(oidc), ..Default::default() };
+    if !name.is_empty() {
+        let data = std::env::temp_dir().join(format!("proj-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        (cfg.data, cfg.federation, cfg.federation_private) = (Some(data), Some(addr.clone()), true);
+        for who in ["anna", "dario"] {
+            fake.store.lock().unwrap().person(who).unwrap().roles = vec!["schermo".into(), "admin".into()];
+        }
+    }
     let server = tokio::runtime::Runtime::new().unwrap();
     server.spawn(async {
         relay::serve(tokio::net::TcpListener::from_std(l).unwrap(), cfg, std::future::pending()).await
     });
-    enter(&addr).await;
     Other { addr, fake, server }
 }
 

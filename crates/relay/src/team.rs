@@ -2285,6 +2285,10 @@ impl Team {
     fn letter(&self, i: &mut Inner, org: &str, own: &str, said: Said) -> Result<Letter, String> {
         let (me, to, body) = (said.from.tag.as_str(), said.to.as_str(), &said.body);
         let gone = if is_group(to) { "questa room non c'è più" } else { "questa persona non è nel team" };
+        // Una ricevuta direbbe che ci sono: a chi non è accettato non parte, senza farne un errore.
+        if matches!(body, Body::Seen { .. }) && i.fed.shy(org, me, to) {
+            return Ok(Letter { said, boxes: Vec::new(), kept: None, file: None, out: None });
+        }
         let quiet = matches!(body, Body::Seen { .. } | Body::Delete { .. } | Body::Pin { .. });
         if !quiet {
             i.touch(org, to)?;
@@ -2957,8 +2961,10 @@ async fn talk(team: &Arc<Team>, id: u64, access: Option<Access>, ws: WebSocket, 
                         }
                         Ok(Ask::Deal { deal }) => {
                             let Some(a) = &access else { continue };
-                            let message = team.deal(id, a, deal).await;
-                            team.inner.lock().unwrap().notice(id, &message);
+                            let r = team.deal(id, a, deal).await;
+                            let ok = r.is_ok();
+                            let r = Tell::Desk { desk: None, message: r.unwrap_or_else(|e| e), ok };
+                            if !matches!(timeout(Duration::from_secs(10), sink.send(text(&r))).await, Ok(Ok(()))) { break }
                         }
                         Ok(Ask::Purge { with }) => {
                             let message = match team.purge(id, &with).await {

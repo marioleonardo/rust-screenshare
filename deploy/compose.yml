@@ -29,6 +29,7 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       PUBLIC_URL: ${PUBLIC_URL:-}
       GUESTS: ${GUESTS:-off}
+      FEDERATION: ${FEDERATION:-off}
       # Cronologia e cifratura: off, choice (la accende chi vuole), on
       HISTORY: ${HISTORY:-off}
       HISTORY_DAYS: ${HISTORY_DAYS:-90}

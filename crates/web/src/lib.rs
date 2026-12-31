@@ -1,6 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 //! Versione web: guarda e trasmette dal browser, con gli stessi moduli dell'app desktop.
 
+mod abroad;
 mod blur;
 mod board;
 mod camera;

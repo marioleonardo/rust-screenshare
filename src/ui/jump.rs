@@ -65,6 +65,9 @@ impl App {
             for c in state.contacts.iter().filter(|c| c.tag != me.tag) {
                 add(&c.name, &kind("Persona"), To::Talk(l.server.clone(), c.tag.clone()));
             }
+            for o in &state.office.outside {
+                add(&o.name, &kind("Altra azienda"), To::Talk(l.server.clone(), o.card.tag.clone()));
+            }
             for g in &state.office.groups {
                 add(&g.name, &kind("Room"), To::Talk(l.server.clone(), g.id.clone()));
             }
@@ -89,7 +92,7 @@ impl App {
                 w if is_group(w) => {
                     state.office.groups.iter().find(|g| g.id == w).map_or("Room di prima".into(), |g| g.name.clone())
                 }
-                w => state.contacts.iter().find(|c| c.tag == w).map_or("Persona".into(), |c| c.name.clone()),
+                w => state.title(w).unwrap_or_else(|| "Persona".into()),
             };
             l.book(|b| {
                 let all = b.threads().iter().flat_map(|(w, t)| t.messages.iter().map(move |m| (w, m)));

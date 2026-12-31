@@ -1276,6 +1276,69 @@ await test("organizzazione: persone e aziende", async () => {
   await anna.waitForFunction(() => !/Filiale/.test(document.getElementById("topic").textContent));
   await anna.close();
 });
+
+await test("due aziende si parlano, ognuna dal suo server", async () => {
+  const [one, two] = [port + 300, port + 400];
+  for (const p of [one, two]) {
+    const DATA = mkdtempSync(`${tmpdir()}/rustrovo-`);
+    run("relay", [], { LISTEN: `127.0.0.1:${p}`, PUBLIC_URL: `http://127.0.0.1:${p}`, FEDERATION: "on", FEDERATION_PRIVATE: "on", DATA, ...oidc, OIDC_ADMIN_ROLE: "schermo" });
+  }
+  await sleep(500);
+  const anna = await member("anna", loud, `http://localhost:${one}`);
+  const dario = await member("dario", loud, `http://localhost:${two}`);
+  const add = async (page, at, name) => {
+    await page.click("#tab-settings");
+    await page.click("#topics >> text=Altre aziende");
+    await page.fill("#s-ally", `http://127.0.0.1:${at}`);
+    await page.fill("#s-allyname", name);
+    await page.click("#topic >> text=/^Aggiungi$/");
+  };
+  await add(anna, two, "Beta");
+  await anna.waitForSelector("text=Non collegata");
+  await add(dario, one, "Alfa");
+  for (const p of [anna, dario]) await p.waitForSelector("text=/· Collegata/");
+  if (shots) await anna.screenshot({ path: `${shots}/aziende.png`, fullPage: true });
+
+  // Solo con l'indirizzo completo.
+  await anna.click("#tab-chat");
+  await anna.click("#faraway");
+  await anna.fill("#fwho", "dario");
+  await anna.click("#find button");
+  await anna.waitForSelector("text=Serve l'indirizzo completo");
+  await anna.fill("#fwho", `nessuno@127.0.0.1:${two}`);
+  await anna.click("#find button");
+  await anna.waitForFunction(() => !/completo|attimo/.test(document.getElementById("fstate").textContent));
+  if (shots) await anna.screenshot({ path: `${shots}/cerca-fuori.png` });
+  await anna.fill("#fwho", `dario.prova@127.0.0.1:${two}`);
+  await anna.click("#find button");
+  await anna.waitForSelector("#bond >> text=Non ha ancora accettato");
+  await anna.fill("#msg", "Buongiorno da Alfa");
+  await anna.keyboard.press("Enter");
+
+  // Chi riceve decide, e intanto non si sa se c'è.
+  await dario.click("#tab-chat");
+  await dario.click('#talks >> text="Anna Prova (Alfa)"');
+  await dario.waitForSelector("#log >> text=Buongiorno da Alfa");
+  assert.match(await anna.textContent("#chead"), /Non collegato/);
+  if (shots) await dario.screenshot({ path: `${shots}/accetta.png` });
+  await dario.click("#bond >> text=Accetta");
+  await anna.waitForSelector("#bond", { state: "detached" });
+  await anna.waitForSelector("#chead >> text=Disponibile");
+  await dario.fill("#msg", "Buongiorno a voi");
+  await dario.keyboard.press("Enter");
+  await anna.waitForSelector("#log >> text=Buongiorno a voi");
+  assert.equal(await anna.locator("#ring").count(), 0);
+  if (shots) await anna.screenshot({ path: `${shots}/chat-fuori.png` });
+
+  // Un'azienda interrompe: subito, per tutte e due.
+  await dario.click("#tab-settings");
+  await dario.click("#topics >> text=Altre aziende");
+  await dario.click('[aria-label="Interrompi con Alfa"]');
+  await dario.click("text=Sì, interrompi");
+  await anna.waitForSelector("#bond >> text=non sono collegate");
+  await anna.waitForSelector("#say", { state: "hidden" });
+  for (const p of [anna, dario]) await p.close();
+});
 await loud.close();
 
 if (shots) {

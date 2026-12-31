@@ -272,3 +272,6 @@ body:has(#stage:not([hidden])) #meet:not(.boarding) #faces { height: auto; max-h
 #newfolder input { flex: 1; min-width: 0; }
 #addtask { justify-self: start; }
 #chead .row { justify-content: flex-start; }
+#find { padding: 0 8px; }
+#find code { user-select: all; overflow-wrap: anywhere; }
+.ally { padding: 8px 0; gap: 4px; }

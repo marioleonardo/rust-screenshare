@@ -132,7 +132,7 @@ async fn chi_non_amministra_non_tocca_nulla() {
     ] {
         bruno.no(act, "serve un amministratore").await;
     }
-    assert_eq!(fake.store.lock().unwrap().people.len(), 5);
+    assert_eq!(fake.store.lock().unwrap().people.len(), 6);
 }
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn un_amministratore_gestisce_solo_i_suoi() {
     assert!(dario.is_admin().await);
     let d = dario.fine(list("")).await;
     assert!(!d.owner && d.companies.is_empty() && d.org == "org-2");
-    assert_eq!(d.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Dario Prova"]);
+    assert_eq!(d.people.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Dario Prova", "Fabio Prova"]);
     dario.no(list("org-1"), "solo la tua").await;
     dario.no(new("org-1", "gina@example.com", false), "solo la tua").await;
     // Una persona di un'altra organizzazione, indicata come se fosse della propria.

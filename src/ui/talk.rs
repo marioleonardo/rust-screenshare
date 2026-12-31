@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use video::ally::{Bond, Outside};
 use video::chat::{is_group, Body, Group, Rule, Status, EMOJI, EVERYONE, MAX_MESSAGE_CHARS};
 use video::look::{Clock, Density, Filter, Look, Part, Shape as Drawn};
 use video::team::Ask;
@@ -49,6 +50,8 @@ pub struct Talk {
     pub(super) room: bool,
     /// Il codice di una room che si sta scrivendo.
     pub(super) code: Option<String>,
+    /// L'indirizzo di una persona di un'altra azienda, mentre lo si scrive.
+    pub(super) abroad: Option<String>,
     digits: bool,
     /// Messaggio da portare sotto gli occhi, e quello appena raggiunto.
     pub(super) jump: Option<String>,
@@ -93,6 +96,7 @@ impl Default for Talk {
             group: None,
             room: false,
             code: None,
+            abroad: None,
             digits: false,
             jump: None,
             lit: None,
@@ -397,6 +401,10 @@ impl App {
         let code = tool("log-in", "Entra con un codice", on, cx);
         let code = code.on_click(does(cx, move |a, _, _| a.talk.code = (!on).then(String::new)));
         let head = div().flex().items_center().gap_1().px_3().pt_3().child(kit::title("Chat").flex_1());
+        let far = self.talk.abroad.is_some();
+        let find = tool("contact-round", "Cerca una persona di un'altra azienda", far, cx);
+        let find = find.on_click(does(cx, move |a, _, _| a.talk.abroad = (!far).then(String::new)));
+        let head = head.when(!here.state().office.address.is_empty(), |d| d.child(find));
         let head = head.when(level >= 3, |d| d.child(code)).child(new);
         let mut filters = div().flex().flex_wrap().gap_1().px_3().py_2();
         for f in Filter::ALL {
@@ -426,7 +434,8 @@ impl App {
             rows = rows.child(self.line(p, cx));
         }
         let code = self.code_form(w, cx);
-        div().size_full().flex().flex_col().child(head).children(code).child(filters).child(rows)
+        let find = self.find_form(&here.state(), w, cx);
+        div().size_full().flex().flex_col().child(head).children(find).children(code).child(filters).child(rows)
     }
 
     /// È la conversazione aperta adesso.
@@ -508,7 +517,7 @@ impl App {
             unread: 0,
             called: false,
             sealed: false,
-            online: s.people.iter().any(|p| p.tag == tag),
+            online: s.here(tag),
             status: s.card(tag).map_or(Status::Free, |c| c.status),
             at: 0,
             draft: false,
@@ -518,6 +527,9 @@ impl App {
         }
         for c in s.contacts.iter().filter(|c| c.tag != me) {
             all.insert(c.tag.clone(), line(&c.tag, c.name.clone()));
+        }
+        for o in &s.office.outside {
+            all.insert(o.card.tag.clone(), line(&o.card.tag, o.name.clone()));
         }
         for g in &s.office.groups {
             let mut l = line(&g.id, g.name.clone());
@@ -654,6 +666,7 @@ impl App {
         let far = kept && find.is_none() && view.under().is_none() && s.more.get(with) == Some(&true);
         let me = s.me.as_ref().map(|m| m.tag.clone()).unwrap_or_default();
         let mut names: HashMap<String, String> = s.contacts.iter().map(|c| (c.tag.clone(), c.name.clone())).collect();
+        names.extend(s.office.outside.iter().map(|o| (o.card.tag.clone(), o.name.clone())));
         names.insert(me.clone(), "Tu".into());
         let to = list.iter().filter(|p| p.tag != with).map(|p| (p.tag.clone(), p.name.clone())).take(30).collect();
         let look = look(cx);
@@ -712,6 +725,7 @@ impl App {
             cx.notify();
         }));
         page = page.child(self.head(s, with, &name, narrow, sealed, kept, w, cx));
+        page = page.children(self.bond_bar(s, with, cx));
         page = page.children(self.room_bars(s, with, cx));
         page = page.children(self.view_bar(cx));
         if !pins.is_empty() && find.is_none() && view == View::All {
@@ -723,8 +737,10 @@ impl App {
             page = page.child(weak(format!("{} sta scrivendo…", t.0.name), cx).px_4().py_1());
             self.later(1000);
         }
+        let shut = |o: &Outside| matches!(o.bond, Bond::Cut | Bond::Blocked);
         let foot = match view {
             View::Files => div(),
+            _ if s.office.outsider(with).is_some_and(shut) => div(),
             View::Tasks => self.new_task(s, with, w, cx),
             _ => self.compose(s, with, sealed, w, cx),
         };
@@ -782,7 +798,8 @@ impl App {
         let me = s.me.as_ref().map_or("", |m| &*m.tag);
         let group = s.office.groups.iter().find(|g| g.id == with);
         let alone = with != EVERYONE && !is_group(with);
-        let here = s.people.iter().any(|p| p.tag == with);
+        let here = s.here(with);
+        let outside = s.office.outsider(with);
         let card = s.card(with).cloned().unwrap_or_default();
         let mut bar = div().flex().items_center().gap_2().h(u(48.0));
         if narrow {
@@ -795,6 +812,7 @@ impl App {
         let mut notes = Vec::new();
         if alone {
             let state = if here { card.status.label() } else { "Non collegato" };
+            notes.extend(outside.map(|o| o.address.clone()));
             notes.push(if card.note.is_empty() { state.into() } else { format!("{state}: {}", card.note) });
         } else if let Some(g) = group {
             notes.push(match g.members.len() {
@@ -832,7 +850,8 @@ impl App {
             }
             bar = bar.child(tool("info", "Com'è la room", false, cx).on_click(does(cx, |a, _, _| a.talk.room = true)));
         }
-        if with != me && !closed {
+        // Con un'altra azienda per ora ci si scrive.
+        if with != me && !closed && outside.is_none() {
             let my = s.me.as_ref().map_or("", |m| &m.name);
             let (title, only) = match group {
                 Some(g) => (g.name.clone(), g.members.iter().filter(|m| *m != me).cloned().collect::<Vec<String>>()),
@@ -966,6 +985,15 @@ impl App {
         }
         if alone && sealed {
             all.push(go("Confronta le cifre", |a, _, _| a.talk.digits = true));
+        }
+        if s.office.outsider(with).is_some_and(|o| o.bond == Bond::Open) {
+            let tag = with.to_string();
+            all.push(Item::Red(
+                "Blocca".into(),
+                kit::run(move |a, _, _| {
+                    a.with(|l| l.ask(Ask::Bond { tag: tag.clone(), yes: false }));
+                }),
+            ));
         }
         if let Some(g) = group {
             if g.by == me {

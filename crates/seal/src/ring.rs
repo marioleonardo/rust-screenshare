@@ -86,7 +86,9 @@ impl Ring {
     /// Ricorda le chiavi viste per la prima volta. Vero se è cambiato qualcosa da salvare.
     pub fn learn(&mut self, o: &Office) -> bool {
         let before = (self.known.clone(), self.changed.clone(), self.sealed.clone());
-        for c in o.cards.iter().filter(|c| c.tag != self.me && crate::valid(&c.key)) {
+        for c in
+            o.cards.iter().chain(o.outside.iter().map(|x| &x.card)).filter(|c| c.tag != self.me && crate::valid(&c.key))
+        {
             let k = self.known.entry(c.tag.clone()).or_default();
             if k.is_empty() {
                 k.push(c.key.clone());
