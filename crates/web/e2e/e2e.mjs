@@ -19,9 +19,9 @@ const run = (name, args = [], env = {}) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
-// SOLO=parola fa girare solo le prove che la contengono.
+// SOLO=parola fa girare solo le prove che la contengono (regola: "una|altra").
 const test = async (name, f) => {
-  if (!name.includes(process.env.SOLO ?? "")) return;
+  if (!new RegExp(process.env.SOLO ?? "").test(name)) return;
   try {
     const skipped = await f();
     console.log(skipped ? `saltato  ${name}: ${skipped}` : `ok       ${name}`);
@@ -57,11 +57,14 @@ run("relay", [], { LISTEN: `127.0.0.1:${port}` });
 await sleep(400);
 const browser = await chromium.launch();
 const errors = [];
+// Il browser completo chiede l'icona anche al finto accesso, e in incognito non ha il servizio degli avvisi.
+const known = (m) => m.location().url === `http://127.0.0.1:${port + 200}/favicon.ico` || m.text().includes("Push API in incognito");
+const complain = (m) => known(m) || errors.push(m.text());
 const open = async (url, opts = {}) => {
   const ctx = await browser.newContext(opts);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("console", (m) => m.type() === "error" && complain(m));
   await page.goto(url);
   return page;
 };
@@ -279,7 +282,7 @@ const member = async (who, from = loud) => {
   await ctx.addInitScript(fakeScreen);
   const page = await ctx.newPage();
   page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("console", (m) => m.type() === "error" && complain(m));
   // Conta i pacchetti voce, per vedere davvero chi parla e quando.
   page.voice = { out: 0, in: 0 };
   page.cam = { out: 0, in: 0 };
