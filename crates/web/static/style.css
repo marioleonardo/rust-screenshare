@@ -194,6 +194,7 @@ label.button:focus-within { outline: 3px solid var(--accent); }
 @media (min-width: 701px) { .back { display: none; } }
 #soon, #callbar { flex: none; z-index: 2; display: flex; gap: .6rem; align-items: center; padding: 6px 16px; background: var(--card); border-bottom: 1px solid var(--line); }
 #soonwhat { flex: 1; font-weight: 600; }
+#knocks { flex: none; padding: 6px 16px; background: var(--card); border-bottom: 1px solid var(--line); }
 #callbar { position: sticky; top: 0; }
 #cwho { flex: 1; min-width: 0; }
 #cpeople { display: flex; flex-wrap: wrap; gap: 4px 12px; }

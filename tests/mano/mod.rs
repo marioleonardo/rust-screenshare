@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub struct Hand {
     cx: HeadlessAppContext,
     win: AnyWindowHandle,
+    main: AnyWindowHandle,
     pub app: Entity<ui::App>,
 }
 
@@ -40,7 +41,8 @@ impl Hand {
             app = Some(a.clone());
             cx.new(|cx| base::Root::new(a, w, cx))
         });
-        let mut h = Hand { win: win.unwrap().into(), app: app.unwrap(), cx };
+        let win = win.unwrap().into();
+        let mut h = Hand { win, main: win, app: app.unwrap(), cx };
         h.with(|w, _| w.activate_window());
         h.step();
         h
@@ -50,11 +52,44 @@ impl Hand {
         self.cx.update_window(self.win, |_, w, cx| f(w, cx)).unwrap()
     }
 
+    /// Passa all'altra finestra aperta: la finestrella degli schermi, o di nuovo quella principale.
+    #[track_caller]
+    pub fn other(&mut self) {
+        let end = Instant::now() + Duration::from_secs(40);
+        loop {
+            self.step();
+            let now = self.win;
+            let all = self.cx.update(|cx| cx.windows());
+            if let Some(w) = all.into_iter().find(|w| *w != now) {
+                self.win = w;
+                return self.step();
+            }
+            assert!(Instant::now() < end, "c'è una finestra sola");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    pub fn app_mut(&mut self, f: impl FnOnce(&mut ui::App)) {
+        let app = self.app.clone();
+        self.with(|_, cx| app.update(cx, |a, _| f(a)));
+        self.step();
+    }
+
+    /// Torna alla finestra principale, anche se quella in cui si era non c'è più.
+    pub fn back(&mut self) {
+        self.win = self.main;
+        self.step();
+    }
+
     /// Un attimo di vita dell'app.
     pub fn step(&mut self) {
         self.cx.advance_clock(Duration::from_millis(20));
         self.cx.run_until_parked();
-        self.with(|w, cx| w.render_frame(cx));
+        // La finestrella può essersi chiusa: si torna in quella principale.
+        if self.cx.update_window(self.win, |_, w, cx| w.render_frame(cx)).is_err() {
+            self.win = self.main;
+            self.with(|w, cx| w.render_frame(cx));
+        }
     }
 
     /// Tutto quello che c'è scritto, anche fuori dalla vista.

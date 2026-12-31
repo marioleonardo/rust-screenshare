@@ -262,9 +262,67 @@ pub struct Group {
     /// `tag` di chi lo gestisce.
     pub by: String,
     pub members: Vec<String>,
+    /// Ce l'hanno solo le room temporanee.
+    pub door: Option<Door>,
+}
+
+/// Da dove entra chi non è tra i membri di una room temporanea.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Door {
+    /// Come "abc-defg-hij". Lo sceglie il server; vuoto per chi non si occupa degli ospiti.
+    pub code: String,
+    /// Gli ospiti aspettano sempre che qualcuno li accetti.
+    pub ask: bool,
+    /// Degli ospiti si occupa solo chi gestisce la room.
+    pub own: bool,
+    /// Quando c'è l'evento, in secondi dal 1970. Zero: in qualsiasi momento.
+    pub start: u64,
+    pub minutes: u32,
+    /// Finito l'evento si archivia da sola.
+    pub once: bool,
+    pub closed: bool,
+    /// L'ultima volta che è servita.
+    pub used: u64,
+}
+
+impl Door {
+    pub fn end(&self) -> u64 {
+        self.start + self.minutes as u64 * 60
+    }
+
+    /// È l'ora dell'evento.
+    pub fn on(&self, now: u64) -> bool {
+        !self.closed && self.start != 0 && (self.start..self.end()).contains(&now)
+    }
+
+    pub fn url(&self, server: &str) -> String {
+        format!("{}/#room={}", server.trim_end_matches('/'), self.code)
+    }
+}
+
+/// Il codice di una room da come lo si scrive o si incolla, anche dentro il suo link.
+pub fn room_code(s: &str) -> Option<String> {
+    let s = s.rsplit("#room=").next()?.to_lowercase();
+    let c: String = s.chars().filter(|c| *c != '-' && !c.is_whitespace()).collect();
+    (c.len() == 10 && c.bytes().all(|b| b.is_ascii_lowercase()))
+        .then(|| format!("{}-{}-{}", &c[..3], &c[3..7], &c[7..]))
+}
+
+/// Un ospite che aspetta di entrare.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Knock {
+    pub id: u32,
+    pub group: String,
+    pub name: String,
 }
 
 impl Group {
+    /// Può far entrare e uscire gli ospiti.
+    pub fn hosts(&self, tag: &str) -> bool {
+        self.door.as_ref().is_some_and(|d| self.by == tag || !d.own && self.has(tag))
+    }
+
     pub fn has(&self, tag: &str) -> bool {
         self.members.is_empty() || self.members.iter().any(|m| m == tag)
     }
@@ -615,6 +673,17 @@ fn utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_codice_scritto_in_ogni_modo() {
+        let right = Some("abc-defg-hij".to_string());
+        for s in ["abc-defg-hij", " ABCDEFGHIJ\n", "abc defg hij", "https://x.example/#room=abc-defg-hij"] {
+            assert_eq!(room_code(s), right, "{s}");
+        }
+        for s in ["", "abc-defg-hi", "abc-defg-hi1", "https://x.example/#s=abc", "àbc-defg-hij"] {
+            assert_eq!(room_code(s), None, "{s}");
+        }
+    }
 
     #[test]
     fn la_volta_dopo() {

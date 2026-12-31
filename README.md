@@ -11,11 +11,13 @@ Scegli cosa mostrare e come comprimerlo, premi **Inizia a trasmettere** e manda 
 
 ## In team
 
-Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zitadel o qualsiasi altro OIDC. Si accede una volta. Da lì, quando un collega trasmette, il suo schermo si apre da solo sul tuo e senti la sua voce, senza link né PIN. Decidi tu se per tutti, solo per i preferiti o per nessuno.
+Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zitadel o qualsiasi altro OIDC. Si accede una volta. Da lì, quando un collega trasmette, il suo schermo si apre da solo sul tuo, senza link né PIN: di base in una finestra piccola e muta. Decidi tu se piccola, a schermo intero, con un avviso da cliccare o niente, anche room per room.
 
 - **Il tuo microfono è chiuso** finché non lo apri tu. Gli altri possono solo invitarti a parlare. Quando è aperto, una barra rossa lo dice sempre.
 - **Mouse e tastiera** si prestano solo rispondendo sì a chi li chiede, anche a più persone insieme, e si riprendono con un clic. Ognuno muove il suo puntatore; il mouse vero va a chi clicca, e nessuno interrompe un trascinamento altrui.
 - Più schermi insieme, schermi per alcuni soltanto, puntatori col nome, frecce e cerchi di chi guarda.
+- **Room**: gruppi con chat, chiamata e schermi. Quelle fisse sono solo del team; quelle temporanee hanno un codice e un link, anche per chi non ha un account, che entra da solo o quando lo accettate. Gli ospiti parlano e vedono gli schermi, non leggono la chat.
+- **Trasmetti con un clic** dall'icona, con l'ultimo schermo usato. L'icona diventa rossa finché trasmetti.
 - **Link aperto a tutti**: mentre trasmetti puoi crearne uno per chi non ha un account. Chi lo apre guarda e basta; spegnendolo smette subito di valere.
 - **Più server insieme**: chi lavora con più aziende entra in ognuna col suo accesso. Una finestra e un'icona sole, un elenco di chat col nome del server accanto. Se uno cade gli altri vanno avanti, e niente passa da uno all'altro.
 - **Più dispositivi**: in chiamata ci si può essere da computer e browser insieme, un riquadro per ognuno; il secondo entra muto. Un computer perso si scollega da "I miei dispositivi".
@@ -23,7 +25,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 
 ## Chat, chiamate e riunioni
 
-- **Chat** con una persona, un gruppo, un canale o tutto il team: risposte, menzioni, reazioni, correzioni, messaggi fissati, sondaggi, file fino a 100 MB. Di base i messaggi restano solo sui vostri computer; il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni, e i file al massimo 7.
+- **Chat** con una persona, una room o tutto il team: risposte, menzioni, reazioni, correzioni, messaggi fissati, sondaggi, file fino a 100 MB. Di base i messaggi restano solo sui vostri computer; il server li tiene in coda finché ogni computer non li ha ricevuti, al massimo 30 giorni, e i file al massimo 7.
 - **Cronologia sul server**, se chi lo gestisce la permette: ognuno la accende per tutte le chat o solo per alcune, e la ritrova dal browser o da un altro computer.
 - **Cifratura completa**, allo stesso modo: basta che la accenda uno e quella chat è cifrata per tutti e due. Per leggerla altrove serve il codice di recupero, che conosci solo tu.
 - **Chiamate** a una persona, che squillano, o a tutto il team, con la mano alzata. Lo schermo mostrato in chiamata lo vede solo chi c'è. Rumore, eco e volume del microfono si regolano nelle impostazioni.
@@ -31,7 +33,7 @@ Al primo avvio l'app chiede l'indirizzo del server e il provider di accesso: Zit
 - **Webcam** di tutti in una griglia, **lavagna** da disegnare insieme e salvare, **stanze separate** in cui dividersi e poi tornare. Microfono e webcam li apri sempre tu, anche quando cambi stanza.
 - **Messaggi vocali**, che l'app sa mettere per iscritto. **Messaggi programmati** e promemoria, che partono anche a computer spento.
 - **Organizzazioni**: chi le amministra invita, disattiva ed elimina le persone dalle impostazioni, e la modifica arriva in Zitadel. [Come si attiva](docs/server.md#organizzazioni).
-- **Ctrl+K** cerca persone, gruppi, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
+- **Ctrl+K** cerca persone, room, messaggi e sezioni; **Alt+↓** apre la prossima chat da leggere.
 - **Notifiche** del sistema anche a finestra chiusa, se è attiva l'attesa. "Non disturbare" le spegne.
 
 Dal browser i file arrivano a 20 MB. Quello che resta nel browser si cancella uscendo dal team.

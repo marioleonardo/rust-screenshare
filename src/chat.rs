@@ -469,6 +469,28 @@ pub fn notify(title: String, text: String) {
     });
 }
 
+/// Una notifica che, cliccata, fa qualcosa.
+pub fn offer(title: String, text: String, open: impl FnOnce() + Send + 'static) {
+    if std::env::var_os("PROJ_HOME").is_some() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut n = notify_rust::Notification::new();
+        n.appname("Rustrovo").summary(&title).body(&text).action("default", "Guarda").action("guarda", "Guarda");
+        let mut open = Some(open);
+        let done = n.show().map(|h| {
+            h.wait_for_action(|a| {
+                if let Some(open) = open.take().filter(|_| matches!(a, "default" | "guarda")) {
+                    open();
+                }
+            })
+        });
+        if let Err(e) = done {
+            log::warn!("notifica: {e}");
+        }
+    });
+}
+
 fn http(server: &str, id: Option<&str>) -> Result<(reqwest::Client, String), String> {
     relay::client::tls();
     let c = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;

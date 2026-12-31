@@ -118,6 +118,12 @@ pub struct State {
     /// La pagina di chi amministra, e com'è andata l'ultima richiesta.
     pub desk: Option<Desk>,
     pub ruled: Option<(String, bool)>,
+    /// Ospiti che aspettano alla porta delle room di cui mi occupo.
+    pub knocks: Vec<Knock>,
+    /// La room in cui si è appena entrati.
+    pub entered: Option<String>,
+    /// Trasmissione da fermare: l'ho chiesto dall'icona o da un altro dispositivo.
+    pub stop: Option<u32>,
 }
 
 impl State {
@@ -1110,6 +1116,15 @@ fn news(shared: &Shared, m: Tell) {
             s.more.insert(with, more);
         }
         Tell::Later { list } => s.later = list,
+        Tell::Knocks { list } => {
+            for k in list.iter().filter(|k| !s.knocks.iter().any(|o| o.id == k.id)) {
+                let text = format!("Vuole entrare in {}", s.title(&k.group).unwrap_or_default());
+                s.notes.push((format!("{} (ospite)", k.name), text));
+            }
+            s.knocks = list;
+        }
+        Tell::Room { group } => s.entered = Some(group),
+        Tell::Stop { share } => s.stop = Some(share),
         Tell::Board { share, op } => {
             if matches!(op, Op::All { .. }) {
                 s.board = (share, Arc::default());
@@ -1194,6 +1209,7 @@ fn news(shared: &Shared, m: Tell) {
         | Tell::Said { .. }
         | Tell::Cards { .. }
         | Tell::Office { .. }
+        | Tell::Waiting { .. }
         | Tell::Ready { .. } => {}
     });
 }

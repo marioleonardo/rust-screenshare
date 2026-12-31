@@ -152,20 +152,22 @@ fn tutta_la_chat() {
     h.click("Sì, elimina");
     h.sees("Messaggio eliminato");
 
-    // Un gruppo.
-    h.click("Crea un gruppo o un canale");
-    h.write("Nome del gruppo", "Progetto");
+    // Una room fissa.
+    h.click("Crea una room");
+    h.write("Nome della room", "Progetto");
     h.click("Bruno Prova");
-    h.shot("gruppo");
+    h.shot("room");
     h.click("Crea");
-    h.click("Progetto");
+    // Appena creata chiede come vedere chi trasmette.
+    h.sees("Quando qualcuno trasmette qui");
+    h.click("Torna ai messaggi");
     h.sees("2 persone");
     h.write("Messaggio", "benvenuti");
     h.click("Invia");
     assert_eq!(got(&mut bruno, |b| b.words().filter(|w| w == "benvenuti")), "benvenuti");
     h.click("Altro");
-    h.shot("menu-gruppo");
-    h.menu("Esci dal gruppo");
+    h.shot("menu-room");
+    h.menu("Esci dalla room");
     h.click("Sì, esci");
     h.sees("Scegli una persona");
     let _ = std::fs::remove_dir_all(dir);

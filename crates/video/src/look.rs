@@ -41,8 +41,21 @@ choices!(
 
 choices!(
     /// Quali conversazioni si vedono nell'elenco.
-    Filter { All = "Tutte", Unread = "Da leggere", Groups = "Gruppi", Called = "Menzioni" }
+    Filter { All = "Tutte", Unread = "Da leggere", Groups = "Room", Called = "Menzioni" }
 );
+
+choices!(
+    /// Come si presenta chi inizia a trasmettere.
+    How { Small = "Finestra piccola", Full = "Schermo intero", Banner = "Avviso da cliccare", Nothing = "Niente" }
+);
+
+/// Come aprire le trasmissioni, in generale o in una room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Opening {
+    pub how: How,
+    pub sound: bool,
+}
 
 impl Filter {
     pub fn keeps(self, group: bool, unread: usize, called: bool) -> bool {

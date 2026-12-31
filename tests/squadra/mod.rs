@@ -5,7 +5,9 @@ use futures_util::{SinkExt, StreamExt};
 use relay::client::{dial, Socket};
 use relay::oidc::Oidc;
 use relay::tokio_tungstenite::tungstenite::Message;
+use screenshare::caster::{Caster, Config};
 use screenshare::login::{self, Prefs};
+use screenshare::source::Target;
 use std::future::Future;
 use std::time::Duration;
 use video::chat::*;
@@ -78,6 +80,36 @@ pub async fn join_with(addr: &str, (id_token, access_token): (String, String), d
     };
     say(&mut ws, hello).await;
     ws
+}
+
+/// Trasmette davvero uno schermo di prova al team, o a una room.
+pub fn cast(
+    t: &tokio::runtime::Runtime,
+    ws: &mut Socket,
+    addr: &str,
+    title: &str,
+    group: Option<&str>,
+) -> (u32, Caster) {
+    let (share, room, pin, key) = t.block_on(async {
+        say(ws, Ask::Share { title: title.into(), only: vec![], group: group.map(String::from) }).await;
+        hear(ws, |t| match t {
+            Tell::Granted { share, room, pin, key } => Some((share, room, pin, key)),
+            _ => None,
+        })
+        .await
+    });
+    let cfg = Config {
+        target: Target::Test(video::synth::Scene::Scroll),
+        params: Default::default(),
+        room,
+        pin,
+        server: Some(addr.into()),
+        key,
+        port: 0,
+        sound: false,
+        camera: None,
+    };
+    (share, Caster::start(cfg, std::sync::Arc::new(|| {})))
 }
 
 /// Un'altra azienda, col suo server e il suo provider. Il server vive per conto suo, così può cadere.

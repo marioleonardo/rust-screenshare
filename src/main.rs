@@ -17,10 +17,13 @@ fn main() {
         v.map(|v| v.split(',').filter(|r| !r.is_empty()).map(String::from).collect::<Vec<_>>())
     };
     let (watch, seen) = (list(agent::WATCH), list(agent::SEEN).unwrap_or_default());
+    let on = |flag: &str| args.iter().any(|a| a == flag);
+    let (small, cast) = (on(agent::SMALL), on(agent::CAST));
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let area = Bounds::centered(None, size(px(1000.0), px(720.0)), cx);
-        gpui_kit::open_window(ui::window("Rustrovo", area), cx, move |w, cx| {
+        let how = if small { ui::small("Rustrovo", cx) } else { ui::window("Rustrovo", area) };
+        gpui_kit::open_window(how, cx, move |w, cx| {
             // Chiusa la finestra principale si chiude tutto.
             w.on_window_should_close(cx, |_, cx| {
                 cx.quit();
@@ -28,6 +31,9 @@ fn main() {
             });
             cx.new(|cx| {
                 let mut app = ui::App::new(w, cx);
+                if cast {
+                    app.cast_again();
+                }
                 if let Some(rooms) = watch {
                     app.watch_team(rooms, seen);
                 }
@@ -35,6 +41,8 @@ fn main() {
             })
         })
         .detach_and_log_err(cx);
-        cx.activate(true);
+        if !small {
+            cx.activate(true);
+        }
     });
 }

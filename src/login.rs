@@ -3,12 +3,14 @@
 
 use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use video::look::{How, Opening};
 use video::team::Login;
 
 const WAIT: Duration = Duration::from_secs(300);
@@ -82,6 +84,9 @@ pub struct Prefs {
     pub others: Vec<Site>,
     pub auto: Auto,
     pub favorites: Vec<String>,
+    pub how: How,
+    /// Le room con una regola loro.
+    pub rooms: BTreeMap<String, Opening>,
     /// Sentire la voce di chi trasmette appena si apre il suo schermo.
     pub listen: bool,
     /// In due, video senza passare dal server.
@@ -101,7 +106,9 @@ impl Default for Prefs {
             others: Vec::new(),
             auto: Auto::default(),
             favorites: Vec::new(),
-            listen: true,
+            how: How::default(),
+            rooms: BTreeMap::new(),
+            listen: false,
             direct: true,
             sound: Default::default(),
             camera: None,
@@ -155,11 +162,25 @@ impl Prefs {
         std::iter::once(&mut self.site).chain(&mut self.others).find(|s| s.server == server)
     }
 
-    pub fn opens(&self, tag: &str) -> bool {
-        match self.auto {
+    /// La regola generale.
+    pub fn usual(&self) -> Opening {
+        Opening { how: self.how, sound: self.listen }
+    }
+
+    /// Come aprire questa trasmissione. La regola della sua room, se c'è, vale più di quella generale.
+    pub fn opening(&self, x: &video::team::Share) -> Opening {
+        if let Some(o) = x.group.as_ref().and_then(|g| self.rooms.get(g)) {
+            return *o;
+        }
+        let on = match self.auto {
             Auto::Never => false,
-            Auto::Favorites => self.favorites.iter().any(|f| f == tag),
+            Auto::Favorites => self.favorites.contains(&x.by.tag),
             Auto::Everyone => true,
+        };
+        if on {
+            self.usual()
+        } else {
+            Opening { how: How::Nothing, ..self.usual() }
         }
     }
 }

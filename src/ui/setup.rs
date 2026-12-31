@@ -10,7 +10,7 @@ use crate::team::{Phase, State};
 use crate::voice::{self, Noise};
 use gpui_kit::component::{Disableable, Sizable};
 use video::chat::{Rule, Status};
-use video::look::{Accent, Clock, Density, Look, Part, Shape, Theme};
+use video::look::{Accent, Clock, Density, How, Look, Part, Shape, Theme};
 use video::team::Ask;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -177,12 +177,13 @@ impl App {
     fn screens(&mut self, cx: &mut Cx) -> Div {
         let p = self.squad.prefs.clone();
         let name = |a| match a {
-            Auto::Everyone => "Apri subito",
+            Auto::Everyone => "Chiunque",
             Auto::Favorites => "Solo i preferiti",
-            Auto::Never => "Non aprire",
+            Auto::Never => "Nessuno",
         };
         let all = [Auto::Everyone, Auto::Favorites, Auto::Never];
         let auto = pills(&all, p.auto, name, cx, |a, v, _, _| a.prefer(|p| p.auto = v));
+        let how = pills(&How::ALL[..3], p.how, How::label, cx, |a, v, _, _| a.prefer(|p| p.how = v));
         let start = || crate::agent::autostart().is_some_and(|a| a.is_enabled().unwrap_or(false));
         let on = *self.setup.autostart.get_or_insert_with(start);
         let listen = check("Fammi sentire subito la voce", p.listen, cx, |a, on, _, _| a.prefer(|p| p.listen = on));
@@ -206,8 +207,9 @@ impl App {
         kit::column()
             .gap_4()
             .child(
-                part("Quando qualcuno trasmette", auto).child(weak("I preferiti si scelgono nella sezione Team.", cx)),
+                part("Avvisami quando trasmette", auto).child(weak("I preferiti si scelgono nella sezione Team.", cx)),
             )
+            .child(part("Come si apre", how).child(weak("In ogni room si può scegliere altro.", cx)))
             .child(
                 kit::column()
                     .gap_1()
@@ -438,7 +440,7 @@ impl App {
         if rules.seal == Rule::Off {
             return page.child(sealed);
         }
-        page = page.child(sealed.child(weak("Vale anche per chi ti scrive: il server non può leggere nulla. Il canale di tutto il team resta in chiaro. Si può accendere anche per una sola conversazione.", cx)));
+        page = page.child(sealed.child(weak("Vale anche per chi ti scrive: il server non può leggere nulla. La chat di tutto il team resta in chiaro. Si può accendere anche per una sola conversazione.", cx)));
         let standing = self.with(|l| l.book(|b| (b.ring.standing(&s.office), b.code()))).flatten();
         let Some((standing, code)) = standing else { return page };
         let elsewhere = standing == seal::Standing::Elsewhere;

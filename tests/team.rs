@@ -163,7 +163,7 @@ async fn il_microfono_non_si_apre_da_solo() {
     let anna = lobby(&addr, Kind::Window);
     let me = until(&anna, "collegata", |s| s.phase == Phase::Online).await.me.unwrap();
     let mut bruno = peer(&addr, &fake, "bruno").await;
-    say(&mut bruno, Ask::Share { title: "Codice".into(), only: vec![] }).await;
+    say(&mut bruno, Ask::Share { title: "Codice".into(), only: vec![], group: None }).await;
     let (share, room, pin, key) = hear(&mut bruno, |t| match t {
         Tell::Granted { share, room, pin, key } => Some((share, room, pin, key)),
         _ => None,
@@ -218,7 +218,7 @@ async fn comandi_solo_dopo_il_mio_permesso() {
     login::sign_in(&addr, None, false, browser("anna")).await.unwrap();
     let anna = lobby(&addr, Kind::Window);
     until(&anna, "collegata", |s| s.phase == Phase::Online).await;
-    anna.ask(Ask::Share { title: "x".into(), only: vec![] });
+    anna.ask(Ask::Share { title: "x".into(), only: vec![], group: None });
     let g = until(&anna, "permesso", |s| s.granted.is_some()).await.granted.unwrap();
     let _video = connect(&addr, Role::Publisher, &g.room, &g.pin, &g.key).await.unwrap();
     let got = Arc::new(Mutex::new(0));

@@ -7,10 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use mano::Hand;
 use relay::client::Socket;
 use relay::tokio_tungstenite::tungstenite::Message;
-use screenshare::caster::{Caster, Config};
-use screenshare::source::Target;
-use squadra::{hear, say, team, Team};
-use std::sync::Arc;
+use squadra::{cast, hear, say, team, Team};
 use std::time::Duration;
 use video::board::{Op, Stroke};
 use video::chat::*;
@@ -120,35 +117,18 @@ fn lo_schermo_del_collega_si_apre_da_solo() {
     h.sees("Nessuno sta trasmettendo.");
     h.shot("team");
 
-    let mut cast = |title: &str| {
-        let (share, room, pin, key) = rt.block_on(async {
-            say(&mut bruno, Ask::Share { title: title.into(), only: vec![] }).await;
-            hear(&mut bruno, |t| match t {
-                Tell::Granted { share, room, pin, key } => Some((share, room, pin, key)),
-                _ => None,
-            })
-            .await
-        });
-        let target = Target::Test(video::synth::Scene::Scroll);
-        let cfg = Config {
-            target,
-            params: Default::default(),
-            room,
-            pin,
-            server: Some(addr.clone()),
-            key,
-            port: 0,
-            sound: false,
-            camera: None,
-        };
-        (share, Caster::start(cfg, Arc::new(|| {})))
-    };
-    let (share, first) = cast("Codice");
-    // Nessun clic: si apre e basta, col microfono chiuso.
+    let (share, first) = cast(&rt, &mut bruno, &addr, "Codice", None);
+    // Nessun clic: si apre da solo in una finestrella muta, e la principale resta dov'era.
+    h.other();
+    h.sees("Bruno Prova: Codice");
+    h.sees("Ingrandisci");
+    h.shot("finestrella");
+    h.click("Ingrandisci");
+    h.back();
     h.sees("Chiedi il controllo");
     h.sees("Microfono chiuso");
     h.sees("Bruno Prova: Codice");
-    let (_, second) = cast("Grafici");
+    let (_, second) = cast(&rt, &mut bruno, &addr, "Grafici", None);
     h.sees("Scegli uno schermo per ingrandirlo");
     std::thread::sleep(Duration::from_millis(500));
     h.shot("due-schermi");

@@ -245,7 +245,7 @@ async fn gruppi_chiusi_e_canali_aperti() {
     elena.office(|o| o.groups.is_empty()).await;
     assert!(elena.say("y", &g.id, Body::text("no")).await.is_err());
     anna.ask(Ask::Group { group: Group { members: vec![], ..g.clone() } }).await;
-    assert!(anna.notice().await.contains("resta chiuso"));
+    assert!(anna.notice().await.contains("creane una nuova"));
 
     // Un canale è di tutto il team, ma non delle altre organizzazioni.
     bruno.ask(Ask::Group { group: Group { name: "Novità".into(), ..Group::default() } }).await;
@@ -419,6 +419,7 @@ async fn ospiti_solo_se_il_server_vuole() {
             name: "Carla".into(),
             meeting: "x".into(),
             pin: "y".into(),
+            device: String::new(),
         };
         ws.send(Message::text(json(&ask))).await.unwrap();
         let Message::Text(t) = ws.next().await.unwrap().unwrap() else { panic!() };
@@ -661,4 +662,187 @@ async fn una_copia_della_cartella_basta_per_ripartire() {
     let mut bruno = One::enter(&s, "bruno", true).await;
     assert_eq!(bruno.past(&a).await, ["2"]);
     std::fs::remove_dir_all(saved).unwrap();
+}
+
+/// Chi entra col codice di una room, senza account.
+async fn knock(s: &Server, name: &str, code: &str) -> One {
+    let mut ws = dial(&format!("ws://{}/team", s.addr), 1 << 20).await.unwrap();
+    let ask = Ask::Guest {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        name: name.into(),
+        meeting: String::new(),
+        pin: code.into(),
+        device: name.into(),
+    };
+    ws.send(Message::text(json(&ask))).await.unwrap();
+    One { ws, tag: String::new(), pass: String::new() }
+}
+
+impl One {
+    /// Come va alla porta: "dentro", "aspetta", o perché no.
+    async fn answer(&mut self) -> String {
+        self.hear(|t| match t {
+            Tell::Called { .. } => Some("dentro".into()),
+            Tell::Waiting { .. } => Some("aspetta".into()),
+            Tell::Error { message, .. } => Some(message),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn knocks(&mut self, n: usize) -> Vec<Knock> {
+        self.hear(|t| match t {
+            Tell::Knocks { list } if list.len() == n => Some(list),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn create(&mut self, door: Option<Door>, members: Vec<String>) -> Group {
+        let group = Group { name: "Lancio".into(), door, members, ..Group::default() };
+        self.ask(Ask::Group { group }).await;
+        let o = self.office(|o| o.groups.iter().any(|g| g.name == "Lancio")).await;
+        self.hear(|t| matches!(t, Tell::Room { .. }).then_some(())).await;
+        o.groups.into_iter().find(|g| g.name == "Lancio").unwrap()
+    }
+}
+
+fn soon() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[tokio::test]
+async fn una_room_temporanea_e_i_suoi_ospiti() {
+    let s = server(Config { guests: true, ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut room = anna.create(Some(Door::default()), Vec::new()).await;
+    let code = room.door.clone().unwrap().code;
+    assert_eq!(room_code(&code).as_ref(), Some(&code));
+
+    // Con un account basta il codice, e si resta tra i membri.
+    bruno.ask(Ask::Room { code: "aaa-aaaa-aaa".into() }).await;
+    assert!(bruno.notice().await.contains("non vale"));
+    bruno.ask(Ask::Room { code: code.to_uppercase() }).await;
+    let o = bruno.office(|o| !o.groups.is_empty()).await;
+    assert!(o.groups[0].members.contains(&bruno.tag) && o.groups[0].hosts(&bruno.tag));
+
+    // Senza orario e senza nessuno dentro si aspetta; chi aspetta non riceve nulla.
+    let mut gina = knock(&s, "Gina", &code).await;
+    assert_eq!(gina.answer().await, "aspetta");
+    gina.ask(Ask::Join { share: 1 }).await;
+    let k = bruno.knocks(1).await.remove(0);
+    assert_eq!((k.name.as_str(), &k.group), ("Gina", &room.id));
+    anna.knocks(1).await;
+    assert!(timeout(Duration::from_millis(300), gina.hear(Some)).await.is_err(), "ha ricevuto qualcosa");
+    bruno.ask(Ask::Admit { knock: k.id, yes: true }).await;
+    assert_eq!(gina.answer().await, "dentro");
+    anna.knocks(0).await;
+
+    // Con qualcuno dentro si entra da soli.
+    let call = call(&mut anna, Some(room.id.clone())).await;
+    let mut ugo = knock(&s, "Ugo", &code).await;
+    assert_eq!(ugo.answer().await, "dentro");
+    let people = anna
+        .hear(|t| match t {
+            Tell::Calls { calls } => calls.into_iter().find(|c| c.id == call && c.people.len() == 3),
+            _ => None,
+        })
+        .await;
+    assert!(!people.ring, "una room non squilla");
+    let ugo_id = people.people.iter().find(|p| p.name.starts_with("Ugo")).unwrap().person;
+
+    // Chi viene mandato via non rientra, chi cade sì.
+    bruno.ask(Ask::Oust { person: ugo_id }).await;
+    while let Some(Ok(_)) = timeout(Duration::from_secs(5), ugo.ws.next()).await.expect("è ancora dentro") {}
+    assert!(knock(&s, "Ugo", &code).await.answer().await.contains("fatto uscire"));
+
+    // Solo chi la gestisce si occupa degli ospiti, e accetta uno per uno.
+    room.members = vec![anna.tag.clone(), bruno.tag.clone()];
+    room.door = Some(Door { own: true, ask: true, code: code.clone(), ..Door::default() });
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    bruno.office(|o| o.groups[0].door.as_ref().unwrap().code.is_empty()).await;
+    let mut ivo = knock(&s, "Ivo", &code).await;
+    assert_eq!(ivo.answer().await, "aspetta");
+    let k = anna.knocks(1).await.remove(0);
+    bruno.ask(Ask::Admit { knock: k.id, yes: true }).await;
+    anna.ask(Ask::Admit { knock: k.id, yes: false }).await;
+    assert!(ivo.answer().await.contains("non ti hanno fatto entrare"));
+    drop(gina);
+    let mut gina = knock(&s, "Gina", &code).await;
+    assert_eq!(gina.answer().await, "dentro", "era già stata accettata");
+
+    // Un codice nuovo manda via tutti gli ospiti e spegne quello di prima.
+    room.door.as_mut().unwrap().code.clear();
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    while let Some(Ok(_)) = timeout(Duration::from_secs(5), gina.ws.next()).await.expect("è ancora dentro") {}
+    assert!(knock(&s, "Gina", &code).await.answer().await.contains("non vale"));
+
+    // Archiviata: non ci si scrive e non ci si entra, ma chi la gestisce la riapre.
+    room.door.as_mut().unwrap().closed = true;
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    let o = anna.office(|o| o.groups[0].door.as_ref().unwrap().closed).await;
+    let code = o.groups[0].door.clone().unwrap().code;
+    assert!(knock(&s, "Gina", &code).await.answer().await.contains("archiviata"));
+    assert!(bruno.say("m1", &room.id, Body::text("ciao")).await.unwrap_err().contains("archiviata"));
+    room.door = Some(Door { code, ..Door::default() });
+    anna.ask(Ask::Group { group: room.clone() }).await;
+    anna.office(|o| !o.groups[0].door.as_ref().unwrap().closed).await;
+    bruno.say("m2", &room.id, Body::text("ciao")).await.unwrap();
+}
+
+#[tokio::test]
+async fn durante_l_evento_gli_ospiti_entrano_da_soli() {
+    let s = server(Config { guests: true, ..Config::default() }).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let event = Door { start: soon() - 60, minutes: 30, ..Door::default() };
+    let room = anna.create(Some(event.clone()), Vec::new()).await;
+    let code = room.door.unwrap().code;
+    let mut gina = knock(&s, "Gina", &code).await;
+    assert_eq!(gina.answer().await, "dentro");
+    // Resta anche se chi ha un account esce.
+    let c = call(&mut anna, Some(room.id.clone())).await;
+    anna.ask(Ask::Leave { share: c }).await;
+    assert_eq!(knock(&s, "Ugo", &code).await.answer().await, "dentro");
+    // Una settimana dopo no.
+    let late = Door { start: soon() + 7 * 86_400, code: code.clone(), ..event };
+    let group = Group { id: room.id, name: "Lancio".into(), door: Some(late), ..Group::default() };
+    anna.ask(Ask::Group { group }).await;
+    anna.office(|o| o.groups[0].door.as_ref().unwrap().start > soon()).await;
+    assert_eq!(knock(&s, "Ivo", &code).await.answer().await, "aspetta");
+}
+
+#[tokio::test]
+async fn chi_trasmette_in_una_room_lo_vede_solo_chi_c_e() {
+    let s = server(Config::default()).await;
+    let mut anna = One::enter(&s, "anna", true).await;
+    let mut bruno = One::enter(&s, "bruno", true).await;
+    let mut carla = One::enter(&s, "carla", true).await;
+    // Senza ospiti sul server niente room temporanee.
+    anna.ask(Ask::Group { group: Group { name: "X".into(), door: Some(Door::default()), ..Group::default() } }).await;
+    assert!(anna.notice().await.contains("non accetta ospiti"));
+    let room = anna.create(None, vec![bruno.tag.clone()]).await;
+    let ask = |g: &str| Ask::Share { title: "Codice".into(), only: vec![], group: Some(g.into()) };
+    carla.ask(ask(&room.id)).await;
+    let no = carla.hear(|t| if let Tell::Refused { message } = t { Some(message) } else { None }).await;
+    assert!(no.contains("non c'è"));
+    anna.ask(ask(&room.id)).await;
+    let (name, pin, key) =
+        anna.hear(|t| if let Tell::Granted { room, pin, key, .. } = t { Some((room, pin, key)) } else { None }).await;
+    let addr = format!("http://{}", s.addr);
+    let _video = relay::client::connect(&addr, video::proto::Role::Publisher, &name, &pin, &key).await.unwrap();
+    let live = |t| match t {
+        Tell::Shares { shares } if !shares.is_empty() => Some(shares),
+        _ => None,
+    };
+    assert_eq!(bruno.hear(live).await[0].group.as_ref(), Some(&room.id));
+    let quiet = async {
+        carla.ask(Ask::Status { status: Status::Busy, note: String::new() }).await;
+        carla.hear(live).await
+    };
+    assert!(timeout(Duration::from_millis(500), quiet).await.is_err(), "vede una room non sua");
+    // Chi esce dalla room smette di vederlo.
+    bruno.ask(Ask::Quit { group: room.id.clone() }).await;
+    bruno.hear(|t| matches!(t, Tell::Shares { shares } if shares.is_empty()).then_some(())).await;
 }

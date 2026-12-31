@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::oneshot;
 use tokio::time::{interval, interval_at, timeout};
 use video::admin::Act;
 use video::board::{Board, Op};
@@ -46,10 +47,16 @@ const MAX_CUT: usize = 200;
 const MAX_HANDS: usize = 8;
 /// Una chiamata vuota resta aperta un po': chi è caduto la ritrova.
 const EMPTY: Duration = Duration::from_secs(60);
+const WRONG: &str = "questo link non vale più";
 const DAY: u64 = 24 * 3600;
 /// Chi entra dal link di una riunione. Quelli veri sono solo cifre e lettere fino alla f.
 const GUEST: &str = "ospite-";
 const MAX_GUESTS: usize = 200;
+/// Quanti aspettano di entrare nella stessa room, e per quanto.
+const MAX_KNOCKS: usize = 30;
+const PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// Una chiamata aperta da un ospite fuori orario, se nessuno del team arriva.
+const LONELY: Duration = Duration::from_secs(15 * 60);
 const MAX_MEETINGS: usize = 300;
 const MAX_EMAILS: usize = 50;
 const MAX_GROUPS: usize = 500;
@@ -218,6 +225,19 @@ struct Live {
     share: Share,
 }
 
+/// Un ospite fermo alla porta. Non ha ancora una sessione: non riceve e non può chiedere nulla.
+struct Waiter {
+    org: String,
+    knock: Knock,
+    open: oneshot::Sender<bool>,
+}
+
+/// Cosa succede a chi si presenta come ospite.
+enum Way {
+    In(u64),
+    Wait(u32, (String, String), oneshot::Receiver<bool>),
+}
+
 #[derive(Default)]
 struct Inner {
     next: u64,
@@ -231,6 +251,9 @@ struct Inner {
     later: Vec<Pending>,
     rules: Rules,
     due: HashMap<(String, String), Due>,
+    knocks: Vec<Waiter>,
+    /// Room e dispositivi degli ospiti accettati (vero) o mandati via, finché dura la chiamata.
+    met: HashMap<(String, String), bool>,
     minute: Duration,
     /// Il server sa gestire le persone.
     desk: bool,
@@ -313,7 +336,13 @@ fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().into()
 }
 
-/// La riunione in cui è ospite.
+/// Dieci lettere: indovinarlo a caso non è pratico, e i tentativi sono contati.
+fn new_code() -> String {
+    let c: String = (0..10).map(|_| rand::random_range(b'a'..=b'z') as char).collect();
+    room_code(&c).unwrap()
+}
+
+/// La riunione o la room in cui è ospite.
 fn guest_of(tag: &str) -> Option<&str> {
     tag.strip_prefix(GUEST)?.split('-').next()
 }
@@ -446,6 +475,143 @@ impl Inner {
     fn dismiss(&mut self, meeting: &str) {
         self.sessions.retain(|_, s| guest_of(&s.me.tag) != Some(meeting));
         self.tickets.retain(|_, t| guest_of(&t.me.tag) != Some(meeting));
+        self.met.retain(|(m, _), _| m != meeting);
+    }
+
+    /// La room con questo codice.
+    fn door(&self, code: &str) -> Option<&Circle> {
+        let code = room_code(code)?;
+        let right = |d: &Door| crate::room::same(&d.code, &code);
+        self.circles.iter().find(|c| c.group.door.as_ref().is_some_and(right))
+    }
+
+    /// La room serve ancora. Dice di no se è archiviata.
+    fn touch(&mut self, org: &str, id: &str) -> Result<(), String> {
+        let c = self.circles.iter_mut().find(|c| c.org == org && c.group.id == id);
+        let Some(d) = c.and_then(|c| c.group.door.as_mut()) else { return Ok(()) };
+        if d.closed {
+            return Err("questa room è archiviata: può riaprirla chi la gestisce".into());
+        }
+        let today = now() / 1000;
+        if d.used + DAY < today {
+            d.used = today;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Gli ospiti possono restare anche da soli: è l'ora dell'evento.
+    fn hosted(&self, l: &Live) -> bool {
+        let Some(m) = l.meeting.as_deref().filter(|m| is_group(m)) else { return false };
+        let c = self.circles.iter().find(|c| c.group.id == m);
+        c.and_then(|c| c.group.door.as_ref()).is_some_and(|d| d.on(now() / 1000))
+    }
+
+    fn staffed(&self, main: u32) -> bool {
+        let all: Vec<u32> = self.family(main).map(|l| l.share.id).collect();
+        let staff = self.sessions.values().filter(|s| guest_of(&s.me.tag).is_none());
+        staff.into_iter().any(|s| all.iter().any(|c| s.joined.contains_key(c)))
+    }
+
+    fn call_of(&self, meeting: &str) -> Option<&Live> {
+        self.shares.values().find(|l| l.call && l.of.is_none() && l.meeting.as_deref() == Some(meeting))
+    }
+
+    /// Entra tra i membri di una room col suo codice.
+    fn enter_room(&mut self, id: u64, code: &str) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.chat.is_some()) else { return };
+        let (org, me) = (s.org.clone(), s.me.tag.clone());
+        let Some(group) = self.door(code).filter(|c| c.org == org).map(|c| c.group.id.clone()) else {
+            return self.notice(id, "questo codice non vale più");
+        };
+        if let Err(e) = self.touch(&org, &group) {
+            return self.notice(id, &e);
+        }
+        let c = self.circles.iter_mut().find(|c| c.group.id == group).unwrap();
+        if !c.group.has(&me) {
+            if c.group.members.len() >= MAX_MEMBERS {
+                return self.notice(id, "questa room è piena");
+            }
+            c.group.members.push(me.clone());
+            c.group.members.sort();
+            c.since.insert(me, now());
+            self.align(&group);
+            self.dirty = true;
+            self.refresh();
+        }
+        self.send(id, &Tell::Room { group });
+    }
+
+    /// Chiamata e trasmissioni di una room le vede chi c'è adesso.
+    fn align(&mut self, group: &str) {
+        let members = self.circles.iter().find(|c| c.group.id == group).map(|c| c.group.members.clone());
+        match members {
+            Some(m) => {
+                let all = self.shares.values_mut().filter(|l| l.meeting.as_deref() == Some(group));
+                all.for_each(|l| l.only.clone_from(&m));
+            }
+            None => self.close_room(group),
+        }
+    }
+
+    fn close_room(&mut self, group: &str) {
+        self.call_of(group).map(|l| l.share.id).into_iter().for_each(|c| self.hang_up(c));
+        self.shares.retain(|_, l| l.meeting.as_deref() != Some(group));
+        self.dismiss(group);
+        self.knocks.retain(|w| w.knock.group != group);
+    }
+
+    fn hosts(&self, id: u64, group: &str) -> bool {
+        let Some(s) = self.sessions.get(&id) else { return false };
+        self.circle(&s.org, &s.me.tag, group).is_some_and(|c| c.group.hosts(&s.me.tag))
+    }
+
+    fn admit(&mut self, id: u64, knock: u32, yes: bool) {
+        let Some(at) = self.knocks.iter().position(|w| w.knock.id == knock) else { return };
+        if self.hosts(id, &self.knocks[at].knock.group) {
+            let _ = self.knocks.remove(at).open.send(yes);
+            self.refresh();
+        }
+    }
+
+    fn oust(&mut self, id: u64, person: u32) {
+        let Some(org) = self.sessions.get(&id).map(|s| s.org.clone()) else { return };
+        let all = self.sessions.iter().filter(|(_, s)| s.org == org && s.me.id == person);
+        let found = all.filter_map(|(n, s)| Some((*n, guest_of(&s.me.tag)?.to_string(), s.device.clone())));
+        for (n, room, device) in found.collect::<Vec<_>>() {
+            if self.hosts(id, &room) {
+                self.met.insert((room, device), false);
+                self.tickets.retain(|_, t| t.org != org || t.me.id != person);
+                self.forget(n);
+                self.refresh();
+            }
+        }
+    }
+
+    /// Archivia le room finite o dimenticate, e chiude le chiamate dove sono rimasti solo ospiti.
+    fn tidy(&mut self, now: u64) {
+        let left = |l: &&Live| {
+            l.call && l.of.is_none() && l.meeting.as_deref().is_some_and(is_group) && l.since.elapsed() > LONELY
+        };
+        let alone = self.shares.values().filter(left).filter(|l| !self.hosted(l) && !self.staffed(l.share.id));
+        for c in alone.map(|l| l.share.id).collect::<Vec<_>>() {
+            self.hang_up(c);
+        }
+        let busy: HashSet<String> = self.shares.values().filter_map(|l| l.meeting.clone()).collect();
+        let mut over = Vec::new();
+        for g in self.circles.iter_mut().map(|c| &mut c.group).filter(|g| !busy.contains(&g.id)) {
+            let Some(d) = g.door.as_mut().filter(|d| !d.closed) else { continue };
+            let year = now.max(d.used) - d.used > 365 * DAY && (d.start == 0 || d.end() < now);
+            if year || d.once && d.start != 0 && d.end() + 600 < now {
+                d.closed = true;
+                over.push(g.id.clone());
+            }
+        }
+        if !over.is_empty() {
+            over.iter().for_each(|g| self.close_room(g));
+            self.dirty = true;
+            self.refresh();
+        }
     }
 
     /// Dà un posto a un dispositivo. Il primo di una persona usa il numero della persona: così lo capiscono anche le
@@ -510,6 +676,7 @@ impl Inner {
         let mut moves = Vec::new();
         for (n, people) in rooms.into_iter().enumerate() {
             let number = self.number();
+            let group = self.shares[&call].share.group.clone();
             let l = Live {
                 of: Some(call),
                 ..Live::call(
@@ -526,6 +693,7 @@ impl Inner {
                         pin: secret(),
                         guests: Vec::new(),
                         control: Vec::new(),
+                        group,
                     },
                 )
             };
@@ -565,9 +733,7 @@ impl Inner {
     fn if_empty(&mut self, call: u32) {
         let Some(l) = self.shares.get(&call).filter(|l| l.call) else { return };
         let main = l.of.unwrap_or(call);
-        let all: Vec<u32> = self.family(main).map(|l| l.share.id).collect();
-        let staff = |s: &&Session| guest_of(&s.me.tag).is_none();
-        if !self.sessions.values().filter(staff).any(|s| all.iter().any(|c| s.joined.contains_key(c))) {
+        if !self.staffed(main) && !self.hosted(l) {
             self.hang_up(main);
         }
     }
@@ -577,8 +743,20 @@ impl Inner {
         let (org, me, device, ticket) = (s.org.clone(), s.me.clone(), s.device.clone(), s.ticket.clone());
         let (title, only) = match &meeting {
             None => (clean(&title, 120), only),
+            Some(m) if is_group(m) => {
+                let inside = |c: &&Circle| guest_of(&me.tag) == Some(m) || c.group.has(&me.tag);
+                let c = self.circles.iter().find(|c| c.org == org && c.group.id == *m).filter(inside);
+                let Some((name, members)) = c.map(|c| (c.group.name.clone(), c.group.members.clone())) else {
+                    return self.send(id, &Tell::Refused { message: "questa room non c'è più".into() });
+                };
+                if let Err(message) = self.touch(&org, m) {
+                    return self.send(id, &Tell::Refused { message });
+                }
+                (name, members)
+            }
             Some(m) => {
-                let Some(p) = self.meetings.iter().find(|p| p.meeting.id == *m && p.visible(&org, &me.tag)) else {
+                let inside = |p: &&Planned| guest_of(&me.tag) == Some(m) || p.visible(&org, &me.tag);
+                let Some(p) = self.meetings.iter().filter(|p| p.meeting.id == *m).find(inside) else {
                     return self.send(id, &Tell::Refused { message: "questa riunione non c'è più".into() });
                 };
                 let mut only = p.meeting.invited.clone();
@@ -605,6 +783,7 @@ impl Inner {
                     pin: secret(),
                     guests: Vec::new(),
                     control: Vec::new(),
+                    group: meeting.clone().filter(|m| is_group(m)),
                 };
                 let live = Live::call(org, device, ticket, only, meeting, share);
                 self.shares.insert(number, live);
@@ -682,7 +861,10 @@ impl Inner {
         let Some(mine) = homes.get(&(s.org.as_str(), s.me.tag.as_str())) else { return Office::default() };
         let me = s.me.tag.as_str();
         let circles = self.circles.iter().filter(|c| c.org == s.org && c.group.has(me));
-        let groups: Vec<Group> = circles.map(|c| c.group.clone()).collect();
+        let mut groups: Vec<Group> = circles.map(|c| c.group.clone()).collect();
+        for g in groups.iter_mut().filter(|g| !g.hosts(me)) {
+            g.door.iter_mut().for_each(|d| d.code.clear());
+        }
         let (mut kept, mut sealed) = (Vec::new(), Vec::new());
         let mut look = |to: &str, readers: &[&Home]| {
             if self.kept(me, to, readers) {
@@ -835,41 +1017,103 @@ impl Inner {
         let (org, me) = (s.org.clone(), s.me.tag.clone());
         let name = clean(&g.name, 60);
         if name.is_empty() {
-            return self.notice(id, "scrivi un nome per il gruppo");
+            return self.notice(id, "scrivi un nome per la room");
         }
         let known = |t: &String| self.homes.iter().any(|h| h.org == org && h.tag == *t);
         let mut members: Vec<String> = g.members.into_iter().filter(known).collect();
-        if !members.is_empty() {
+        if g.door.is_some() && !self.rules.guests {
+            return self.notice(id, "questo server non accetta ospiti senza account");
+        }
+        let year = 366 * DAY;
+        if g.door.as_ref().is_some_and(|d| d.start > now() / 1000 + 3 * year || d.minutes > 31 * 24 * 60) {
+            return self.notice(id, "giorno o durata non vanno bene");
+        }
+        if !members.is_empty() || g.door.is_some() {
             members.push(me.clone());
             members.sort();
             members.dedup();
         }
         if members.len() > MAX_MEMBERS {
-            return self.notice(id, "troppe persone per un gruppo: crea un canale aperto a tutti");
+            return self.notice(id, "troppe persone per una room: creane una aperta a tutti");
         }
         let at = now();
         if g.id.is_empty() {
             if self.circles.iter().filter(|c| c.org == org).count() >= MAX_GROUPS {
-                return self.notice(id, "ci sono già troppi gruppi");
+                return self.notice(id, "ci sono già troppe room");
             }
             let since = members.iter().map(|m| (m.clone(), at)).collect();
-            let group = Group { id: format!("g{}", secret()), name, by: me, members };
+            let door = g.door.map(|d| Door { code: new_code(), closed: false, used: at / 1000, ..d });
+            let group = Group { id: format!("g{}", secret()), name, by: me, members, door };
+            let new = Tell::Room { group: group.id.clone() };
             self.circles.push(Circle { org, group, since });
+            self.dirty = true;
+            self.refresh();
+            return self.send(id, &new);
         } else {
             let mine = |c: &&mut Circle| c.org == org && c.group.id == g.id && c.group.by == me;
             let Some(c) = self.circles.iter_mut().find(mine) else {
-                return self.notice(id, "può cambiarlo solo chi lo ha creato");
+                return self.notice(id, "può cambiarla solo chi l'ha creata");
             };
             // Un canale aperto non diventa segreto, né il contrario: chi ha già letto ha letto.
             if c.group.members.is_empty() != members.is_empty() {
-                return self.notice(id, "un canale resta aperto e un gruppo resta chiuso: creane uno nuovo");
+                return self.notice(id, "una room aperta a tutti resta così, e una chiusa anche: creane una nuova");
             }
+            if c.group.door.is_some() != g.door.is_some() {
+                return self
+                    .notice(id, "una room fissa resta fissa, e una temporanea resta temporanea: creane una nuova");
+            }
+            let mut out = false;
+            c.group.door = c.group.door.take().zip(g.door).map(|(old, new)| {
+                // Senza codice se ne chiede uno nuovo: quello di prima non vale più.
+                let code = if new.code.is_empty() { new_code() } else { old.code.clone() };
+                out = new.closed || code != old.code;
+                let back = old.closed && !new.closed;
+                let used = if back { at / 1000 } else { old.used };
+                Door { code, used, once: new.once && !(back && new.end() < at / 1000), ..new }
+            });
             c.since.retain(|t, _| members.contains(t));
             members.iter().for_each(|m| _ = c.since.entry(m.clone()).or_insert(at));
             (c.group.name, c.group.members) = (name, members);
+            if out {
+                self.close_room(&g.id);
+            }
+            self.align(&g.id);
         }
         self.dirty = true;
         self.refresh();
+    }
+
+    /// Chi non c'è più esce dai gruppi; quelli che gestiva passano a chi amministra, o al primo entrato.
+    fn inherit(&mut self, org: &str, gone: &str, admin: Option<&str>) {
+        let at = now();
+        for c in self.circles.iter_mut().filter(|c| c.org == org) {
+            let g = &mut c.group;
+            let open = g.members.is_empty();
+            g.members.retain(|m| m != gone);
+            c.since.remove(gone);
+            if g.by == gone {
+                let first = || c.since.iter().min_by_key(|(t, at)| (**at, (*t).clone())).map(|(t, _)| t.clone());
+                g.by = admin.map(String::from).or_else(first).unwrap_or_default();
+                if !open && !g.by.is_empty() && !g.members.contains(&g.by) {
+                    g.members.push(g.by.clone());
+                    c.since.insert(g.by.clone(), at);
+                }
+            }
+            if !open && g.members.is_empty() {
+                // Vuoto diventerebbe aperto a tutti.
+                g.id.clear();
+            }
+        }
+        self.circles.retain(|c| !c.group.id.is_empty());
+    }
+
+    fn room_for(&self, meeting: &str) -> Result<(), (String, bool)> {
+        let n = self.sessions.values().filter(|s| guest_of(&s.me.tag) == Some(meeting)).count();
+        if n < MAX_GUESTS {
+            Ok(())
+        } else {
+            Err(("non c'è più posto per altri ospiti".into(), true))
+        }
     }
 
     fn quit(&mut self, id: u64, group: &str) {
@@ -885,6 +1129,7 @@ impl Inner {
             g.group.members.retain(|m| *m != me);
             g.since.remove(&me);
         }
+        self.align(group);
         self.dirty = true;
         self.refresh();
     }
@@ -1109,6 +1354,9 @@ impl Inner {
                 out.push(json(&Tell::Calls { calls }));
             }
             if s.chat.is_some() {
+                let mine = |w: &&Waiter| w.org == s.org && self.hosts(*id, &w.knock.group);
+                let list = self.knocks.iter().filter(mine).map(|w| w.knock.clone()).collect();
+                out.push(json(&Tell::Knocks { list }));
                 let mine = self.meetings.iter().filter(|p| p.visible(&s.org, &s.me.tag));
                 let mut meetings: Vec<Meeting> = mine.map(|p| p.meeting.clone()).collect();
                 meetings.sort_by_key(|m| (m.start, m.id.clone()));
@@ -1212,7 +1460,7 @@ impl Inner {
             Ask::Hello { .. } => {}
             Ask::Rename { device, name } => self.rename(id, &device, &name),
             Ask::Unplug { device } => self.unplug(id, &device),
-            Ask::Share { title, only } => {
+            Ask::Share { title, only, group } => {
                 self.shares.retain(|_, l| l.live || l.since.elapsed() < GRANT);
                 let mine = self.shares.values().filter(|l| !l.call && l.org == s.org && l.share.by.id == me.id).count();
                 if mine >= MAX_SHARES {
@@ -1223,7 +1471,12 @@ impl Inner {
                 let number = self.number();
                 // Chi è in chiamata mostra lo schermo a chi è in chiamata.
                 let within = s.joined.keys().find_map(|j| self.shares.get(j).filter(|l| l.call));
+                let room = group.as_ref().map(|g| self.circle(&org, &me.tag, g).map(|c| c.group.members.clone()));
+                if let Some(None) = room {
+                    return self.send(id, &Tell::Refused { message: "questa room non c'è più".into() });
+                }
                 let (within, meeting, only) = match within {
+                    _ if group.is_some() => (None, group, room.flatten().unwrap_or_default()),
                     Some(l) => (Some(l.share.id), l.meeting.clone(), l.only.clone()),
                     None => (None, None, only),
                 };
@@ -1235,7 +1488,11 @@ impl Inner {
                     pin: secret(),
                     guests: Vec::new(),
                     control: Vec::new(),
+                    group: meeting.clone().filter(|m| is_group(m)),
                 };
+                if let Err(message) = meeting.as_ref().map_or(Ok(()), |m| self.touch(&org, m)) {
+                    return self.send(id, &Tell::Refused { message });
+                }
                 let key = secret();
                 let reply = Tell::Granted {
                     share: share.id,
@@ -1330,6 +1587,16 @@ impl Inner {
             }
             Ask::Group { group } => self.group(id, group),
             Ask::Quit { group } => self.quit(id, &group),
+            Ask::Room { code } => self.enter_room(id, &code),
+            Ask::Admit { knock, yes } => self.admit(id, knock, yes),
+            Ask::Oust { person } => self.oust(id, person),
+            Ask::End { share }
+                if self.shares.get(&share).is_some_and(|l| l.org == s.org && !l.call && l.share.by.id == me.id) =>
+            {
+                for to in self.owners(share) {
+                    self.send(to, &Tell::Stop { share });
+                }
+            }
             Ask::Typing { to } => self.typing(id, &to),
             a @ (Ask::Prefer { .. } | Ask::Key { .. } | Ask::Status { .. } | Ask::Read { .. }) => self.mine(id, a),
             Ask::AskVoice { share, person } if joined(&share) => {
@@ -1569,7 +1836,7 @@ impl Team {
             with == EVERYONE || is_group(with) && !i.circles.iter().any(|c| c.group.id == with && c.group.by == me)
         };
         if shared {
-            return Err("può cancellarla solo chi ha creato il gruppo".into());
+            return Err("può cancellarla solo chi ha creato la room".into());
         }
         match &self.past {
             Some(p) => p.purge(&conv).await,
@@ -1695,9 +1962,12 @@ impl Team {
 
     fn letter(&self, i: &mut Inner, org: &str, own: &str, said: Said) -> Result<Letter, String> {
         let (me, to, body) = (said.from.tag.as_str(), said.to.as_str(), &said.body);
-        let gone = if is_group(to) { "questo gruppo non c'è più" } else { "questa persona non è nel team" };
-        let readers = i.readers(org, me, to).ok_or(gone)?;
+        let gone = if is_group(to) { "questa room non c'è più" } else { "questa persona non è nel team" };
         let quiet = matches!(body, Body::Seen { .. } | Body::Delete { .. } | Body::Pin { .. });
+        if !quiet {
+            i.touch(org, to)?;
+        }
+        let readers = i.readers(org, me, to).ok_or(gone)?;
         let locked = matches!(body, Body::Sealed(_));
         if locked && i.rules.seal == Rule::Off {
             return Err("questo server non accetta messaggi cifrati".into());
@@ -1854,30 +2124,65 @@ impl Team {
     }
 
     /// Fa entrare chi ha il link di una riunione già iniziata.
-    fn guest(&self, name: &str, meeting: &str, pin: &str, tx: Sender<Message>) -> Result<u64, (String, bool)> {
+    fn guest(
+        &self,
+        (name, device): (&str, &str),
+        meeting: &str,
+        pin: &str,
+        tx: Sender<Message>,
+    ) -> Result<Way, (String, bool)> {
         let name = clean(name, 40);
         if name.is_empty() {
             return Err(("scrivi il tuo nome".into(), false));
         }
-        let (org, call) = {
-            let i = self.inner.lock().unwrap();
+        let device = if device.is_empty() || device.len() > 64 { secret() } else { device.into() };
+        let (org, meeting) = {
+            let mut i = self.inner.lock().unwrap();
             if !i.rules.guests {
                 return Err(("questo server non accetta ospiti: serve un account".into(), false));
             }
-            let right = |p: &&Planned| {
-                p.meeting.id == meeting && p.meeting.link.as_ref().is_some_and(|k| crate::room::same(k, pin))
-            };
-            let Some(p) = i.meetings.iter().find(right) else {
-                return Err(("questo link non vale più".into(), false));
-            };
-            let call = i.shares.values().find(|l| l.call && l.of.is_none() && l.meeting.as_deref() == Some(meeting));
-            let Some(l) = call.filter(|l| i.family(l.share.id).any(|l| l.empty.is_none())) else {
-                return Err(("la riunione non è ancora iniziata".into(), true));
-            };
-            if i.sessions.values().filter(|s| guest_of(&s.me.tag) == Some(meeting)).count() >= MAX_GUESTS {
-                return Err(("la riunione è piena".into(), true));
+            if meeting.is_empty() {
+                let Some(c) = i.door(pin) else { return Err((WRONG.into(), false)) };
+                let (org, group) = (c.org.clone(), c.group.clone());
+                let d = group.door.unwrap();
+                let key = (group.id.clone(), device.clone());
+                if d.closed {
+                    return Err(("questa room è archiviata".into(), false));
+                }
+                let known = i.met.get(&key).copied();
+                if known == Some(false) {
+                    return Err(("ti hanno fatto uscire da questa room".into(), false));
+                }
+                i.room_for(&group.id)?;
+                let there = i.call_of(&group.id).is_some_and(|l| i.staffed(l.share.id));
+                let free = !d.ask && (d.on(now() / 1000) || d.start == 0 && there);
+                if !free && known.is_none() {
+                    if i.knocks.iter().filter(|w| w.knock.group == group.id).count() >= MAX_KNOCKS {
+                        return Err(("stanno già aspettando in troppi: riprova tra poco".into(), true));
+                    }
+                    let (open, answer) = oneshot::channel();
+                    let knock = Knock { id: rand::random(), group: group.id.clone(), name };
+                    let (n, room) = (knock.id, (group.name, group.id));
+                    i.knocks.push(Waiter { org, knock, open });
+                    i.refresh();
+                    return Ok(Way::Wait(n, room, answer));
+                }
+                (org, group.id)
+            } else {
+                let right = |p: &&Planned| {
+                    p.meeting.id == meeting && p.meeting.link.as_ref().is_some_and(|k| crate::room::same(k, pin))
+                };
+                let Some(p) = i.meetings.iter().find(right) else {
+                    return Err((WRONG.into(), false));
+                };
+                let call =
+                    i.shares.values().find(|l| l.call && l.of.is_none() && l.meeting.as_deref() == Some(meeting));
+                if !call.is_some_and(|l| i.family(l.share.id).any(|l| l.empty.is_none())) {
+                    return Err(("la riunione non è ancora iniziata".into(), true));
+                }
+                i.room_for(meeting)?;
+                (p.org.clone(), meeting.to_string())
             }
-            (p.org.clone(), l.share.id)
         };
         let sub = format!("{GUEST}{meeting}-{:08x}", rand::random::<u32>());
         let u = User {
@@ -1890,12 +2195,35 @@ impl Team {
             since: 0,
             rank: Rank::Member,
         };
-        let id = self.enter(u, Gadget { code: secret(), ..Gadget::default() }, Kind::Window, tx);
+        let id = self.enter(u, Gadget { code: device, ..Gadget::default() }, Kind::Window, tx);
+        self.inner.lock().unwrap().call(id, String::new(), Vec::new(), Some(meeting));
+        Ok(Way::In(id))
+    }
+
+    /// Aspetta che qualcuno faccia entrare l'ospite. None: se n'è andato, o la room si è chiusa.
+    async fn wait(
+        &self,
+        ws: &mut WebSocket,
+        n: u32,
+        room: String,
+        mut answer: oneshot::Receiver<bool>,
+    ) -> Option<bool> {
+        let _ = ws.send(text(&Tell::Waiting { room })).await;
+        let mut ping = interval(PING);
+        let end = tokio::time::sleep(PATIENCE);
+        tokio::pin!(end);
+        let yes = loop {
+            tokio::select! {
+                r = &mut answer => break r.ok(),
+                m = ws.recv() => if !matches!(m, Some(Ok(_))) { break None },
+                _ = ping.tick() => if ws.send(Message::Ping(Bytes::new())).await.is_err() { break None },
+                _ = &mut end => break Some(false),
+            }
+        };
         let mut i = self.inner.lock().unwrap();
-        i.enter_call(id, call);
-        i.send(id, &Tell::Called { share: call });
+        i.knocks.retain(|w| w.knock.id != n);
         i.refresh();
-        Ok(id)
+        yes
     }
 
     pub fn online(&self) -> usize {
@@ -1960,7 +2288,7 @@ impl Team {
     }
 
     /// Chi è stato disattivato o eliminato esce subito, senza aspettare il prossimo controllo.
-    fn changed(&self, c: Change) {
+    fn changed(&self, c: Change, by: (&str, &str)) {
         let mut i = self.inner.lock().unwrap();
         let gone = match &c {
             Change::Out { org, sub, .. } => (org, Some(tag(org, sub))),
@@ -1981,6 +2309,9 @@ impl Team {
         if !matches!(c, Change::Out { forever: false, .. }) {
             i.homes.retain(|h| !hit(&h.org, &h.tag));
             i.later.retain(|l| !hit(&l.org, &l.said.from.tag));
+            if let Some(t) = &gone.1 {
+                i.inherit(gone.0, t, (by.0 == gone.0).then_some(by.1));
+            }
         }
         if gone.1.is_none() {
             i.circles.retain(|c| c.org != *gone.0);
@@ -2003,7 +2334,7 @@ impl Team {
         let (message, ok) = match admin.act(&me, act).await {
             Ok((m, change)) => {
                 if let Some(c) = change {
-                    self.changed(c);
+                    self.changed(c, (&me.org, &tag(&me.org, &me.sub)));
                 }
                 (m, true)
             }
@@ -2129,6 +2460,7 @@ struct Access {
 }
 
 pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pass: Pass) {
+    let mut pass = Some(pass);
     let hello = match timeout(Duration::from_secs(5), ws.recv()).await {
         Ok(Some(Ok(Message::Text(t)))) => parse(&t),
         _ => return,
@@ -2159,13 +2491,36 @@ pub async fn run(team: Arc<Team>, verifier: Arc<Verifier>, mut ws: WebSocket, pa
             let gadget = Gadget { code: device, name, web };
             (team.enter(User { expires: access.expires, ..user }, gadget, kind, tx), Some(access))
         }
-        Ok(Ask::Guest { version, level: _, name, meeting, pin }) => {
+        Ok(Ask::Guest { version, level: _, name, meeting, pin, device }) => {
             if let Some(m) = differs(version) {
                 return refuse(ws, m.into(), false).await;
             }
-            match team.guest(&name, &meeting, &pin, tx) {
-                Ok(id) => (id, None),
-                Err((m, again)) => return refuse(ws, m, again).await,
+            if pass.as_ref().is_some_and(Pass::locked) {
+                return refuse(ws, "troppi tentativi: aspetta un minuto".into(), true).await;
+            }
+            let device = if device.is_empty() { secret() } else { device };
+            let mut way = team.guest((&name, &device), &meeting, &pin, tx.clone());
+            if let Ok(Way::Wait(n, room, answer)) = way {
+                // Alla porta non conta più tra chi non si è presentato: ne aspettano pochi per room.
+                drop(pass.take());
+                let Some(yes) = team.wait(&mut ws, n, room.0, answer).await else { return };
+                if !yes {
+                    return refuse(ws, "non ti hanno fatto entrare".into(), false).await;
+                }
+                team.inner.lock().unwrap().met.insert((room.1, device.clone()), true);
+                way = team.guest((&name, &device), &meeting, &pin, tx.clone());
+            }
+            // Ne resta una sola copia, nella sessione: chi viene mandato via si scollega subito.
+            drop(tx);
+            match way {
+                Ok(Way::In(id)) => (id, None),
+                Ok(Way::Wait(..)) => return,
+                Err((m, again)) => {
+                    if let Some(p) = pass.filter(|_| m == WRONG) {
+                        p.failed();
+                    }
+                    return refuse(ws, m, again).await;
+                }
             }
         }
         _ => return refuse(ws, "primo messaggio non valido".into(), false).await,
@@ -2365,7 +2720,9 @@ pub async fn chores(team: Arc<Team>) {
         }
         n += 1;
         if n.is_multiple_of(30) {
-            team.inner.lock().unwrap().advance(now() / 1000);
+            let mut i = team.inner.lock().unwrap();
+            i.advance(now() / 1000);
+            i.tidy(now() / 1000);
         }
         for (org, l) in team.ripe() {
             let said = l.said.clone();
@@ -2450,6 +2807,51 @@ fn planned(team: &Arc<Team>, id: u64, m: Meeting, cancel: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn room(id: &str, by: &str, members: &[&str], door: Option<Door>) -> Circle {
+        let members: Vec<String> = members.iter().map(|m| m.to_string()).collect();
+        let since = members.iter().zip(1..).map(|(m, n)| (m.clone(), n)).collect();
+        let group = Group { id: id.into(), name: id.into(), by: by.into(), members, door };
+        Circle { org: "o".into(), group, since }
+    }
+
+    #[test]
+    fn le_room_si_archiviano_da_sole() {
+        let door = |start, minutes, once, used| Some(Door { start, minutes, once, used, ..Door::default() });
+        let circles = vec![
+            room("fissa", "a", &["a"], None),
+            room("usata", "a", &["a"], door(0, 0, false, 100 * DAY)),
+            room("dimenticata", "a", &["a"], door(0, 0, false, 0)),
+            room("futura", "a", &["a"], door(500 * DAY, 60, false, 0)),
+            room("finita", "a", &["a"], door(300 * DAY, 60, true, 299 * DAY)),
+            room("riapribile", "a", &["a"], door(300 * DAY, 60, false, 299 * DAY)),
+        ];
+        let mut i = Inner { circles, ..Inner::default() };
+        i.tidy(400 * DAY);
+        let closed = i.circles.iter().filter(|c| c.group.door.as_ref().is_some_and(|d| d.closed));
+        let closed: Vec<&str> = closed.map(|c| c.group.id.as_str()).collect();
+        assert_eq!(closed, ["dimenticata", "finita"]);
+        assert!(i.dirty && i.touch("o", "finita").is_err() && i.touch("o", "usata").is_ok());
+    }
+
+    #[test]
+    fn i_gruppi_di_chi_non_c_e_piu_passano_a_un_altro() {
+        let circles = vec![
+            room("suo", "via", &["via", "b", "c"], None),
+            room("solo suo", "via", &["via"], None),
+            room("aperto", "via", &[], None),
+            room("di altri", "b", &["b", "via"], None),
+        ];
+        let mut i = Inner { circles, ..Inner::default() };
+        let mut other = Inner { circles: i.circles.clone(), ..Inner::default() };
+        i.inherit("o", "via", Some("capo"));
+        let see = |i: &Inner| -> Vec<String> {
+            i.circles.iter().map(|c| format!("{} {} {}", c.group.id, c.group.by, c.group.members.join("+"))).collect()
+        };
+        assert_eq!(see(&i), ["suo capo b+c+capo", "solo suo capo capo", "aperto capo ", "di altri b b"]);
+        other.inherit("o", "via", None);
+        assert_eq!(see(&other), ["suo b b+c", "aperto  ", "di altri b b"], "vuoto non diventa aperto a tutti");
+    }
 
     #[test]
     fn le_nove_restano_le_nove() {

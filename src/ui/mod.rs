@@ -10,6 +10,7 @@ mod nav;
 mod people;
 mod picture;
 mod record;
+mod room;
 mod saved;
 mod setup;
 mod shortcuts;
@@ -101,6 +102,10 @@ pub struct App {
     squad: team::Squad,
     wall: wall::Wall,
     record: record::Panel,
+    /// Schermi annunciati e non ancora aperti.
+    offers: Vec<room::Offer>,
+    /// Si deve trasmettere come l'ultima volta, appena si può.
+    recast: Option<Instant>,
     talk: talk::Talk,
     /// Le chat com'erano negli altri server, per ritrovarle tornandoci.
     talks: std::collections::HashMap<String, talk::Talk>,
@@ -140,7 +145,8 @@ impl App {
         let bell = waker.bell.clone();
         cx.spawn_in(w, async move |app, cx| loop {
             // Ogni tanto si guarda anche se non succede niente: per avvisare delle riunioni.
-            let pause = app.update(cx, |a, _| if a.squad.asking() { 1 } else { 20 }).unwrap_or(20);
+            let pause =
+                app.update(cx, |a, _| if a.squad.asking() || a.recast.is_some() { 1 } else { 20 }).unwrap_or(20);
             let timer = cx.background_executor().timer(Duration::from_secs(pause));
             futures_util::future::select(Box::pin(bell.notified()), timer).await;
             let alive = app.update_in(cx, |a, w, cx| {
@@ -194,6 +200,8 @@ impl App {
             squad: team::Squad::new(prefs, waker.all()),
             wall: Default::default(),
             record: Default::default(),
+            offers: Vec::new(),
+            recast: None,
             talk: Default::default(),
             talks: Default::default(),
             agenda: Default::default(),
@@ -220,6 +228,45 @@ impl App {
     /// Avviata dall'agente per guardare uno schermo del team.
     pub fn watch_team(&mut self, rooms: Vec<String>, seen: Vec<String>) {
         self.squad.open(rooms, seen);
+    }
+
+    /// Avviata da «Trasmetti» nell'icona.
+    pub fn cast_again(&mut self) {
+        self.tab = Tab::Cast;
+        self.recast = self.settings.last.is_some().then(Instant::now);
+        // Senza aspettare il prossimo giro, che può essere tra venti secondi.
+        self.waker.all()();
+    }
+
+    /// Stesso schermo e stesse persone dell'ultima volta. Se qualcosa manca si sceglie a mano.
+    fn recast(&mut self) {
+        let (Some(since), Some(last)) = (self.recast, self.settings.last.clone()) else { return };
+        if self.squad.prefs.sites().any(|s| s.server == last.server) {
+            self.go_to(&last.server);
+        }
+        let s = self.with(|l| l.state()).unwrap_or_default();
+        let room = last.room.as_ref().is_none_or(|r| s.office.groups.iter().any(|g| g.id == *r));
+        // La trasmissione di prima può essere ancora in chiusura: chiedere adesso andrebbe perso.
+        let free = matches!(self.page, Page::Home);
+        // Se quello schermo è già in elenco non serve aspettare la nuova ricerca, che su certi computer è lenta.
+        let found = self.scan.is_none() || self.choices.iter().any(|c| c.label == last.screen);
+        let ready = free && found && self.squad.online() && s.listed && room;
+        if !ready && since.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        self.recast = None;
+        let screen = self.choices.iter().position(|c| c.label == last.screen);
+        let why = match screen {
+            _ if self.squad.prefs.site.server != last.server || !self.squad.online() => "Non sei collegato al server.",
+            _ if !room => "La room dell'ultima volta non c'è più.",
+            None => "Lo schermo dell'ultima volta non c'è.",
+            Some(at) => {
+                (self.choice, self.settings.team) = (at, true);
+                (self.squad.room, self.squad.only) = (last.room, last.only);
+                return self.start_cast();
+            }
+        };
+        self.notice = Some(format!("{why} Scegli tu cosa mostrare e a chi."));
     }
 
     /// Il team, se si è entrati.
@@ -318,6 +365,14 @@ impl App {
         let Some(choice) = self.choices.get(self.choice) else { return };
         if self.to_team() {
             self.notice = None;
+            if self.live(|l| l.calling()) != Some(true) {
+                self.settings.last = Some(saved::Last {
+                    screen: choice.label.clone(),
+                    server: self.squad.prefs.site.server.clone(),
+                    room: self.squad.room.clone(),
+                    only: self.squad.only.clone(),
+                });
+            }
             return self.squad.ask_share(choice);
         }
         let key = match self.server_key() {
@@ -426,6 +481,7 @@ impl App {
     /// Gira anche con la finestra ridotta a icona.
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         self.collect_scan();
+        self.recast();
         match self.follow(w, cx) {
             Some(team::Step::Cast(target, g)) => self.start_team_cast(target, g),
             Some(team::Step::Refused(e)) => self.notice = Some(format!("Impossibile trasmettere: {e}.")),
@@ -448,7 +504,8 @@ impl App {
 
     /// Mentre si trasmette, gli schermi degli altri stanno in una finestra a parte.
     fn side_window(&mut self, cx: &mut Cx) {
-        let wanted = matches!(self.page, Page::Cast(_)) && !self.wall.is_empty();
+        self.wall.small &= !self.wall.is_empty();
+        let wanted = !self.wall.is_empty() && (self.wall.small || matches!(self.page, Page::Cast(_)));
         if let Some(side) = self.side.filter(|_| !wanted) {
             self.side = None;
             cx.defer(move |cx| drop(side.update(cx, |_, w, _| w.remove_window())));
@@ -457,10 +514,12 @@ impl App {
             return;
         }
         self.opening = true;
-        let app = cx.entity();
+        let (app, tiny) = (cx.entity(), self.wall.small);
         cx.defer(move |cx| {
-            let size = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
-            open_window(window("Schermi del team", size), cx, move |w, cx| {
+            let name = "Schermi del team";
+            let big = Bounds::centered(None, size(px(1000.0), px(640.0)), cx);
+            let how = if tiny { small(name, cx) } else { window(name, big) };
+            open_window(how, cx, move |w, cx| {
                 let handle = w.window_handle();
                 app.update(cx, |a, _| (a.side, a.opening) = (Some(handle), false));
                 let all = app.downgrade();
@@ -490,7 +549,7 @@ impl App {
             }
             return true;
         }
-        if !self.wall.is_empty() && (!main || matches!(self.page, Page::Home)) && self.wall_key(k, w) {
+        if (!main || self.wall.here() && matches!(self.page, Page::Home)) && self.wall_key(k, w) {
             return true;
         }
         if !main {
@@ -515,7 +574,7 @@ impl App {
             }
             return true;
         }
-        if !self.wall.is_empty() {
+        if self.wall.here() {
             return false;
         }
         let ctrl = shortcuts::command(&k.modifiers) && !k.modifiers.shift && !k.modifiers.alt;
@@ -541,7 +600,7 @@ impl App {
 impl Render for App {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = kit::colors(cx);
-        let watching = !self.wall.is_empty();
+        let watching = self.wall.here();
         let home = matches!(self.page, Page::Home) && !watching;
         self.squad.chatting = home && self.tab == Tab::Chat;
         let wide = w.viewport_size().width > px(620.0);
@@ -554,6 +613,7 @@ impl Render for App {
         if home {
             all = all.child(self.top_bar(w, cx));
         }
+        all = all.children(self.knock_bars(cx)).children(self.offer_bars(cx));
         all = all.children(self.soon(cx)).children(self.update_bar(cx));
         all = all.children(self.call_bar(!home, w, cx));
         let busy = watching || self.live(|l| l.calling()).unwrap_or(false);
@@ -622,5 +682,18 @@ pub fn window(title: &'static str, size: Bounds<Pixels>) -> WindowOptions {
         // Altrimenti il video rallenta appena si guarda un'altra finestra.
         inactive_frame_interval: None,
         ..Default::default()
+    }
+}
+
+/// Una finestrella nell'angolo, che non ruba la tastiera a quello che si sta facendo.
+pub fn small(title: &'static str, cx: &Gpui) -> WindowOptions {
+    let area = size(px(480.0), px(322.0));
+    let screen = cx.primary_display().map(|d| d.visible_bounds());
+    let at = screen.map_or(point(px(0.0), px(0.0)), |s| s.bottom_right() - point(area.width, area.height));
+    let at = at - point(px(24.0), px(24.0));
+    WindowOptions {
+        window_min_size: Some(size(px(360.0), px(240.0))),
+        focus: false,
+        ..window(title, Bounds::new(at, area))
     }
 }

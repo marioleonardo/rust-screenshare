@@ -75,7 +75,9 @@ pub struct Wall {
     tiles: Vec<Tile>,
     /// Quello in grande, se ce n'è più di uno.
     big: Option<u32>,
-    full: bool,
+    pub full: bool,
+    /// In una finestrella a parte, finché non la si ingrandisce.
+    pub small: bool,
     tool: Option<ShapeKind>,
     /// Freccia o cerchio che si sta disegnando.
     drag: Option<([f32; 2], [f32; 2])>,
@@ -89,6 +91,11 @@ pub struct Wall {
 impl Wall {
     pub fn is_empty(&self) -> bool {
         self.tiles.is_empty()
+    }
+
+    /// Si vede nella finestra principale.
+    pub fn here(&self) -> bool {
+        !self.is_empty() && !self.small
     }
 
     fn tile(&self, share: u32) -> Option<&Tile> {
@@ -154,7 +161,32 @@ impl App {
         }
     }
 
-    fn wall_flip(&mut self, w: &mut Window) {
+    /// A schermo intero, se la finestra principale è libera.
+    pub(super) fn whole(&mut self, w: &mut Window) {
+        if matches!(self.page, Page::Home) && self.side.is_none() && !self.wall.full {
+            self.wall.small = false;
+            self.wall_flip(w);
+        }
+    }
+
+    /// Dalla finestrella a una grande.
+    pub(super) fn enlarge(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.wall.small = false;
+        let (big, main) = (size(px(1000.0), px(720.0)), self.main);
+        let grow = move |w: &mut Window| {
+            if compact(w) {
+                w.resize(big);
+            }
+            w.activate_window();
+        };
+        if w.window_handle() == main || matches!(self.page, Page::Cast(_)) {
+            grow(w);
+        } else {
+            cx.defer(move |cx| drop(main.update(cx, |_, w, _| grow(w))));
+        }
+    }
+
+    pub(super) fn wall_flip(&mut self, w: &mut Window) {
         self.wall.full = !self.wall.full;
         if w.is_fullscreen() != self.wall.full {
             w.toggle_fullscreen();
@@ -279,8 +311,34 @@ impl App {
         if self.wall.full {
             return page;
         }
+        if compact(w) {
+            return page.child(self.small_bar(cx));
+        }
         let bar = self.wall_bar(&s, focus, w, cx);
         page.child(bar).children(self.captions(w, cx))
+    }
+
+    /// Nella finestrella ci sta solo l'essenziale.
+    fn small_bar(&mut self, cx: &mut Cx) -> Div {
+        let ids: Vec<u32> = self.wall.tiles.iter().map(|t| t.share).collect();
+        let on = ids.iter().any(|id| self.at(*id, |l| l.listening(*id)) == Some(true));
+        let sound = kit::pill("Audio", on, cx, move |a, _, _| {
+            for id in &ids {
+                a.at(*id, |l| l.listen(*id, !on));
+                if let Some(r) = a.wall.source(*id) {
+                    r.listen(!on);
+                }
+            }
+        });
+        let grow = button("Ingrandisci").on_click(does(cx, |a, w, cx| a.enlarge(w, cx)));
+        let close = danger("Chiudi").on_click(does(cx, |a, w, cx| {
+            a.close_wall();
+            // Aperta dall'agente solo per questo: così piccola non serve ad altro.
+            if a.squad.alone && w.window_handle() == a.main && compact(w) {
+                cx.quit();
+            }
+        }));
+        row().px_2().py_1().child(sound).child(grow).child(close)
     }
 
     fn wall_bar(&mut self, s: &State, focus: Option<u32>, w: &mut Window, cx: &mut Cx) -> Div {
@@ -442,6 +500,11 @@ impl App {
         let area = self.wall.tile(share)?.picture.area.get();
         (!inside || area.contains(&p)).then(|| relative(area, p))
     }
+}
+
+/// Troppo stretta per i comandi interi.
+fn compact(w: &Window) -> bool {
+    w.viewport_size().width < px(620.0)
 }
 
 /// Dalla tastiera di qui a quella dell'altro computer.

@@ -122,6 +122,7 @@ await test("sul telefono si guarda soltanto, e lo dice", async () => {
 
 // Senza schermo la cattura vera non parte: la sostituisce un canvas animato, il resto è reale.
 const fakeScreen = () => {
+  if (!navigator.mediaDevices) return; // about:blank
   navigator.mediaDevices.getDisplayMedia = async () => {
     const c = Object.assign(document.createElement("canvas"), { width: 1000, height: 600 });
     const g = c.getContext("2d");
@@ -548,6 +549,40 @@ await test("chat, file, chiamata e ospite di una riunione", async () => {
   await anna.click("#tab-team");
   await anna.click("#signout");
   assert.equal(await anna.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith("chat")).length), 0);
+});
+await test("una room col suo link, e un ospite alla porta", async () => {
+  const anna = await member("anna");
+  const bruno = await member("bruno");
+  await anna.click("#tab-chat");
+  await anna.click("#newgroup");
+  await anna.fill("#gtopic", "Lancio");
+  await anna.check("#gdoor");
+  await anna.click("#group >> text=Salva");
+  await anna.context().grantPermissions(["clipboard-read", "clipboard-write", "microphone"]);
+  // Appena creata si apre da sola.
+  await anna.click("#chead >> text=Copia link");
+  const link = await anna.evaluate(() => navigator.clipboard.readText());
+  assert.match(link, /#room=[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
+  // Chi ha già fatto l'accesso entra tra i membri.
+  await bruno.goto("about:blank");
+  await bruno.goto(link);
+  await bruno.waitForSelector('#chead:has-text("Lancio")');
+  assert.match(await bruno.textContent("#chead"), /2 persone/);
+  const guest = await open(link);
+  assert.match(await guest.textContent("#guest"), /Ho un account/);
+  await guest.fill("#gname", "Gina");
+  await guest.click("text=Chiedi di entrare");
+  await guest.waitForFunction(() => /qualcuno di Lancio/.test(document.getElementById("gstate").textContent));
+  if (shots) await guest.screenshot({ path: `${shots}/room-attesa.png` });
+  await anna.waitForSelector("text=Gina (ospite) vuole entrare in Lancio");
+  if (shots) await anna.screenshot({ path: `${shots}/room-bussa.png` });
+  await bruno.click("text=Fai entrare");
+  await guest.waitForSelector("#callbar:not([hidden])", { timeout: 15000 });
+  assert.ok(!(await guest.isVisible("#rail")) && !(await anna.isVisible("#knocks")));
+  await anna.click("#ring");
+  await anna.waitForFunction(() => /Gina \(ospite\)/.test(document.getElementById("cpeople").textContent));
+  await anna.click("#hangup");
+  for (const p of [guest, anna, bruno]) await p.close();
 });
 await test("la stessa persona da due browser, e uno si scollega", async () => {
   const one = await member("anna");
