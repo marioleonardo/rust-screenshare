@@ -8321,6 +8321,7 @@ dependencies = [
  "env_logger",
  "fakeoidc",
  "futures-util",
+ "gethostname",
  "global-hotkey",
  "gpui-kit",
  "igd-next",

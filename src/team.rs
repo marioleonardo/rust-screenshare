@@ -37,6 +37,8 @@ pub enum Phase {
     /// L'accesso è scaduto o revocato.
     Login,
     Denied(String),
+    /// Questo dispositivo è stato scollegato da un altro mio dispositivo.
+    Cut(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,9 +122,19 @@ pub struct State {
 
 impl State {
     pub fn name(&self, person: u32) -> &str {
+        // Può essere il posto di un secondo dispositivo.
+        let guest = self.shares.iter().flat_map(|s| &s.guests).find(|g| g.seat() == person).map(|g| g.person);
+        let person = guest.unwrap_or(person);
         let known = self.people.iter().chain(self.shares.iter().map(|s| &s.by)).find(|p| p.id == person);
-        let caller = || self.calls.iter().flat_map(|c| &c.people).find(|p| p.person == person).map(|p| p.name.as_str());
+        let same = |p: &&video::chat::Caller| p.person == person || p.seat() == person;
+        let caller = || self.calls.iter().flat_map(|c| &c.people).find(same).map(|p| p.name.as_str());
         known.map(|p| p.name.as_str()).or_else(caller).unwrap_or("Qualcuno")
+    }
+
+    /// Un altro mio dispositivo è già in questa chiamata: qui si entra muti, per non fischiare.
+    pub fn twin(&self, call: u32) -> Option<&video::chat::Caller> {
+        let me = self.me.as_ref()?.id;
+        self.calls.iter().find(|c| c.id == call)?.people.iter().find(|p| p.person == me && !p.is_me(me))
     }
 
     /// Il nome di una conversazione: gruppo, persona o tutto il team.
@@ -315,8 +327,9 @@ impl Lobby {
 
     pub fn enter(&self, call: u32) {
         self.hang_up();
+        let alone = self.shared.state.lock().unwrap().twin(call).is_none();
         self.shared.update(|s| s.call = Some(call));
-        self.join(call, true);
+        self.join(call, alone);
     }
 
     pub fn hang_up(&self) {
@@ -578,6 +591,16 @@ impl Lobby {
         Box::new(move |p| shared.upgrade().map_or("Qualcuno".into(), |s| s.state.lock().unwrap().name(p).to_string()))
     }
 
+    /// Questo schermo o questa chiamata sono di questo server.
+    pub fn has(&self, share: u32) -> bool {
+        let s = self.shared.state.lock().unwrap();
+        s.share(share).is_some() || s.calls.iter().any(|c| c.id == share)
+    }
+
+    pub fn calling(&self) -> bool {
+        self.shared.state.lock().unwrap().call.is_some()
+    }
+
     pub fn listening(&self, share: u32) -> bool {
         !self.shared.muted.lock().unwrap().contains(&share)
     }
@@ -687,7 +710,7 @@ async fn network(shared: &Arc<Shared>, server: &str, device: &str, kind: Kind, m
             return;
         }
         shared.update(|s| {
-            let ended = matches!(end, Phase::Login | Phase::Denied(_));
+            let ended = matches!(end, Phase::Login | Phase::Denied(_) | Phase::Cut(_));
             if ended && s.mic.is_some() {
                 if let Some(v) = &*shared.voice.lock().unwrap() {
                     v.mic(false);
@@ -713,10 +736,10 @@ async fn network(shared: &Arc<Shared>, server: &str, device: &str, kind: Kind, m
                 ..State::default()
             };
         });
-        if let Phase::Offline(e) | Phase::Denied(e) = &end {
+        if let Phase::Offline(e) | Phase::Denied(e) | Phase::Cut(e) = &end {
             log::warn!("team: {e}");
         }
-        if matches!(end, Phase::Login | Phase::Denied(_)) {
+        if matches!(end, Phase::Login | Phase::Denied(_) | Phase::Cut(_)) {
             return;
         }
         // Un collegamento durato un po' azzera l'attesa; il caso evita che rientrino tutti insieme.
@@ -766,6 +789,8 @@ async fn connected(
         access_token: t.access,
         device: device.into(),
         kind,
+        name: login::computer(),
+        web: false,
     };
     let inbox = Ask::Inbox { keeps: true };
     let mut joined: Vec<Message> = vec![Message::text(json(&hello)), Message::text(json(&inbox))];
@@ -795,9 +820,13 @@ async fn connected(
                 match m {
                     Some(Ok(Message::Text(t))) => {
                         let Ok(m) = parse::<Tell>(&t) else { continue };
-                        if let Tell::Error { message, again } = m {
+                        if let Tell::Error { message, again, cut } = m {
                             *tokens = None;
-                            return if again { offline(message) } else { Phase::Denied(message) };
+                            return match (cut, again) {
+                                (true, _) => Phase::Cut(message),
+                                (_, true) => offline(message),
+                                _ => Phase::Denied(message),
+                            };
                         }
                         match m {
                             Tell::Said { n, said } => received(shared, back, n, said),
@@ -1091,11 +1120,16 @@ fn news(shared: &Shared, m: Tell) {
         }
         Tell::Called { share } => {
             // Spostati in una stanza: microfono e webcam li riapre chi vuole, sapendo chi c'è.
+            let mut muted = shared.muted.lock().unwrap();
+            // In una stanza si va col proprio audio com'era.
+            let quiet = s.call.map_or(s.twin(share).is_some(), |c| muted.contains(&c));
+            muted.remove(&share);
+            muted.extend(quiet.then_some(share));
+            drop(muted);
             if let Some(old) = s.call.filter(|c| *c != share) {
                 shared.quit(s, old);
             }
             shared.joined.lock().unwrap().insert(share);
-            shared.muted.lock().unwrap().remove(&share);
             s.call = Some(share);
         }
         Tell::Calls { calls } => {

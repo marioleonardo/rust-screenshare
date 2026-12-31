@@ -6,6 +6,7 @@ use super::*;
 use crate::receiver::Phase;
 use crate::team::{self, State};
 use gpui_kit::component::{Disableable, Sizable};
+use std::rc::Rc;
 use video::proto::{Shape, ShapeKind};
 use video::team::{Ask, Button as Mouse, Input};
 
@@ -62,6 +63,8 @@ pub fn talking(s: &State, share: u32, person: u32) -> bool {
 
 struct Tile {
     share: u32,
+    /// Il server da cui arriva.
+    lobby: Rc<Lobby>,
     title: String,
     receiver: Receiver,
     picture: Picture,
@@ -92,7 +95,7 @@ impl Wall {
         self.tiles.iter().find(|t| t.share == share)
     }
 
-    pub fn open(&mut self, notify: Notify, l: &Lobby, s: &video::team::Share, listen: bool) {
+    pub fn open(&mut self, notify: Notify, l: &Rc<Lobby>, s: &video::team::Share, listen: bool) {
         if self.tile(s.id).is_some() {
             return;
         }
@@ -101,13 +104,18 @@ impl Wall {
         let receiver = Receiver::start(server, s.room.clone(), s.pin.clone(), notify);
         receiver.listen(listen);
         let title = format!("{}: {}", s.by.name, s.title);
-        self.tiles.push(Tile { share: s.id, title, receiver, picture: Picture::default() });
+        self.tiles.push(Tile { share: s.id, lobby: l.clone(), title, receiver, picture: Picture::default() });
     }
 
-    fn close(&mut self, l: &Lobby, share: u32) {
-        self.tiles.retain(|t| t.share != share);
-        l.leave(share);
+    fn close(&mut self, share: u32) {
+        self.tiles.extract_if(.., |t| t.share == share).for_each(|t| t.lobby.leave(share));
         self.big = self.big.filter(|b| *b != share);
+    }
+
+    /// Chiude gli schermi di un server che si lascia.
+    pub fn leave(&mut self, server: &str) {
+        self.tiles.retain(|t| t.lobby.server != server);
+        self.big = self.big.filter(|b| self.tiles.iter().any(|t| t.share == *b));
     }
 
     /// Toglie gli schermi finiti, uscendone davvero: anche il microfono si chiude.
@@ -115,6 +123,9 @@ impl Wall {
     pub fn tidy(&mut self, l: &Lobby, s: &State) -> bool {
         let before = self.tiles.len();
         self.tiles.retain(|t| {
+            if t.lobby.server != l.server {
+                return true;
+            }
             let ended = matches!(t.receiver.status().phase, Phase::Ended | Phase::Failed(_));
             let keep = !ended && (!s.listed || s.share(t.share).is_some());
             if !keep {
@@ -138,9 +149,8 @@ impl Wall {
 
 impl App {
     pub(super) fn close_wall(&mut self) {
-        let Some(l) = self.squad.lobby.clone() else { return };
         for t in self.wall.tiles.iter().map(|t| t.share).collect::<Vec<_>>() {
-            self.wall.close(&l, t);
+            self.wall.close(t);
         }
     }
 
@@ -164,19 +174,21 @@ impl App {
             return false;
         }
         let Some(input) = typed(k) else { return false };
-        self.with(|l| l.ask(Ask::Input { share, input }));
+        self.at(share, |l| l.ask(Ask::Input { share, input }));
         true
     }
 
     /// Microfono: si apre solo premendo qui, o accettando una richiesta.
     pub(super) fn mic_button(&mut self, share: u32, _: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
-        let Some((s, v)) = self.with(|l| (l.state(), l.voice_status())) else { return Vec::new() };
+        let Some((s, v)) = self.at(share, |l| (l.state(), l.voice_status())) else { return Vec::new() };
         // In chiamata si parla a tutta la chiamata, non solo a chi guarda.
         let share = s.call.unwrap_or(share);
         let on = s.mic == Some(share);
         let text = if on { "Microfono aperto" } else { "Microfono chiuso" };
         let flip = move |a: &mut App, _: &mut Window, _: &mut Cx| {
-            a.with(|l| l.mic((!on).then_some(share)));
+            if let Some(l) = a.squad.at(share) {
+                a.squad.mic(&l, (!on).then_some(share));
+            }
         };
         let mut all = vec![match s.call {
             Some(_) => big(if on { "mic" } else { "mic-off" }, text, false, on, cx, flip).into_any_element(),
@@ -198,7 +210,7 @@ impl App {
 
     /// Barra di chi trasmette al team: chi guarda, chi parla, chi comanda.
     pub(super) fn sharing_bar(&mut self, id: u32, w: &mut Window, cx: &mut Cx) -> Option<Div> {
-        let s = self.with(|l| l.state())?;
+        let s = self.at(id, |l| l.state())?;
         let mut bar = row().px_4().py_1().children(self.mic_button(id, w, cx));
         let Some(share) = s.share(id) else {
             return Some(bar.child(weak("Collegamento con il team…", cx)));
@@ -207,28 +219,31 @@ impl App {
         for person in share.control.iter().copied() {
             let name = format!("Togli il controllo a {}", s.name(person));
             bar = bar.child(danger(name).on_click(does(cx, move |a, _, _| {
-                a.with(|l| l.let_control(id, person, false));
+                a.at(id, |l| l.let_control(id, person, false));
             })));
         }
-        let guests: Vec<_> = share.guests.iter().filter(|g| Some(g.person) != me).collect();
+        let guests: Vec<_> = share.guests.iter().filter(|g| me.is_none_or(|m| !g.is_me(m))).collect();
         if guests.is_empty() {
             bar = bar.child(weak("Non guarda ancora nessuno", cx));
         }
         for g in guests {
-            let (person, name) = (g.person, s.name(g.person).to_string());
+            let (person, seat, mut name) = (g.person, g.seat(), s.name(g.person).to_string());
+            if !g.seat.device.is_empty() {
+                name = format!("{name} · {}", g.seat.device);
+            }
             let mut items = Vec::new();
             if !g.mic {
                 items.push(go("Invita a parlare", move |a, _, _| {
-                    a.with(|l| l.ask(Ask::AskVoice { share: id, person }));
+                    a.at(id, |l| l.ask(Ask::AskVoice { share: id, person }));
                 }));
             }
             if !share.control.contains(&person) {
                 items.push(go("Lascia usare mouse e tastiera", move |a, _, _| {
-                    a.with(|l| l.let_control(id, person, true));
+                    a.at(id, |l| l.let_control(id, person, true));
                 }));
             }
             let mut b = button(name).small();
-            if talking(&s, id, person) {
+            if talking(&s, id, seat) {
                 b = b.icon(kit::icon("volume-2", 14.0, ink(person)));
             }
             bar = bar.child(menu(b, items, cx));
@@ -240,8 +255,10 @@ impl App {
     }
 
     pub(super) fn show_wall(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
-        let Some(s) = self.with(|l| l.state()) else { return div() };
         let focus = self.wall.focus();
+        let Some(s) = focus.map_or_else(|| self.live(|l| l.state()), |f| self.at(f, |l| l.state())) else {
+            return div();
+        };
         let mine = |x: &video::team::Share| s.me.as_ref().is_some_and(|m| x.control.contains(&m.id));
         self.wall.control = focus.filter(|f| s.share(*f).is_some_and(mine));
         let space = div().flex_1().min_h_0().w_full().relative().bg(black()).overflow_hidden();
@@ -276,16 +293,16 @@ impl App {
             return bar.child(say("Scegli uno schermo per ingrandirlo")).child(all);
         };
         bar = bar.children(self.mic_button(id, w, cx));
-        let listening = self.with(|l| l.listening(id)).unwrap_or(false);
+        let listening = self.at(id, |l| l.listening(id)).unwrap_or(false);
         bar = bar.child(kit::pill("Audio", listening, cx, move |a, _, _| {
-            a.with(|l| l.listen(id, !listening));
+            a.at(id, |l| l.listen(id, !listening));
             if let Some(r) = a.wall.source(id) {
                 r.listen(!listening);
             }
         }));
         if self.wall.control.is_some() {
             bar = bar.child(danger("Restituisci il controllo").on_click(does(cx, move |a, _, _| {
-                a.with(|l| l.ask(Ask::LetControl { share: id, people: Vec::new() }));
+                a.at(id, |l| l.ask(Ask::LetControl { share: id, people: Vec::new() }));
             })));
         } else {
             let waiting = self.wall.asked.is_some_and(|(a, t)| a == id && t.elapsed() < Duration::from_secs(10));
@@ -295,7 +312,7 @@ impl App {
             let text = if waiting { "Controllo richiesto…" } else { "Chiedi il controllo" };
             bar = bar.child(button(text).disabled(waiting).on_click(does(cx, move |a, _, _| {
                 a.wall.asked = Some((id, Instant::now()));
-                a.with(|l| l.ask(Ask::AskControl { share: id }));
+                a.at(id, |l| l.ask(Ask::AskControl { share: id }));
             })));
             for (k, name) in [(ShapeKind::Arrow, "Freccia"), (ShapeKind::Circle, "Cerchio")] {
                 let on = self.wall.tool == Some(k);
@@ -308,8 +325,7 @@ impl App {
             bar = bar.child(button("Vedi tutti").on_click(does(cx, |a, _, _| a.wall.big = None)));
         }
         bar = bar.child(danger("Chiudi").on_click(does(cx, move |a, w, _| {
-            let Some(l) = a.squad.lobby.clone() else { return };
-            a.wall.close(&l, id);
+            a.wall.close(id);
             if a.wall.is_empty() {
                 // Chiusa a mano: la finestra resta, non è più dell'agente.
                 a.squad.alone = false;
@@ -323,7 +339,7 @@ impl App {
             bar = bar.child(weak(format!("{} · {:.0} fps · {:.2} Mbps", t.title, r.fps, r.mbps), cx));
         }
         bar = bar.children(super::record::who(s, id, cx));
-        for g in s.share(id).into_iter().flat_map(|s| &s.guests).filter(|g| talking(s, id, g.person)) {
+        for g in s.share(id).into_iter().flat_map(|s| &s.guests).filter(|g| talking(s, id, g.seat())) {
             self.later(500);
             bar = bar.child(say(format!("Parla {}", s.name(g.person))).text_color(ink(g.person)));
         }
@@ -373,7 +389,7 @@ impl App {
                 return;
             }
             a.wall.pointed = Some((at, Instant::now()));
-            a.with(|l| match control {
+            a.at(id, |l| match control {
                 true => l.ask(Ask::Input { share: id, input: Input::Move { at } }),
                 false => l.ask(Ask::Point { share: id, at }),
             });
@@ -387,7 +403,7 @@ impl App {
                     a.focus.focus(w, cx);
                     let Some(at) = a.wall_at(id, e.position, true) else { return };
                     if control {
-                        a.with(|l| l.ask(Ask::Input { share: id, input: Input::Button { at, button, down: true } }));
+                        a.at(id, |l| l.ask(Ask::Input { share: id, input: Input::Button { at, button, down: true } }));
                     } else if from == MouseButton::Left && a.wall.tool.is_some() {
                         a.wall.drag = Some((at, at));
                     }
@@ -397,10 +413,10 @@ impl App {
             let up = move |a: &mut App, e: &MouseUpEvent, _: &mut Window, cx: &mut Cx| {
                 let Some(at) = a.wall_at(id, e.position, false) else { return };
                 if control {
-                    a.with(|l| l.ask(Ask::Input { share: id, input: Input::Button { at, button, down: false } }));
+                    a.at(id, |l| l.ask(Ask::Input { share: id, input: Input::Button { at, button, down: false } }));
                 } else if let Some(((from, _), kind)) = a.wall.drag.take().zip(a.wall.tool) {
                     let shape = Shape { kind, from, to: at, color: color(me), text: String::new() };
-                    a.with(|l| l.ask(Ask::Draw { share: id, shape }));
+                    a.at(id, |l| l.ask(Ask::Draw { share: id, shape }));
                 }
                 cx.notify();
             };
@@ -414,7 +430,7 @@ impl App {
                 if lines.x != 0.0 || lines.y != 0.0 {
                     a.wall.scroll -= lines.map(|v| px(v * 40.0));
                     let input = Input::Scroll { x: -lines.x as i32, y: -lines.y as i32 };
-                    a.with(|l| l.ask(Ask::Input { share: id, input }));
+                    a.at(id, |l| l.ask(Ask::Input { share: id, input }));
                 }
             }));
         }

@@ -35,7 +35,9 @@ pub struct Fake {
     n: String,
     e: String,
     codes: Mutex<HashMap<String, (String, Map)>>,
-    refresh: Mutex<HashMap<String, (String, String)>>,
+    refresh: Mutex<HashMap<String, (String, String, u64)>>,
+    /// Quanti accessi: ognuno ha un momento diverso.
+    logins: std::sync::atomic::AtomicU64,
     access: Mutex<HashMap<String, String>>,
     pub store: Mutex<zitadel::Store>,
     /// Durata degli accessi, in secondi.
@@ -66,6 +68,7 @@ impl Fake {
             key: SigningKey::new(key),
             codes: Mutex::default(),
             refresh: Mutex::default(),
+            logins: Default::default(),
             access: Mutex::default(),
             store: Mutex::default(),
             ttl: Mutex::new(3600),
@@ -96,21 +99,32 @@ impl Fake {
 
     /// ID token e access token, senza passare dal browser.
     pub fn login(&self, who: &str, client: &str) -> (String, String) {
+        self.login_at(who, client, self.moment())
+    }
+
+    fn moment(&self) -> u64 {
+        now() - 100_000 + self.logins.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Come il rinnovo di un accesso fatto in quel momento.
+    pub fn login_at(&self, who: &str, client: &str, since: u64) -> (String, String) {
         let access = random();
         self.access.lock().unwrap().insert(access.clone(), who.into());
-        (self.sign(json!({ "alg": "RS256", "kid": "k1", "typ": "JWT" }), self.claims(who, client)), access)
+        let mut claims = self.claims(who, client);
+        claims["auth_time"] = since.into();
+        (self.sign(json!({ "alg": "RS256", "kid": "k1", "typ": "JWT" }), claims), access)
     }
 
     /// Come disattivare la persona in Zitadel.
     pub fn revoke(&self, who: &str) {
         self.access.lock().unwrap().retain(|_, w| w != who);
-        self.refresh.lock().unwrap().retain(|_, (w, _)| w != who);
+        self.refresh.lock().unwrap().retain(|_, (w, ..)| w != who);
     }
 
-    fn tokens(&self, who: &str, client: &str) -> Value {
-        let (id, access) = self.login(who, client);
+    fn tokens(&self, who: &str, client: &str, since: u64) -> Value {
+        let (id, access) = self.login_at(who, client, since);
         let refresh = random();
-        self.refresh.lock().unwrap().insert(refresh.clone(), (who.into(), client.into()));
+        self.refresh.lock().unwrap().insert(refresh.clone(), (who.into(), client.into(), since));
         let ttl = *self.ttl.lock().unwrap();
         json!({ "id_token": id, "access_token": access, "refresh_token": refresh, "expires_in": ttl, "token_type": "Bearer" })
     }
@@ -176,14 +190,14 @@ async fn token(State(f): State<Arc<Fake>>, Form(q): Form<Map>) -> Response {
         "authorization_code" => f.codes.lock().unwrap().remove(&get("code")).and_then(|(who, a)| {
             let same = |k: &str| a.get(k) == q.get(k);
             let proof = b64(Sha256::digest(get("code_verifier"))) == a["code_challenge"];
-            (proof && same("client_id") && same("redirect_uri")).then(|| f.tokens(&who, &a["client_id"]))
+            (proof && same("client_id") && same("redirect_uri")).then(|| f.tokens(&who, &a["client_id"], f.moment()))
         }),
         // Come in Zitadel, ogni refresh token vale una volta sola.
         // Rifiuta gli scope al rinnovo, come lui.
         "refresh_token" if q.contains_key("scope") => None,
         "refresh_token" => {
             let old = f.refresh.lock().unwrap().remove(&get("refresh_token"));
-            old.filter(|(_, c)| *c == get("client_id")).map(|(who, c)| f.tokens(&who, &c))
+            old.filter(|(_, c, _)| *c == get("client_id")).map(|(who, c, since)| f.tokens(&who, &c, since))
         }
         _ => None,
     };

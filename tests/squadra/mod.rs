@@ -6,6 +6,7 @@ use relay::client::{dial, Socket};
 use relay::oidc::Oidc;
 use relay::tokio_tungstenite::tungstenite::Message;
 use screenshare::login::{self, Prefs};
+use std::future::Future;
 use std::time::Duration;
 use video::chat::*;
 use video::team::*;
@@ -22,8 +23,13 @@ pub async fn say(ws: &mut Socket, a: Ask) {
     ws.send(Message::text(json(&a))).await.unwrap();
 }
 
-pub async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
-    let find = async {
+#[track_caller]
+pub fn hear<'a, T: 'a>(
+    ws: &'a mut Socket,
+    f: impl Fn(Tell) -> Option<T> + 'a,
+) -> std::pin::Pin<Box<dyn Future<Output = T> + 'a>> {
+    let from = std::panic::Location::caller();
+    let find = async move {
         loop {
             if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
                 if let Some(v) = parse(&t).ok().and_then(&f) {
@@ -32,7 +38,69 @@ pub async fn hear<T>(ws: &mut Socket, f: impl Fn(Tell) -> Option<T>) -> T {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), find).await.expect("messaggio mai arrivato")
+    let found = async { tokio::time::timeout(Duration::from_secs(10), find).await };
+    Box::pin(async move { found.await.unwrap_or_else(|_| panic!("messaggio mai arrivato: {from}")) })
+}
+
+/// Anna entra dall'app in questo server, che diventa quello che si guarda.
+async fn enter(addr: &str) {
+    let browser = |url: &str| {
+        let url = format!("{url}&login_hint=anna");
+        tokio::spawn(async move {
+            relay::client::tls();
+            reqwest::Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
+        });
+        Ok(())
+    };
+    login::sign_in(addr, None, false, browser).await.unwrap();
+    let mut p = Prefs::load();
+    p.add();
+    (p.site.server, p.site.signed_in) = (addr.into(), true);
+    p.save().unwrap();
+}
+
+/// Una persona collegata a mano.
+pub async fn join(addr: &str, fake: &fakeoidc::Fake, who: &str, device: &str) -> Socket {
+    join_with(addr, fake.login(who, "app"), device).await
+}
+
+pub async fn join_with(addr: &str, (id_token, access_token): (String, String), device: &str) -> Socket {
+    let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();
+    let hello = Ask::Hello {
+        version: TEAM_VERSION,
+        level: LEVEL,
+        id_token,
+        access_token,
+        device: device.into(),
+        kind: Kind::Window,
+        name: "portatile".into(),
+        web: false,
+    };
+    say(&mut ws, hello).await;
+    ws
+}
+
+/// Un'altra azienda, col suo server e il suo provider. Il server vive per conto suo, così può cadere.
+pub struct Other {
+    pub addr: String,
+    pub fake: std::sync::Arc<fakeoidc::Fake>,
+    pub server: tokio::runtime::Runtime,
+}
+
+pub async fn other() -> Other {
+    let fake = fakeoidc::Fake::start(0).await;
+    let (issuer, client_id, web_client_id) = (fake.issuer.clone(), "app".into(), "web".into());
+    let oidc = Oidc { issuer, client_id, web_client_id, ..Default::default() };
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", l.local_addr().unwrap());
+    let cfg = relay::Config { oidc: Some(oidc), ..Default::default() };
+    let server = tokio::runtime::Runtime::new().unwrap();
+    server.spawn(async {
+        relay::serve(tokio::net::TcpListener::from_std(l).unwrap(), cfg, std::future::pending()).await
+    });
+    enter(&addr).await;
+    Other { addr, fake, server }
 }
 
 pub fn team() -> Team {
@@ -71,20 +139,8 @@ pub fn team() -> Team {
             ..Default::default()
         };
         tokio::spawn(relay::serve(l, cfg, std::future::pending()));
-        let browser = |url: &str| {
-            let url = format!("{url}&login_hint=anna");
-            tokio::spawn(async move {
-                relay::client::tls();
-                reqwest::Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
-            });
-            Ok(())
-        };
-        login::sign_in(&addr, None, browser).await.unwrap();
-        Prefs { server: addr.clone(), signed_in: true, ..Prefs::load() }.save().unwrap();
-        let (id_token, access_token) = fake.login("bruno", "app");
-        let mut ws = dial(&format!("{}/team", addr.replace("http", "ws")), 1 << 20).await.unwrap();
-        let (version, kind) = (TEAM_VERSION, Kind::Window);
-        say(&mut ws, Ask::Hello { version, level: LEVEL, id_token, access_token, device: "b".into(), kind }).await;
+        enter(&addr).await;
+        let ws = join(&addr, &fake, "bruno", "b").await;
         (addr, ws, fake)
     });
     Team { rt, addr, bruno, fake, dir }

@@ -17,8 +17,9 @@ pub struct Jump {
 #[derive(Clone)]
 enum To {
     Tab(Tab),
-    Talk(String),
-    Message(String, String),
+    Talk(String, String),
+    Message(String, String, String),
+    Server(String),
 }
 
 struct Place {
@@ -57,15 +58,20 @@ impl App {
                 all.push((r, Place { name: name.into(), kind: kind.into(), to }));
             }
         };
-        let state = self.with(|l| l.state()).unwrap_or_default();
-        if let Some(me) = &state.me {
+        let sites: Vec<_> = self.squad.all().iter().map(|l| (l, l.state(), self.squad.label(l))).collect();
+        for (l, state, site) in &sites {
+            let kind = |k: &str| if site.is_empty() { k.to_string() } else { format!("{k} · {site}") };
+            let Some(me) = &state.me else { continue };
             for c in state.contacts.iter().filter(|c| c.tag != me.tag) {
-                add(&c.name, "Persona", To::Talk(c.tag.clone()));
+                add(&c.name, &kind("Persona"), To::Talk(l.server.clone(), c.tag.clone()));
             }
             for g in &state.office.groups {
-                add(&g.name, "Gruppo", To::Talk(g.id.clone()));
+                add(&g.name, &kind("Gruppo"), To::Talk(l.server.clone(), g.id.clone()));
             }
-            add("Tutto il team", "Canale", To::Talk(EVERYONE.into()));
+            add("Tutto il team", &kind("Canale"), To::Talk(l.server.clone(), EVERYONE.into()));
+            if !site.is_empty() {
+                add(site, "Server", To::Server(l.server.clone()));
+            }
         }
         for t in Tab::ALL.into_iter().filter(|t| t.shown(look)) {
             add(t.label(), "Sezione", To::Tab(t));
@@ -76,27 +82,31 @@ impl App {
         if q.chars().count() < 2 {
             return all;
         }
-        let name = |w: &str| match w {
-            EVERYONE => "Tutto il team".into(),
-            w if is_group(w) => {
-                state.office.groups.iter().find(|g| g.id == w).map_or("Gruppo di prima".into(), |g| g.name.clone())
-            }
-            w => state.contacts.iter().find(|c| c.tag == w).map_or("Persona".into(), |c| c.name.clone()),
-        };
-        let found = self.with(|l| {
+        let mut found: Vec<(u64, Place)> = Vec::new();
+        for (l, state, site) in &sites {
+            let name = |w: &str| match w {
+                EVERYONE => "Tutto il team".into(),
+                w if is_group(w) => {
+                    state.office.groups.iter().find(|g| g.id == w).map_or("Gruppo di prima".into(), |g| g.name.clone())
+                }
+                w => state.contacts.iter().find(|c| c.tag == w).map_or("Persona".into(), |c| c.name.clone()),
+            };
             l.book(|b| {
                 let all = b.threads().iter().flat_map(|(w, t)| t.messages.iter().map(move |m| (w, m)));
                 let mut all: Vec<_> = all.filter(|(_, m)| m.has(&q)).collect();
                 all.sort_by_key(|(_, m)| std::cmp::Reverse(m.at));
-                let place = |(w, m): &(&String, &crate::chat::Message)| Place {
-                    name: m.preview(),
-                    kind: format!("Messaggio, {}", name(w)),
-                    to: To::Message(w.to_string(), m.id.clone()),
-                };
-                all.iter().take(6).map(place).collect::<Vec<_>>()
-            })
-        });
-        all.extend(found.flatten().unwrap_or_default());
+                for (w, m) in all.into_iter().take(6) {
+                    let kind = match site.as_str() {
+                        "" => format!("Messaggio, {}", name(w)),
+                        site => format!("Messaggio, {} · {site}", name(w)),
+                    };
+                    let to = To::Message(l.server.clone(), w.to_string(), m.id.clone());
+                    found.push((m.at, Place { name: m.preview(), kind, to }));
+                }
+            });
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        all.extend(found.into_iter().take(6).map(|f| f.1));
         all
     }
 
@@ -113,12 +123,13 @@ impl App {
         (self.jump.query, self.jump.at) = (None, 0);
         match to {
             To::Tab(t) => self.tab = t,
-            To::Talk(tag) => {
-                self.talk.open(tag, None);
+            To::Server(server) => self.go_to(&server),
+            To::Talk(server, tag) => {
+                self.open_chat(&server, tag, None);
                 self.tab = Tab::Chat;
             }
-            To::Message(tag, id) => {
-                self.talk.open(tag, Some(id));
+            To::Message(server, tag, id) => {
+                self.open_chat(&server, tag, Some(id));
                 self.tab = Tab::Chat;
             }
         }

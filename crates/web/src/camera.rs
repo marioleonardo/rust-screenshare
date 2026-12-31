@@ -179,11 +179,11 @@ async fn paint(by: u32, blob: Result<Blob, JsValue>) -> Result<(), JsValue> {
 pub fn draw(call: Option<&Call>, me: u32) {
     let faces: HtmlElement = get("faces");
     let mut all: Vec<_> = call.iter().flat_map(|c| &c.people).filter(|p| p.cam).collect();
-    all.sort_by_key(|p| p.person == me);
+    all.sort_by_key(|p| p.is_me(me));
     with(|c| c.people = call.map_or(0, |c| c.people.len()));
     show("faces", !all.is_empty());
     let _ = faces.set_attribute("data-n", &all.len().min(9).to_string());
-    let keys: Vec<String> = all.iter().map(|p| p.person.to_string()).collect();
+    let keys: Vec<String> = all.iter().map(|p| p.seat().to_string()).collect();
     let old = faces.children();
     for i in (0..old.length()).rev() {
         let e = old.item(i).unwrap();
@@ -199,12 +199,12 @@ pub fn draw(call: Option<&Call>, me: u32) {
             let _ = t.append_child(&el("span", "", ""));
             t
         });
-        let mine = p.person == me;
-        let name = if mine { "Tu" } else { &p.name };
+        let mine = p.is_me(me);
+        let name = if mine { "Tu".into() } else { p.label() };
         let label = if mine { "La tua webcam è accesa".into() } else { format!("Webcam di {name}") };
         let _ = tile.set_attribute("role", "img");
         let _ = tile.set_attribute("aria-label", &label);
-        tile.query_selector("span").ok().flatten().unwrap().set_text_content(Some(name));
+        tile.query_selector("span").ok().flatten().unwrap().set_text_content(Some(&name));
         let video = with(|c| c.mine.as_ref().filter(|_| mine).map(|m| m.video.clone()));
         let has = tile.query_selector("video, canvas").ok().flatten();
         let stale = video.as_ref().is_some_and(|v| has.as_ref().is_none_or(|h| !v.is_same_node(Some(h))));

@@ -67,6 +67,8 @@ impl One {
             access_token,
             device: who.into(),
             kind: Kind::Window,
+            name: "portatile".into(),
+            web: false,
         };
         ws.send(Message::text(json(&hello))).await.unwrap();
         let mut one = One { ws, tag: String::new(), pass: String::new() };

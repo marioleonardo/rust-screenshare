@@ -186,7 +186,7 @@ impl App {
 
     pub(super) fn show_cast(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
         let Some(team) = self.cast().map(|v| v.team) else { return div() };
-        let links = self.with(|l| l.state().links).unwrap_or_default();
+        let links = team.and_then(|id| self.at(id, |l| l.state().links)).unwrap_or_default();
         let v = self.cast().unwrap();
         if let Some(id) = team {
             let server = v.config.server.clone().unwrap_or_default();
@@ -255,7 +255,7 @@ impl App {
         if let Some(share) = team {
             // Per far vedere uno schermo del team anche a chi non ha un account.
             side = side.child(kit::check("Link aperto a tutti", open, cx, move |a, on, _, _| {
-                a.with(|l| l.ask(video::team::Ask::OpenLink { share, on }));
+                a.at(share, |l| l.ask(video::team::Ask::OpenLink { share, on }));
             }));
             let t = if open { "Chiunque abbia il link può guardare." } else { "Per chi non ha un account." };
             side = side.child(weak(t, cx));
@@ -348,7 +348,8 @@ impl App {
     }
 
     fn cast_canvas(&mut self, w: &mut Window, cx: &mut Cx) -> AnyElement {
-        let pointers = self.sharing().and_then(|id| self.with(|l| wall::pointers(&l.state(), id))).unwrap_or_default();
+        let pointers =
+            self.sharing().and_then(|id| self.at(id, |l| wall::pointers(&l.state(), id))).unwrap_or_default();
         if !pointers.is_empty() {
             self.later(500);
         }

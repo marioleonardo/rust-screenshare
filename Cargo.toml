@@ -13,6 +13,7 @@ name = "proj"
 path = "src/main.rs"
 
 [dependencies]
+gethostname = "1.1"
 video = { path = "crates/video" }
 relay = { path = "crates/relay" }
 seal = { path = "crates/seal" }

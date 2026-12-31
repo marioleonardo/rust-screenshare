@@ -34,7 +34,7 @@ pub struct Stage {
 
 impl App {
     pub(super) fn camera_button(&mut self, cx: &mut Cx) -> Vec<AnyElement> {
-        let Some(l) = self.squad.lobby.clone() else { return Vec::new() };
+        let Some(l) = self.squad.live() else { return Vec::new() };
         let s = l.state();
         let on = s.cam.is_some() && s.cam == s.call;
         if let Some(e) = l.mirror().and_then(|c| c.error()) {
@@ -46,7 +46,7 @@ impl App {
             a.stage.error = None;
             let known = |id: &&String| a.cameras.iter().any(|c| c.0 == **id);
             let id = a.squad.prefs.camera.as_ref().filter(known).or(a.cameras.first().map(|c| &c.0));
-            match (&a.squad.lobby, id) {
+            match (&a.squad.live(), id) {
                 (Some(l), _) if on => l.camera(None),
                 (Some(l), Some(id)) => l.camera(Some(id)),
                 _ => a.stage.error = Some("Non trovo nessuna webcam collegata.".into()),
@@ -57,7 +57,7 @@ impl App {
     }
 
     pub(super) fn stage_tools(&mut self, c: &Call, w: &mut Window, cx: &mut Cx) -> Vec<AnyElement> {
-        let Some(s) = self.with(|l| l.state()) else { return Vec::new() };
+        let Some(s) = self.live(|l| l.state()) else { return Vec::new() };
         let open = self.stage.open;
         let board = big("presentation", "Lavagna", open, false, cx, move |a, _, _| a.stage.open = !open);
         let mut all = vec![board.into_any_element()];
@@ -88,7 +88,9 @@ impl App {
                 let line = match id == c.id {
                     true => line.child(weak("Sei qui", cx)),
                     false => line.child(button("Entra").small().on_click(does(cx, move |a, _, _| {
-                        a.with(|l| l.enter(id));
+                        if let Some(l) = a.squad.live() {
+                            a.squad.enter(&l, id);
+                        }
                         a.open = None;
                     }))),
                 };
@@ -97,7 +99,7 @@ impl App {
             let share = c.of.unwrap_or(c.id);
             list.when(leads, |d| {
                 d.child(primary("Riporta tutti nella riunione").on_click(does(cx, move |a, _, _| {
-                    a.with(|l| l.ask(Ask::Reunite { share }));
+                    a.live(|l| l.ask(Ask::Reunite { share }));
                     a.open = None;
                 })))
             })
@@ -107,7 +109,9 @@ impl App {
     }
 
     fn split(&mut self, c: &Call, me: Option<u32>, w: &mut Window, cx: &mut Cx) -> Div {
-        let others: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).cloned().collect();
+        let mut others: Vec<_> = c.people.iter().filter(|p| Some(p.person) != me).cloned().collect();
+        // Una riga per persona: i suoi dispositivi si spostano insieme.
+        others.dedup_by_key(|p| p.person);
         let rooms = self.stage.rooms.clamp(2, 20);
         self.stage.rooms = rooms;
         let n = self.number("quante-stanze", "Quante", rooms as u32, 2..=20, w, cx, |a, v| a.stage.rooms = v as usize);
@@ -134,7 +138,7 @@ impl App {
         form.child(primary("Apri le stanze").disabled(others.is_empty()).on_click(does(cx, move |a, _, _| {
             let people = |r| all.iter().copied().filter(|p| a.stage.places.get(p) == Some(&r)).collect();
             let rooms = (0..rooms).map(people).collect();
-            a.with(|l| l.ask(Ask::Rooms { share, rooms }));
+            a.live(|l| l.ask(Ask::Rooms { share, rooms }));
             a.stage.places.clear();
             a.open = None;
         })))
@@ -142,10 +146,10 @@ impl App {
 
     /// Chi ha la webcam accesa, me compreso. Senza webcam non si vede niente.
     pub(super) fn faces(&mut self, s: &State, c: &Call, side: bool, w: &mut Window, cx: &mut Cx) -> Option<Div> {
-        let me = s.me.as_ref().map(|m| m.id);
-        let mut all: Vec<(u32, &str)> = c.people.iter().filter(|p| p.cam).map(|p| (p.person, &*p.name)).collect();
+        let me = s.me.as_ref().map_or(0, |m| m.id);
+        let mut all: Vec<_> = c.people.iter().filter(|p| p.cam).cloned().collect();
         self.stage.faces.retain(|k, f| {
-            let keep = k.0 == c.id && all.iter().any(|p| p.0 == k.1);
+            let keep = k.0 == c.id && all.iter().any(|p| p.seat() == k.1);
             if !keep {
                 f.clear(w, cx);
             }
@@ -155,14 +159,14 @@ impl App {
             return None;
         }
         // Prima gli altri.
-        all.sort_by_key(|p| Some(p.0) == me);
+        all.sort_by_key(|p| p.is_me(me));
         let size = w.viewport_size();
         let high = if side || self.stage.open { px(140.0) } else { (size.height * 0.42).max(px(150.0)) };
         let mut area = div().relative().flex_none().w_full().h(high).bg(black());
         let places = cells(size.width.as_f32(), high.as_f32(), all.len());
-        for ((person, name), [x, y, wide, tall]) in all.into_iter().zip(places) {
+        for (p, [x, y, wide, tall]) in all.into_iter().zip(places) {
             let cell = div().absolute().left(px(x)).top(px(y)).w(px(wide)).h(px(tall)).p(px(3.0));
-            area = area.child(cell.child(self.face(s, c.id, person, name, tall, Some(person) == me, w, cx)));
+            area = area.child(cell.child(self.face(s, c.id, &p, tall, p.is_me(me), w, cx)));
         }
         Some(area)
     }
@@ -172,15 +176,15 @@ impl App {
         &mut self,
         s: &State,
         share: u32,
-        who: u32,
-        name: &str,
+        p: &video::chat::Caller,
         tall: f32,
         mine: bool,
         w: &mut Window,
         cx: &mut Cx,
     ) -> impl IntoElement {
-        let mirror = if mine { self.with(|l| l.mirror()).flatten() } else { None };
-        let shot = if mine { None } else { self.with(|l| l.shot(share, who)).flatten() };
+        let (who, name) = (p.seat(), p.label());
+        let mirror = if mine { self.live(|l| l.mirror()).flatten() } else { None };
+        let shot = if mine { None } else { self.live(|l| l.shot(share, who)).flatten() };
         let pic = self.stage.faces.entry((share, who)).or_default();
         pic.mirror = mine;
         let fresh = if mine {
@@ -199,15 +203,15 @@ impl App {
         let inside = if shown {
             pic.filled().into_any_element()
         } else {
-            let tag = s.people.iter().find(|x| x.id == who).map_or(name, |x| &x.tag);
-            person(tag, name, (tall * 0.4).min(72.0), None, cx).into_any_element()
+            let tag = s.people.iter().find(|x| x.id == p.person).map_or(&*p.name, |x| &x.tag);
+            person(tag, &p.name, (tall * 0.4).min(72.0), None, cx).into_any_element()
         };
         if !shown {
             self.later(500);
         }
         // La webcam accesa si dice anche a chi non vede lo schermo.
         let label = if mine { "La tua webcam è accesa".into() } else { format!("Webcam di {name}") };
-        let name = SharedString::from(if mine { "Tu".to_string() } else { name.to_string() });
+        let name = SharedString::from(if mine { "Tu".to_string() } else { name });
         let tag = div().absolute().left(px(8.0)).bottom(px(8.0)).px_2().py(px(1.0)).rounded_md().text_color(white());
         let tag = tag.bg(black().opacity(0.65)).text_size(u(12.5)).child(name);
         let edge = if talks { colors(cx).ok } else { transparent_black() };
@@ -218,12 +222,12 @@ impl App {
 
     /// La lavagna è aperta.
     pub(super) fn drawing(&self) -> bool {
-        self.stage.open && self.with(|l| l.state().in_call().is_some()).unwrap_or(false)
+        self.stage.open && self.live(|l| l.state().in_call().is_some()).unwrap_or(false)
     }
 
     pub(super) fn board(&mut self, w: &mut Window, cx: &mut Cx) -> Div {
         let page = div().size_full().flex().flex_col();
-        let Some((share, s)) = self.with(|l| l.state()).and_then(|s| Some((s.call?, s))) else { return page };
+        let Some((share, s)) = self.live(|l| l.state()).and_then(|s| Some((s.call?, s))) else { return page };
         let me = s.me.as_ref().map(|m| m.id);
         let board = if s.board.0 == share { s.board.1.clone() } else { Default::default() };
         let c = colors(cx);
@@ -238,7 +242,7 @@ impl App {
         let text = self.stage.text;
         bar = bar.child(kit::pill("Scritta", text, cx, move |a, _, _| (a.stage.text, a.stage.typing) = (!text, None)));
         let send = move |a: &App, op: Op| {
-            a.with(|l| l.ask(Ask::Board { share, op }));
+            a.live(|l| l.ask(Ask::Board { share, op }));
         };
         let mine = board.strokes.iter().any(|s| Some(s.by) == me);
         let undo = button("Annulla l'ultimo").small().disabled(!mine);
